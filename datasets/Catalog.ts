@@ -106,8 +106,41 @@ export const adapters: readonly Dataset.Adapter[] = [
   }),
   HarborHub.create({
     description:
-      'Terminal-Bench 4.0 without the GPU tasks, 63 tasks, as published to the Harbor registry',
+      'Terminal-Bench 4.0, 66 tasks, as published to the Harbor registry with the tag 4.0.0',
+    name: 'terminal-bench-4.0',
+    package: 'terminal-bench/terminal-bench',
+    proof:
+      'the task list checked against its digest in the registry. Not yet imported or run with its own solutions',
+    state: 'unverified',
+    tasks: '0618f64b2aca167b374b5e4a3301e4addb04c2ea44e1b441df978e54a9048336',
+    version: '39d9f44b40420cde8fdcc087579c0d72a7e14fa3656d603c3f0d22fb35e27732',
+  }),
+  HarborHub.create({
+    description:
+      'Terminal-Bench 4.0 without the GPU tasks, 63 tasks, as published to the Harbor registry with the tag 4.0.0',
     name: 'terminal-bench-4.0-cpu',
+    package: 'terminal-bench/terminal-bench-cpu-only',
+    proof:
+      'the task list checked against its digest in the registry. Not yet imported or run with its own solutions',
+    state: 'unverified',
+    tasks: 'a3f4f6d292ebb2274b2aac7e74a970f4f84e686c4890e1d8d481821be88c00c9',
+    version: 'b440941ff70a00335fa906e3b1a5407c3e72c20e975fa4d7d61b803bf80dd5b5',
+  }),
+  HarborHub.create({
+    description:
+      'Terminal-Bench 4.1, 66 tasks, as published to the Harbor registry with the tag 4.1.0',
+    name: 'terminal-bench-4.1',
+    package: 'terminal-bench/terminal-bench',
+    proof:
+      'the task list checked against its digest in the registry: its 63 tasks without a GPU are those of terminal-bench-4.1-cpu, byte for byte',
+    state: 'unverified',
+    tasks: '6319066c02f6f6ff3ebee3ab058706393cd0453037db9303bc45e765a01e8803',
+    version: '5881c1b1c74a96f07baef00a7c869e09802704bc0dc912c870e7acccc11440da',
+  }),
+  HarborHub.create({
+    description:
+      'Terminal-Bench 4.1 without the GPU tasks, 63 tasks, as published to the Harbor registry with the tag 4.1.0',
+    name: 'terminal-bench-4.1-cpu',
     package: 'terminal-bench/terminal-bench-cpu-only',
     proof:
       'task directories written with --out and checked against their digests (1 sampled). Not yet run as an eval with its own solutions',
