@@ -2,12 +2,14 @@ import type * as Dataset from './Dataset.ts'
 import * as GpqaDiamond from './GpqaDiamond.ts'
 import * as HarborHub from './HarborHub.ts'
 import * as HealthBench from './HealthBench.ts'
+import * as SweAtlasQnaAa from './SweAtlasQnaAa.ts'
 import * as SweBench from './SweBench.ts'
 
 export const adapters: readonly Dataset.Adapter[] = [
   GpqaDiamond.adapter,
   HealthBench.adapter,
   SweBench.adapter,
+  SweAtlasQnaAa.adapter,
   HarborHub.create({
     description: 'Terminal-Bench 2.0, 89 tasks, as published to the Harbor registry',
     name: 'terminal-bench-2.0',

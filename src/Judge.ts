@@ -21,13 +21,30 @@ export function parse(text: string): Request[] {
   const requests = value?.requests
   if (!Array.isArray(requests) || !requests.length)
     throw new RequestError('the judge request lists no requests')
-  const parsed = requests.map((request: Partial<Request> | null): Request => {
-    if (typeof request?.id !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(request.id))
-      throw new RequestError('a judge request id is 1 to 64 letters, digits, _ . or -')
-    if (typeof request.prompt !== 'string' || !request.prompt.trim())
-      throw new RequestError('the judge request ' + request.id + ' has no prompt')
-    return { id: request.id, prompt: request.prompt }
-  })
+  const parsed = requests.flatMap(
+    (request: (Partial<Request> & { copies?: unknown }) | null): Request[] => {
+      if (typeof request?.id !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(request.id))
+        throw new RequestError('a judge request id is 1 to 64 letters, digits, _ . or -')
+      if (typeof request.prompt !== 'string' || !request.prompt.trim())
+        throw new RequestError('the judge request ' + request.id + ' has no prompt')
+      if (request.copies === undefined) return [{ id: request.id, prompt: request.prompt }]
+      const copies = request.copies
+      if (typeof copies !== 'number' || !Number.isInteger(copies) || copies < 1)
+        throw new RequestError(
+          'the judge request ' +
+            request.id +
+            ' asks for copies that are not a whole number above 0',
+        )
+      return Array.from({ length: copies }, (_, index) => {
+        const id = request.id + '-' + (index + 1)
+        if (id.length > 64)
+          throw new RequestError(
+            'the judge request ' + request.id + ' names copies whose ids are longer than 64',
+          )
+        return { id, prompt: request.prompt! }
+      })
+    },
+  )
   if (new Set(parsed.map((request) => request.id)).size !== parsed.length)
     throw new RequestError('judge request ids must be unique')
   return parsed

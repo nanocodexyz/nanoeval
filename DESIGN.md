@@ -820,7 +820,7 @@ judge = true           # the verifier may ask a model
 ```
 
 - The run names the judge (`--judge PROVIDER:MODEL[:THINKING]`). A run with a judged task and no judge is refused at submission. A request cannot choose its model.
-- A request is read only when the first round wrote no reward and the task says `judge = true`. It is at most 2 MiB, the limit of the earlier judge service. A malformed request, a failed judge turn, or a second round without a reward is a `verifier` error, never a score.
+- A request may give a prompt `copies: N`: the run answers it N times, as requests `ID-1` to `ID-N`, so a verifier that votes on each prompt does not write it N times. A request is read only when the first round wrote no reward and the task says `judge = true`. It is at most 2 MiB, the limit of the earlier judge service. A malformed request, a failed judge turn, or a second round without a reward is a `verifier` error, never a score.
 - The second round starts from an empty `/logs/verifier`, so a grader must produce the same prompts twice. There is one judge round.
 - Judge sessions use the credentials and the egress of agent sessions. Their tokens are kept beside the attempt as `judge` and count against the model budget. The request and the answers are artifacts of the attempt.
 - In an oracle run the graded text is `solution/final_message.txt` as the import wrote it, not what `solve.sh` printed. A grader that measures the answer, as the length adjustment of HealthBench does, measures the dataset's own text, in characters.

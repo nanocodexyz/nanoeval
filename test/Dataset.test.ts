@@ -14,6 +14,7 @@ import * as HarborHub from '../datasets/HarborHub.ts'
 import * as HealthBench from '../datasets/HealthBench.ts'
 import * as PythonRandom from '../datasets/PythonRandom.ts'
 import * as Source from '../datasets/Source.ts'
+import * as SweAtlasQnaAa from '../datasets/SweAtlasQnaAa.ts'
 import * as SweBench from '../datasets/SweBench.ts'
 import * as Zip from '../datasets/Zip.ts'
 import * as Store from '../sandbox/Store.ts'
@@ -449,6 +450,100 @@ test('a HealthBench case of one message is judged, and a run of it must name a j
   )
 })
 
+test('a SWE-Atlas-QnA-AA task is judged on its final message against every criterion, five votes each', async () => {
+  const yaml = [
+    'evaluators:',
+    '  rubrics_evaluator:',
+    '    model_id: openai/gpt-6-luna',
+    '    reasoning_effort: xhigh',
+    '    votes_per_criterion: 5',
+    '    decision: majority',
+    '    system_prompt: |',
+    '      # Instructions',
+    '',
+    '      Grade it.',
+    '    user_prompt_template: |',
+    '      # Prompt',
+    '      {problem_statement}',
+    '      {{',
+    '        "rubric_statement": {title}',
+    '      }}',
+    '',
+  ].join('\n')
+  const judge = SweAtlasQnaAa.judge(yaml)
+  assert.deepEqual(judge, {
+    model: 'openai/gpt-6-luna',
+    reasoning_effort: 'xhigh',
+    system_prompt: '# Instructions\n\nGrade it.\n',
+    user_prompt_template: '# Prompt\n{problem_statement}\n{{\n  "rubric_statement": {title}\n}}\n',
+    votes: 5,
+  })
+  assert.throws(
+    () => SweAtlasQnaAa.judge(yaml.replace('votes_per_criterion: 5', 'votes_per_criterion: 4')),
+    Dataset.SelectionError,
+  )
+  const image = Object.keys(SweAtlasQnaAa.pin.images)[0]!
+  const row: SweAtlasQnaAa.Row = {
+    category: 'Root-cause analysis',
+    docker_image: image,
+    language: 'go',
+    prompt: 'Why does it fail?',
+    reference_answer: 'Because.',
+    repository_base_commit: 'a'.repeat(40),
+    repository_url: 'owner/name',
+    rubric: JSON.stringify([
+      {
+        annotations: { type: 'positive hli verifier' },
+        id: 'one',
+        title: '1.1: States the cause.',
+      },
+      { annotations: { type: 'negative hli verifier' }, id: 'two', title: '1. 2: Claims a bug.' },
+      { annotations: { type: 'positive hli verifier' }, id: 'three', title: '1.3 Runs it.' },
+    ]),
+    task_id: '6905333b74f22949d97ba9cc',
+  }
+  const resources = SweAtlasQnaAa.resources(
+    '[agent]\ntimeout_sec = 10800.0\n[verifier]\ntimeout_sec = 3600.0\n[environment]\ncpus = 2\nmemory_mb = 4096\nstorage_mb = 20480\n',
+    row.task_id,
+  )
+  const assets = await Dataset.assets('swe-atlas-qna-aa')
+  const item = SweAtlasQnaAa.task(row, { assets, judge, resources })
+  const task = await Task.load(item)
+  assert.equal(task.verifier.finalMessage, true)
+  assert.equal(task.verifier.judge, true)
+  assert.equal(task.instruction, 'Why does it fail?')
+  assert.equal(
+    Bytes.toText(item.files['environment/Dockerfile']!),
+    'FROM ' +
+      image +
+      '@' +
+      SweAtlasQnaAa.pin.images[image] +
+      '\nWORKDIR /app\nRUN git config --global --add safe.directory /app && git restore . && git reset --hard ' +
+      'a'.repeat(40) +
+      ' && git clean -fdq\n',
+  )
+  const hidden = JSON.parse(Bytes.toText(item.files['tests/case.json']!))
+  assert.deepEqual(hidden.rubric, [
+    { id: 'one', negative: false, title: 'States the cause.' },
+    { id: 'two', negative: true, title: 'Claims a bug.' },
+    { id: 'three', negative: false, title: 'Runs it.' },
+  ])
+  assert.equal(hidden.reference_answer, undefined)
+  assert.equal(Bytes.toText(item.files['solution/final_message.txt']!), 'Because.')
+  assert.throws(
+    () =>
+      SweAtlasQnaAa.task(
+        { ...row, docker_image: 'ghcr.io/other:latest' },
+        { assets, judge, resources },
+      ),
+    Dataset.SelectionError,
+  )
+  assert.throws(
+    () => SweAtlasQnaAa.resources('[agent]\ntimeout_sec = 0\n', row.task_id),
+    Dataset.SelectionError,
+  )
+})
+
 test('a limit takes the first tasks in the order of their ids, at import as in a run', () => {
   const [single, several] = HealthBench.parse(fixture('healthbench.jsonl'))
   const ids = ['c', '1', '9', '2'].map((digit) => digit.repeat(32))
@@ -582,8 +677,36 @@ test('a judge request names its prompts, and the answer keeps their order', () =
     '{"requests":[{"id":"a b","prompt":"p"}]}',
     '{"requests":[{"id":"a","prompt":" "}]}',
     '{"requests":[{"id":"a","prompt":"p"},{"id":"a","prompt":"q"}]}',
+    '{"requests":[{"id":"a","prompt":"p","copies":0}]}',
+    '{"requests":[{"id":"a","prompt":"p","copies":1.5}]}',
+    '{"requests":[{"id":"a","prompt":"p","copies":"2"}]}',
+    '{"requests":[{"id":"a-1","prompt":"p"},{"id":"a","prompt":"q","copies":2}]}',
+    JSON.stringify({ requests: [{ copies: 10, id: 'a'.repeat(63), prompt: 'p' }] }),
   ])
     assert.throws(() => Judge.parse(invalid), Judge.RequestError)
+})
+
+test('a judge request with copies asks the judge that many times, each an answer of its own', () => {
+  const requests = Judge.parse(
+    JSON.stringify({
+      requests: [
+        { copies: 3, id: 'c0', prompt: 'rate it' },
+        { id: 'c1', prompt: 'once' },
+      ],
+    }),
+  )
+  assert.deepEqual(requests, [
+    { id: 'c0-1', prompt: 'rate it' },
+    { id: 'c0-2', prompt: 'rate it' },
+    { id: 'c0-3', prompt: 'rate it' },
+    { id: 'c1', prompt: 'once' },
+  ])
+  assert.deepEqual(
+    JSON.parse(Judge.answer(requests, ['YES', 'NO', 'YES', 'NO'])).responses.map(
+      (response: { id: string }) => response.id,
+    ),
+    ['c0-1', 'c0-2', 'c0-3', 'c1'],
+  )
 })
 
 test('every dataset names its pinned source and says what was run', () => {
