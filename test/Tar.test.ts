@@ -76,6 +76,22 @@ test('unpack reads a packed archive and the long names that system tar writes', 
   Fs.rmSync(directory, { recursive: true })
 })
 
+test('a path too long for a ustar header travels in a pax header that system tar and unpack read', () => {
+  const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-tar-'))
+  const long = 'tests/fixtures/files/' + 'é-recover-valid-lz-literals-'.repeat(5) + '.bin'
+  const entries = [
+    { data: Bytes.fromText('long\n'), executable: true, path: long },
+    { data: Bytes.fromText('echo ok\n'), executable: true, path: 'tests/test.sh' },
+  ]
+  const archive = Tar.pack(entries)
+  assert.deepEqual(Tar.unpack(archive), entries)
+  Fs.writeFileSync(Path.join(directory, 'task.tar'), archive)
+  execFileSync('tar', ['-xf', 'task.tar'], { cwd: directory })
+  assert.equal(Fs.readFileSync(Path.join(directory, long), 'utf8'), 'long\n')
+  assert.equal(Fs.statSync(Path.join(directory, long)).mode & 0o111, 0o111)
+  Fs.rmSync(directory, { recursive: true })
+})
+
 test('unpack refuses an entry that leaves the archive, a link and a truncated archive', () => {
   const archive = Tar.pack([{ data: Bytes.fromText('x'), path: 'aa/escape' }])
   const escaping = archive.slice()

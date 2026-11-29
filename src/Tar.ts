@@ -15,10 +15,19 @@ const block = 512
 export function pack(entries: readonly Entry[]): Uint8Array {
   const chunks: Uint8Array[] = []
   for (const entry of [...entries].sort((left, right) => (left.path < right.path ? -1 : 1))) {
-    chunks.push(header(entry))
-    chunks.push(entry.data)
-    const padding = (block - (entry.data.length % block)) % block
-    if (padding) chunks.push(new Uint8Array(padding))
+    const parts = split(entry.path)
+    if (!parts) {
+      const records = Bytes.fromText(paxRecord('path', entry.path))
+      chunks.push(header(records.length, { name: '././@PaxHeader', prefix: '' }, { type: 'x' }))
+      chunks.push(records, padding(records.length))
+    }
+    chunks.push(
+      header(entry.data.length, parts ?? { name: shortened(entry.path), prefix: '' }, {
+        executable: entry.executable,
+        type: '0',
+      }),
+    )
+    chunks.push(entry.data, padding(entry.data.length))
   }
   chunks.push(new Uint8Array(block * 2))
 
@@ -88,28 +97,31 @@ function paxPath(records: string): string | undefined {
   return path
 }
 
-function header(entry: Entry): Uint8Array {
-  const { name, prefix } = split(entry.path)
+function header(
+  size: number,
+  parts: { name: string; prefix: string },
+  options: { executable?: boolean | undefined; type: '0' | 'x' },
+): Uint8Array {
   const bytes = new Uint8Array(block)
   const field = (text: string, offset: number, length: number) => {
     const encoded = Bytes.fromText(text)
-    if (encoded.length > length) throw new PathError(entry.path + ' does not fit a ustar header')
+    if (encoded.length > length) throw new PathError(parts.name + ' does not fit a ustar header')
     bytes.set(encoded, offset)
   }
   const octal = (value: number, offset: number, length: number) =>
     field(value.toString(8).padStart(length - 1, '0'), offset, length - 1)
 
-  field(name, 0, 100)
-  octal(entry.executable ? 0o755 : 0o644, 100, 8)
+  field(parts.name, 0, 100)
+  octal(options.executable ? 0o755 : 0o644, 100, 8)
   octal(0, 108, 8)
   octal(0, 116, 8)
-  octal(entry.data.length, 124, 12)
+  octal(size, 124, 12)
   octal(0, 136, 12)
   bytes.fill(0x20, 148, 156)
-  bytes[156] = 0x30
+  bytes[156] = options.type.charCodeAt(0)
   field('ustar', 257, 6)
   field('00', 263, 2)
-  field(prefix, 345, 155)
+  field(parts.prefix, 345, 155)
 
   let sum = 0
   for (const byte of bytes) sum += byte
@@ -117,12 +129,30 @@ function header(entry: Entry): Uint8Array {
   return bytes
 }
 
+function padding(size: number): Uint8Array {
+  return new Uint8Array((block - (size % block)) % block)
+}
+
+function paxRecord(key: string, value: string): string {
+  const body = ' ' + key + '=' + value + '\n'
+  const size = Bytes.fromText(body).length
+  let digits = String(size).length
+  while (String(size + digits).length !== digits) digits += 1
+  return String(size + digits) + body
+}
+
+function shortened(path: string): string {
+  let name = path.slice(path.lastIndexOf('/') + 1)
+  while (Bytes.fromText(name).length > 100) name = name.slice(0, -1)
+  return name
+}
+
 function relative(path: string): void {
   if (!path || path.startsWith('/') || path.split('/').some((part) => !part || part === '..'))
     throw new PathError(path + ' is not a relative path inside the archive')
 }
 
-function split(path: string): { name: string; prefix: string } {
+function split(path: string): { name: string; prefix: string } | undefined {
   relative(path)
   if (Bytes.fromText(path).length <= 100) return { name: path, prefix: '' }
 
@@ -132,5 +162,5 @@ function split(path: string): { name: string; prefix: string } {
     if (Bytes.fromText(prefix).length <= 155 && Bytes.fromText(name).length <= 100)
       return { name, prefix }
   }
-  throw new PathError(path + ' does not fit a ustar header')
+  return undefined
 }
