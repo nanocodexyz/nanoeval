@@ -116,7 +116,7 @@ test('a codex turn sends the session options in snake case, and a turn without t
   assert.deepEqual(body, Turn.body(codex))
   assert.equal(
     JSON.stringify(Turn.body(codex)),
-    '{"hand":"slot","model":"deepseek-v4-pro","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":false,"thinking":"high","web_search":false}',
+    '{"hand":"slot","model":"deepseek-v4-pro","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":false,"thinking":"high"}',
   )
   const sent = JSON.parse(Turn.sent(named, input))
   assert.equal(sent.min_wait_ms, 2000)

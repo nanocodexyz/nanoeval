@@ -184,6 +184,6 @@ export function body(turn: Turn): Record<string, unknown> {
     ...(turn.thinking ? { thinking: turn.thinking } : {}),
     ...clearing(turn),
     ...(turn.toolResultTokens === undefined ? {} : { tool_result_tokens: turn.toolResultTokens }),
-    ...(turn.provider === 'codex' || turn.webSearch === false ? { web_search: false } : {}),
+    ...(turn.webSearch === false ? { web_search: false } : {}),
   }
 }

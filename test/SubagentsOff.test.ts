@@ -231,7 +231,7 @@ test('a turn sends subagents as false only for an agent that names it, and an ag
   const codex: Turn.Turn = { ...turn, model: 'gpt-6-luna', provider: 'codex' }
   assert.equal(
     JSON.stringify(Turn.body(codex)),
-    '{"hand":"slot","model":"gpt-6-luna","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":false,"thinking":"medium","web_search":false}',
+    '{"hand":"slot","model":"gpt-6-luna","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":false,"thinking":"medium"}',
   )
   assert.equal(
     Turn.sent(codex, input),
@@ -239,7 +239,7 @@ test('a turn sends subagents as false only for an agent that names it, and an ag
   )
   assert.equal(
     JSON.stringify(Turn.body({ ...codex, subagents: true })),
-    '{"hand":"slot","model":"gpt-6-luna","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":true,"thinking":"medium","web_search":false}',
+    '{"hand":"slot","model":"gpt-6-luna","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":true,"thinking":"medium"}',
   )
   assert.equal(
     Turn.sent({ ...codex, subagents: true }, input),

@@ -12,7 +12,7 @@ const turn: Turn.Turn = {
   thinking: 'high',
 }
 
-test('a codex session is created without web search and without subagents, as codex-cli runs', () => {
+test('a codex session is created with web search and without subagents', () => {
   assert.deepEqual(Turn.body(turn), {
     hand: 'slot',
     model: 'gpt-6-luna',
@@ -22,7 +22,6 @@ test('a codex session is created without web search and without subagents, as co
     request_id: 'turn-1',
     subagents: false,
     thinking: 'high',
-    web_search: false,
   })
   assert.deepEqual(Turn.body({ ...turn, orchestration: 'direct' }), {
     codex_orchestration: 'direct',
@@ -34,7 +33,6 @@ test('a codex session is created without web search and without subagents, as co
     request_id: 'turn-1',
     subagents: false,
     thinking: 'high',
-    web_search: false,
   })
 })
 
@@ -144,9 +142,12 @@ test('a session of a closed task is sent no web search of its provider, and a se
     open.slice(0, -1) + ',"web_search":false}',
   )
   const codex =
-    '{"hand":"slot","model":"gpt-6-luna","payer":"plan","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":false,"thinking":"high","web_search":false}'
+    '{"hand":"slot","model":"gpt-6-luna","payer":"plan","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":false,"thinking":"high"}'
   assert.equal(JSON.stringify(Turn.body(turn)), codex)
-  assert.equal(JSON.stringify(Turn.body({ ...turn, webSearch: false })), codex)
+  assert.equal(
+    JSON.stringify(Turn.body({ ...turn, webSearch: false })),
+    codex.slice(0, -1) + ',"web_search":false}',
+  )
   const input = { at: 1_800_000_000_000, session: 'run-a00001' }
   for (const session of [claude, turn]) {
     assert.equal('web_search' in JSON.parse(Turn.sent(session, input)), false)
