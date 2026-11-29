@@ -231,6 +231,21 @@ jobs:
           NANOEVAL_E2E_SCENARIO: lost
           NANOEVAL_E2E_SLOTS: '2'
           NANOEVAL_E2E_LEASE_SEC: '3'
+      - name: End to end, directory slots, the only runner stopped for three leases loses no claim
+        run: npm run e2e
+        env:
+          NANOEVAL_E2E_BACKEND: dir
+          NANOEVAL_E2E_SCENARIO: stall
+          NANOEVAL_E2E_STALL: runner
+          NANOEVAL_E2E_LEASE_SEC: '3'
+      - name: End to end, directory slots, the Worker stopped for ten leases loses no claim
+        run: npm run e2e
+        env:
+          NANOEVAL_E2E_BACKEND: dir
+          NANOEVAL_E2E_SCENARIO: stall
+          NANOEVAL_E2E_STALL: worker
+          NANOEVAL_E2E_STALL_SEC: '30'
+          NANOEVAL_E2E_LEASE_SEC: '3'
       - name: End to end, directory slots, a runner stopped with the turns of its rows under way
         run: npm run e2e
         env:

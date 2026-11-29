@@ -42,6 +42,10 @@ export class RefusedError extends Error {
   override name = 'Runner.RefusedError'
 }
 
+export class UnansweredError extends Error {
+  override name = 'Runner.UnansweredError'
+}
+
 export type Options = {
   cache: string
   config?: Config.Runner
@@ -656,13 +660,16 @@ async function attend(
           method: 'POST',
         })
       } catch (error) {
-        if (Date.now() > deadline) throw error
+        if (Date.now() > deadline)
+          throw new UnansweredError(path + ' was not answered: ' + String(error))
         await new Promise((resolve) => setTimeout(resolve, wait))
         continue
       }
       if (response.ok) return (await response.json()) as T
       const reason = (await response.text()).slice(0, 500)
       if (response.status === 410 || response.status === 404) throw new GoneError(reason)
+      if (response.status === 503 && Date.now() > deadline)
+        throw new UnansweredError(path + ' answered 503: ' + reason)
       if (response.status < 500 || Date.now() > deadline)
         throw new Error(path + ' answered ' + response.status + ': ' + reason)
       await new Promise((resolve) => setTimeout(resolve, wait))
@@ -1688,6 +1695,11 @@ async function attend(
         return
       }
       if (await gone(item).catch(() => false)) return
+      if (error instanceof UnansweredError) {
+        log('attempt ' + item.row.id + ' waits for the run in ' + item.stage + ': ' + error.message)
+        item.next = Date.now() + config.pollMs
+        return
+      }
       const reason = error instanceof Error ? error.name + ': ' + error.message : String(error)
       item.errors++
       item.marks.push({ at: Date.now(), name: 'attempt.retry' })

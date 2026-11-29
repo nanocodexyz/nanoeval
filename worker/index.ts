@@ -109,12 +109,17 @@ export default {
     }
     if (!/^[0-9a-f-]{36}$/.test(id) || rest[0] === 'metered')
       return json({ error: 'route not found' }, 404)
-    return env.RUNS.get(env.RUNS.idFromName(id)).fetch(
-      new Request('https://run.internal/' + (rest.join('/') || 'status') + url.search, {
-        method: request.method,
-        headers: request.headers,
-        body: request.body,
-      }),
-    )
+    return env.RUNS.get(env.RUNS.idFromName(id))
+      .fetch(
+        new Request('https://run.internal/' + (rest.join('/') || 'status') + url.search, {
+          method: request.method,
+          headers: request.headers,
+          body: request.body,
+        }),
+      )
+      .catch((error: unknown) => {
+        if ((error as { retryable?: unknown } | null)?.retryable !== true) throw error
+        return json({ error: String(error) }, 503)
+      })
   },
 } satisfies ExportedHandler<Env>

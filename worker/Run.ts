@@ -252,6 +252,11 @@ class Refusal extends Error {
   }
 }
 
+function room(runner: RunnerRow): boolean {
+  const report = runner.report ? (JSON.parse(runner.report) as Protocol.Report) : undefined
+  return !report?.offer || (report.offer.slots > 0 && !report.unfit)
+}
+
 export class Run extends DurableObject<Env> {
   private attended = false
   private readonly creating = new Set<number>()
@@ -1631,7 +1636,9 @@ export class Run extends DurableObject<Env> {
 
     try {
       const provider = this.config().sandbox.max > 0 ? this.provider() : undefined
-      for (const row of Ledger.expired(this.sql, Date.now())) {
+      const now = Date.now()
+      for (const row of Ledger.expired(this.sql, now)) {
+        if (this.lapses(row, now)) continue
         Ledger.explain(this.sql, {
           claim: row.claim!,
           error:
@@ -2109,7 +2116,10 @@ export class Run extends DurableObject<Env> {
           this.setOpening(undefined)
         }
         const holds = this.rows().some((held) => Ledger.active(held) && held.runner === runner.id)
-        if ((runner.state === 'refused' && !holds) || runner.state === 'lost')
+        const silent =
+          runner.state === 'lost' &&
+          (!holds || Date.now() - runner.seen_at > config.limits.setupSec * 1000)
+        if ((runner.state === 'refused' && !holds) || silent)
           throw new Error(runner.error ?? 'the runner of the sandbox stopped')
         if (row.state !== 'starting' || started) continue
         if (Date.now() - row.created_at > config.limits.setupSec * 1000) {
@@ -2503,7 +2513,9 @@ export class Run extends DurableObject<Env> {
 
   private async grow(provider: Sandbox.Provider): Promise<void> {
     const config = this.config()
+    const now = Date.now()
     const unclaimed = this.rows().filter((row) => row.phase === 'unclaimed')
+    const lapsed = Ledger.expired(this.sql, now)
     const sandboxes = this.sandboxes()
     const live = sandboxes.filter((sandbox) =>
       ['creating', 'ready', 'starting'].includes(sandbox.state),
@@ -2519,17 +2531,13 @@ export class Run extends DurableObject<Env> {
     const ready = this.runners().filter(
       (runner) => runner.state === 'ready' && !ending.has(runner.id) && !drained.has(runner.id),
     )
-    const now = Date.now()
     const serving = ready.length > 0 || live.some((sandbox) => sandbox.state === 'ready')
     const known = this.meta()!.opening
     const opening = Opening.seen(known, { now, stranded: unclaimed.length > 0 && !serving })
     if (opening !== known) this.setOpening(opening)
-    if (!unclaimed.length || live.some((sandbox) => sandbox.state !== 'ready')) return
-    const room = ready.some((runner) => {
-      const report = runner.report ? (JSON.parse(runner.report) as Protocol.Report) : undefined
-      return !report?.offer || (report.offer.slots > 0 && !report.unfit)
-    })
-    if (room) return
+    if ((!unclaimed.length && !lapsed.length) || live.some((sandbox) => sandbox.state !== 'ready'))
+      return
+    if (ready.some(room)) return
     const action = Opening.next(opening, { limits: config.limits, now })
     if (action === 'wait') return
     if (action === 'end') {
@@ -2553,11 +2561,22 @@ export class Run extends DurableObject<Env> {
 
   private wanting(): boolean {
     if (!this.rows().some((row) => row.phase === 'unclaimed')) return false
-    return !this.runners().some((runner) => {
-      if (runner.state !== 'ready') return false
-      const report = runner.report ? (JSON.parse(runner.report) as Protocol.Report) : undefined
-      return !report?.offer || (report.offer.slots > 0 && !report.unfit)
-    })
+    return !this.runners().some((runner) => runner.state === 'ready' && room(runner))
+  }
+
+  private lapses(row: Ledger.Attempt, now: number): boolean {
+    const runners = this.runners()
+    const holder = runners.find((runner) => runner.id === row.runner)
+    if (holder?.state !== 'lost' && holder?.state !== 'ready') return false
+    const leaseMs = this.config().limits.leaseSec * 1000
+    return !runners.some(
+      (runner) =>
+        runner.id !== holder.id &&
+        runner.state === 'ready' &&
+        runner.drained === null &&
+        now - runner.seen_at <= leaseMs &&
+        room(runner),
+    )
   }
 
   private async adopt(marked: boolean): Promise<boolean> {

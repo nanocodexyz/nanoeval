@@ -148,6 +148,8 @@ const fleet = scenario === 'fleet'
 const turnLost = scenario === 'forgotten'
 const lapse = scenario === 'lapse'
 const sooner = scenario === 'sooner'
+const stall = scenario === 'stall'
+const stalled = process.env['NANOEVAL_E2E_STALL'] ?? 'runner'
 const machine = scenario === 'machine'
 const midturn = scenario === 'midturn'
 const midturnKills: Record<string, { after: string; marks?: readonly string[]; ms: number }> = {
@@ -2716,6 +2718,46 @@ async function main(): Promise<void> {
           }
         }
       }
+      if (
+        stall &&
+        !restarted &&
+        (status['attempts'] as { phase: string }[]).some((attempt) =>
+          ['run', 'verify'].includes(attempt.phase),
+        )
+      ) {
+        restarted = true
+        const pids =
+          stalled === 'worker'
+            ? [-worker.pid!]
+            : spawnSync('ps', ['-eo', 'pid=,args='])
+                .stdout.toString()
+                .split('\n')
+                .map((line) => line.trim())
+                .filter(
+                  (line) => line.includes(' ' + process.execPath + ' ') && / runner /.test(line),
+                )
+                .map((line) => Number(line.split(' ')[0]))
+                .filter((pid) => {
+                  try {
+                    return Fs.readlinkSync('/proc/' + pid + '/cwd').startsWith(sandboxes)
+                  } catch {
+                    return false
+                  }
+                })
+        assert.ok(pids.length, 'the ' + stalled + ' to stall was found')
+        const stallMs = Number(process.env['NANOEVAL_E2E_STALL_SEC'] ?? 3 * leaseSec) * 1000
+        console.log(
+          'stall: stopping the ' + stalled + ' (' + pids.join(', ') + ') for ' + stallMs + ' ms',
+        )
+        for (const pid of pids) process.kill(pid, 'SIGSTOP')
+        await new Promise((resolve) => setTimeout(resolve, stallMs))
+        for (const pid of pids)
+          try {
+            process.kill(pid, 'SIGCONT')
+          } catch (error) {
+            console.log('stall: the ' + stalled + ' ' + pid + ' was gone after the stall: ' + error)
+          }
+      }
       if (capped && !restarted) {
         const serving = (
           status['sandboxes'] as { handle: string; id: number; runner: number; state: string }[]
@@ -2949,10 +2991,28 @@ async function main(): Promise<void> {
         'runners',
         'shared',
         'sooner',
+        'stall',
         'stopped',
       ].includes(scenario)
     )
       assert.ok(restarted, 'the ' + scenario + ' happened during the run')
+    if (stall) {
+      const claims = (status['attempts'] as { claims: number }[]).map((attempt) => attempt.claims)
+      console.log(
+        'stall: ' +
+          status['lostClaims'] +
+          ' claims lost, ' +
+          claims.filter((count) => count > 1).length +
+          ' of ' +
+          claims.length +
+          ' rows claimed again',
+      )
+      assert.equal(status['lostClaims'], 0, 'no claim was lost while the ' + stalled + ' stalled')
+      assert.ok(
+        claims.every((count) => count === 1),
+        'every row was claimed once',
+      )
+    }
     const wallMs = Date.now() - started
     console.log(summary(status))
     Fs.writeFileSync(Path.join(out, 'status.json'), JSON.stringify(status, null, 2) + '\n')
