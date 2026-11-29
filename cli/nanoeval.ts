@@ -2714,6 +2714,8 @@ async function main(
         Path.join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js'),
         'dev',
         ...bundle,
+        '--config',
+        Path.join(root, 'wrangler.jsonc'),
         '--local',
         '--ip',
         values.host,
