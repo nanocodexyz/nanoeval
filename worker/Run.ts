@@ -2118,7 +2118,9 @@ export class Run extends DurableObject<Env> {
         const holds = this.rows().some((held) => Ledger.active(held) && held.runner === runner.id)
         const silent =
           runner.state === 'lost' &&
-          (!holds || Date.now() - runner.seen_at > config.limits.setupSec * 1000)
+          (!holds ||
+            provider.name !== 'local' ||
+            Date.now() - runner.seen_at > config.limits.setupSec * 1000)
         if ((runner.state === 'refused' && !holds) || silent)
           throw new Error(runner.error ?? 'the runner of the sandbox stopped')
         if (row.state !== 'starting' || started) continue
@@ -2568,6 +2570,12 @@ export class Run extends DurableObject<Env> {
     const runners = this.runners()
     const holder = runners.find((runner) => runner.id === row.runner)
     if (holder?.state !== 'lost' && holder?.state !== 'ready') return false
+    const sandbox = this.sandboxes().find((candidate) => candidate.id === holder.sandbox)
+    if (
+      holder.sandbox !== null &&
+      !['creating', 'ready', 'starting'].includes(sandbox?.state ?? '')
+    )
+      return false
     const leaseMs = this.config().limits.leaseSec * 1000
     return !runners.some(
       (runner) =>
