@@ -33,7 +33,7 @@ test('the file of a runner whose process is gone is passed over, and so is one t
     '11.run-a.json': JSON.stringify({ slots: 24 }),
     '12.run-a.json': JSON.stringify({ slots: 48 }),
     '13.run-b.json': '{"slots":',
-    '14.run-b.json': JSON.stringify({ slots: 0 }),
+    '14.run-b.json': JSON.stringify({ slots: -1 }),
     'notes.txt': JSON.stringify({ slots: 9 }),
   })
   assert.deepEqual(await Peers.others({ alive: (pid) => pid !== 12, cache: root, pid: 1 }), [
@@ -115,4 +115,19 @@ test('a second runner on the threads of the first has what is left of two slots 
     [48, 24],
     'two runners that are pinned apart each have their own threads',
   )
+})
+
+test('a runner counts what the others hold in flight, so one that holds nothing leaves it every thread', async () => {
+  const threads = range(0, 31)
+  const share = async (peer: Peers.Peer) => {
+    const root = cache({ '11.run-a.json': JSON.stringify({ ...peer, threads }) })
+    const held = Peers.held(threads, await Peers.others({ alive: () => true, cache: root, pid: 1 }))
+    return {
+      slots: Cpus.slots(32, held.slots),
+      vcpus: Cpus.vcpus(32, { held: held.cpus, perThread: 1 }),
+    }
+  }
+  assert.deepEqual(await share({ cpus: 0, slots: 0 }), { slots: 64, vcpus: 32 })
+  assert.deepEqual(await share({ cpus: 24, slots: 6 }), { slots: 58, vcpus: 8 })
+  assert.deepEqual(await share({ cpus: 32, slots: 64 }), { slots: 1, vcpus: 1 })
 })

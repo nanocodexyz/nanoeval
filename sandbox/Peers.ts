@@ -50,7 +50,7 @@ export async function others(options: others.Options): Promise<Peer[]> {
     const peer = parse(
       await Fs.readFile(Path.join(directory(options.cache), name), 'utf8').catch(() => ''),
     )
-    if (peer && peer.slots > (found.get(pid)?.slots ?? 0)) found.set(pid, peer)
+    if (peer && (!found.has(pid) || peer.slots > found.get(pid)!.slots)) found.set(pid, peer)
   }
   return [...found.values()]
 }
@@ -66,9 +66,9 @@ export function parse(text: string): Peer | undefined {
       slots?: unknown
       threads?: unknown
     }
-    if (!Number.isInteger(slots) || (slots as number) < 1) return undefined
+    if (!Number.isInteger(slots) || (slots as number) < 0) return undefined
     return {
-      ...(Number.isInteger(cpus) && (cpus as number) > 0 ? { cpus: cpus as number } : {}),
+      ...(Number.isInteger(cpus) && (cpus as number) >= 0 ? { cpus: cpus as number } : {}),
       slots: slots as number,
       ...(Array.isArray(threads) && threads.every((thread) => Number.isInteger(thread))
         ? { threads: threads as number[] }

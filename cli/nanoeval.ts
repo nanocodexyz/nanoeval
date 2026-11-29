@@ -500,8 +500,8 @@ const usage = `nanoeval <command>
             [--package-archive]
             Attach a task runner on this machine to a run: it claims rows up to its own
             capacity (--slots, else the slot count of the run, else two slots for each
-            hardware thread it may use, less those of the other runners that share its
-            cache; a count above two a thread is taken and said in its log), fetches
+            hardware thread it may use, less what the other runners that share its
+            cache hold in flight; a count above two a thread is taken and said in its log), fetches
             their blobs by digest, boots each environment disk under a copy-on-write disk
             of its own, and reports to the run until the run is finished.
             It admits rows by the vCPUs their tasks declare: those of its rows in flight

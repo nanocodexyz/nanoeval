@@ -1773,11 +1773,12 @@ async function attend(
       { at: startedAt, name: 'runner.start' },
       { at: startedAt, ms: Date.now() - startedAt, name: 'runner.setup' },
     )
-  const peers = Peers.held(
-    threads,
-    await Peers.others({ alive: Peers.alive, cache, pid: process.pid }),
-  )
+  const share = async () =>
+    Peers.held(threads, await Peers.others({ alive: Peers.alive, cache, pid: process.pid }))
+  const peers = await share()
   const perThread = config.cpusPerThread === undefined ? Cpus.cpusPerThread : config.cpusPerThread
+  const whole =
+    perThread === null ? undefined : Cpus.vcpus(capabilities.cpus, { held: 0, perThread })
   const vcpus =
     perThread === null ? undefined : Cpus.vcpus(capabilities.cpus, { held: peers.cpus, perThread })
   const capacity: Admission.Capacity = {
@@ -1786,11 +1787,15 @@ async function attend(
     memoryMb: config.memoryMb ?? Math.floor(capabilities.memory_mb * hostUtilization),
     slots: config.slots ?? Cpus.slots(capabilities.cpus, peers.slots),
   }
-  await Peers.write(Peers.file({ cache, pid: process.pid, run: config.run }), {
-    ...(vcpus === undefined ? {} : { cpus: vcpus }),
-    slots: capacity.slots,
-    ...(threads ? { threads } : {}),
-  })
+  const own = Peers.file({ cache, pid: process.pid, run: config.run })
+  let published = ''
+  const publish = async (held: Peers.Peer) => {
+    const text = JSON.stringify({ ...held, ...(threads ? { threads } : {}) })
+    if (text === published) return
+    published = text
+    await Peers.write(own, JSON.parse(text) as Peers.Peer)
+  }
+  await publish({ cpus: 0, slots: 0 })
   if (!config.ready) {
     const helloAt = Date.now()
     try {
@@ -1878,18 +1883,21 @@ async function attend(
   const load = async (): Promise<Admission.Load> => {
     const rows = everything()
     const availableNow = config.memoryOvercommit && rows.length ? await availableMb() : undefined
+    const others = await share()
+    if (config.slots === undefined) capacity.slots = Cpus.slots(capabilities.cpus, others.slots)
+    if (perThread !== null)
+      capacity.cpus = Cpus.vcpus(capabilities.cpus, { held: others.cpus, perThread })
+    const cpus = rows.reduce(
+      (total, item) =>
+        total +
+        Math.min(Math.ceil(item.row.task.resources.cpus), whole ?? Infinity) *
+          Picker.slots(item.row.agent),
+      0,
+    )
+    const running = rows.reduce((total, item) => total + Picker.slots(item.row.agent), 0)
+    await publish({ cpus, slots: running })
     return {
-      ...(vcpus === undefined
-        ? {}
-        : {
-            cpus: rows.reduce(
-              (total, item) =>
-                total +
-                Math.min(Math.ceil(item.row.task.resources.cpus), vcpus) *
-                  Picker.slots(item.row.agent),
-              0,
-            ),
-          }),
+      ...(whole === undefined ? {} : { cpus }),
       ...(capacity.freeDiskMb === undefined ? {} : { freeDiskMb: await freeDiskMb([home, cache]) }),
       memoryMb: Admission.held(
         rows.map((item) => ({
@@ -1902,7 +1910,7 @@ async function attend(
           ? undefined
           : { availableMb: availableNow, memoryMb: capabilities.memory_mb },
       ),
-      running: rows.reduce((total, item) => total + Picker.slots(item.row.agent), 0),
+      running,
       starting: rows.filter((item) => item.stage === 'prepare' || item.stage === 'up').length,
     }
   }
