@@ -119,7 +119,7 @@ test('the configuration takes finishAmbiguity for a claude agent and refuses bad
     )
   for (const text of [
     'nanox=codex:gpt-6-luna:high:finish_ambiguity=on',
-    'nanox=codex-code-mode:gpt-6-luna:high:finish_ambiguity=on',
+    'nanox=codex:gpt-6-luna:high:finish_ambiguity=on',
   ])
     assert.throws(
       () => Config.parse({ ...config, agents: [parseAgent(text)] }),

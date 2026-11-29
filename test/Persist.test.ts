@@ -45,7 +45,6 @@ test('an agent names a finish that goes on with an unmet requirement', () => {
   assert.deepEqual(parseAgent('nanox-persist=codex:gpt-6-luna:high:persist_finish=on'), {
     id: 'nanox-persist',
     model: 'gpt-6-luna',
-    orchestration: 'direct',
     persistFinish: true,
     provider: 'codex',
     thinking: 'high',
@@ -54,7 +53,7 @@ test('an agent names a finish that goes on with an unmet requirement', () => {
     plain,
     'a=claude:claude-opus-5-5:persist_finish=on',
     'b=claude-direct:claude-opus-5-5:high:persist_finish=on',
-    'c=codex-code-mode:gpt-6-luna:high:persist_finish=on',
+    'c=codex:gpt-6-luna:high:persist_finish=on',
     'd=codex+preflight:gpt-6-luna:cell_yield_ms=120000:persist_finish=on',
     'e=claude:claude-haiku-5-5:high:branches=lazy2:refusal_fallback=session:cell_yield_ms=5000:brief_finish=on:fold_finish=on:low_effort_rounds=on:brief_final=on:lean_cells=on:escalate_model=claude-opus-5-5:escalate_tool_errors=3:escalate_context_tokens=150000:tool_result_tokens=2000:persist_finish=on',
   ])

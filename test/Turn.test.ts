@@ -12,7 +12,7 @@ const turn: Turn.Turn = {
   thinking: 'high',
 }
 
-test('a codex session is created with web search and without subagents', () => {
+test('a codex session is created with web search and subagents, as nanocode exec opens one', () => {
   assert.deepEqual(Turn.body(turn), {
     hand: 'slot',
     model: 'gpt-6-luna',
@@ -20,7 +20,6 @@ test('a codex session is created with web search and without subagents', () => {
     prompt: 'Write the greeting.',
     provider: 'codex',
     request_id: 'turn-1',
-    subagents: false,
     thinking: 'high',
   })
   assert.deepEqual(Turn.body({ ...turn, orchestration: 'direct' }), {
@@ -31,7 +30,6 @@ test('a codex session is created with web search and without subagents', () => {
     prompt: 'Write the greeting.',
     provider: 'codex',
     request_id: 'turn-1',
-    subagents: false,
     thinking: 'high',
   })
 })
@@ -43,7 +41,7 @@ test('a codex agent that names subagents=on sends subagents as true under every 
       ...Turn.body(plain),
       subagents: true,
     })
-    assert.equal(Turn.body(plain)['subagents'], false)
+    assert.equal('subagents' in Turn.body(plain), false)
   }
 })
 
@@ -142,7 +140,7 @@ test('a session of a closed task is sent no web search of its provider, and a se
     open.slice(0, -1) + ',"web_search":false}',
   )
   const codex =
-    '{"hand":"slot","model":"gpt-6-luna","payer":"plan","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":false,"thinking":"high"}'
+    '{"hand":"slot","model":"gpt-6-luna","payer":"plan","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","thinking":"high"}'
   assert.equal(JSON.stringify(Turn.body(turn)), codex)
   assert.equal(
     JSON.stringify(Turn.body({ ...turn, webSearch: false })),

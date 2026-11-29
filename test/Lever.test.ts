@@ -116,7 +116,7 @@ test('an agent names the ways its sessions end a turn at less cost', () => {
     () =>
       Config.parse({
         ...config,
-        agents: [parseAgent('nanox=codex-code-mode:gpt-6-luna:high:brief_finish=on')],
+        agents: [parseAgent('nanox=codex:gpt-6-luna:high:brief_finish=on')],
       }),
     /nanox has a briefFinish, which only a claude session takes/,
   )

@@ -193,7 +193,7 @@ const usage = `nanoeval <command>
             [--sandbox-budget-usd 0] [--model-budget-usd N] [--setup-sec 600] [--attach-sec 60]
             [--model-price MODEL=INPUT,CACHED,OUTPUT[,WRITE,WRITE_1H]]...
             [--model-requests-per-min [MODEL=]REQUESTS]... [--agent-max-sec N]
-            [--verifier-max-sec N] [--no-deadline]
+            [--verifier-max-sec N] [--deadline]
             [--lease-sec 60] [--claims 3] [--step-retries 3] [--poll-ms 250]
             [--disks keep|remove] [--free-disk-mb N] [--package-archive] [--verifier-cache]
             [--name NAME] [--wait]
@@ -278,10 +278,10 @@ const usage = `nanoeval <command>
             solution needs longer to verify can not pass under it. No task and no verifier
             changes. Every attempt of such a run carries verifierMaxSec, and a baseline
             under another limit is passed over and refused as for --agent-max-sec.
-            --no-deadline sends the sessions of the run no deadline with their turns: the
-            model is not told its time limit, and the run still ends an agent at it. A run
-            sends the deadline unless this is named, and a rerun of a run that sent none
-            sends none.
+            --deadline sends the sessions of the run a deadline with their turns, which
+            nanocode exec does not have: the model is told its time limit and is reminded of
+            it. Without it a run sends none, as --no-deadline also says, and the run still
+            ends an agent at its limit. A rerun of a run that sent none sends none.
             --model-requests-per-min gives the requests a minute the endpoint answers for a
             model, or for each model of the run where none is named: the run then sends
             the requests for that model, of every agent and the judge on it, one such
@@ -305,9 +305,10 @@ const usage = `nanoeval <command>
             the model credential, so none enters the slot. nanocode-codex and nanocode-claude
             run nanocode exec with that harness inside the slot the same way, from the slot's
             runtime nanocode (NANOEVAL_NANOCODE on the runner names another build).
-            A codex session calls the hand's tools directly, as Codex CLI does; codex-code-mode
-            has it call them from JavaScript cells (exec and wait) instead, and codex-jobs from
-            cells that also get nanocode's job tools. codex-direct is codex. A claude session
+            A codex session calls the hand's tools from JavaScript cells (exec and wait), as
+            nanocode exec does; codex-direct has it call them directly, as Codex CLI does, and
+            codex-jobs from cells that also get nanocode's job tools. codex-code-mode is codex.
+            A claude session
             calls the hand's tools from Code Mode cells; claude-direct gives its model the
             hand's Claude Code tools (Bash, Edit, Read, TaskStop, Write) directly instead.
             A claude or claude-direct agent that ends in :refusal_fallback=session
@@ -319,8 +320,8 @@ const usage = `nanoeval <command>
             A claude or codex session agent that ends in :cell_yield_ms=N
             (nano-y120=claude:claude-opus-5-5:high:cell_yield_ms=120000) has sessions whose
             Code Mode cells go back to the model as running after N milliseconds, where an
-            agent without it has the CELL_YIELD_MS of the Worker, or the 10 s of the protocol
-            where the Worker sets none. A claude or claude-direct agent that ends in
+            agent without it has the CELL_YIELD_MS of the Worker, or the 10 s of nanocode
+            where the Worker sets none, as the Worker of this repository does. A claude or claude-direct agent that ends in
             :brief_finish=on, :fold_finish=on or :low_effort_rounds=on has every turn of its
             sessions ask nanocode for that way of spending less on the end of a turn and on
             the rounds that wait for a cell (nano-cost=claude:claude-opus-5-5:high:
@@ -843,7 +844,7 @@ export function parseJudge(text: string): Config.Judge {
 export const oracle: Config.Agent = { id: 'oracle', model: 'solution', provider: 'oracle' }
 
 const orchestrations: Record<string, Config.Orchestration | undefined> = {
-  codex: 'direct',
+  codex: undefined,
   'codex-code-mode': undefined,
   'codex-direct': 'direct',
   'codex-jobs': 'jobs',
@@ -1427,8 +1428,7 @@ async function baselines(
 function harnessText(agent: Config.Agent): string {
   if (agent.provider === 'claude' && agent.orchestration === 'direct') return 'claude-direct'
   if (agent.provider !== 'codex') return Installed.name(agent)
-  if (agent.orchestration === 'direct') return 'codex'
-  return agent.orchestration ? 'codex-' + agent.orchestration : 'codex-code-mode'
+  return agent.orchestration ? 'codex-' + agent.orchestration : 'codex'
 }
 
 export function agentText(agent: Config.Agent): string {
@@ -2432,6 +2432,7 @@ async function main(
       config: { type: 'string' },
       'cpus-per-thread': { type: 'string' },
       days: { type: 'string' },
+      deadline: { default: false, type: 'boolean' },
       detach: { default: false, type: 'boolean' },
       disks: { type: 'string' },
       draws: { type: 'string' },
@@ -3775,7 +3776,7 @@ async function main(
         attachSec: Number(values['attach-sec']),
         claims: Number(values.claims),
         leaseSec: Number(values['lease-sec']),
-        ...(values['no-deadline'] ? { noDeadline: true as const } : {}),
+        ...(values.deadline ? {} : { noDeadline: true as const }),
         setupSec: Number(values['setup-sec']),
         stepRetries: Number(values['step-retries']),
         ...(values['verifier-max-sec']

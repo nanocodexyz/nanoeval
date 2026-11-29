@@ -115,7 +115,7 @@ test('the configuration takes finishCheck for a claude agent and refuses bad val
     )
   for (const text of [
     'nanox=codex:gpt-6-luna:high:finish_check=on',
-    'nanox=codex-code-mode:gpt-6-luna:high:finish_check=on',
+    'nanox=codex:gpt-6-luna:high:finish_check=on',
   ])
     assert.throws(
       () => Config.parse({ ...config, agents: [parseAgent(text)] }),

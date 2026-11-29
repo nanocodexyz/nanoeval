@@ -1,0 +1,1 @@
+PARITY-ROOT: run the shell step, spawn a child, wait for it, then finish.

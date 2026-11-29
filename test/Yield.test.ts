@@ -32,7 +32,7 @@ test('an agent names the yield time of the cells of its sessions', () => {
   assert.equal(agentText(yielding), 'nano-y120=claude:claude-opus-5-5:high:cell_yield_ms=120000')
   for (const text of [
     'b=claude-direct:claude-opus-5-5:branches=2:refusal_fallback=return_once:cell_yield_ms=45000',
-    'nanoxc=codex-code-mode:gpt-6-luna:cell_yield_ms=30000',
+    'nanoxc=codex:gpt-6-luna:cell_yield_ms=30000',
     'nanoxp=codex+preflight:gpt-6-luna:high:branches=3:cell_yield_ms=1',
     'nano-s=claude:claude-opus-5-5:refusal_fallback=session:cell_yield_ms=600000',
   ])

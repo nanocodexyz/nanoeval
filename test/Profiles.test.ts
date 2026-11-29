@@ -37,7 +37,6 @@ test('an agent names prompt_variant and tool_profile last in the order of the op
   assert.deepEqual(parseAgent(both), {
     id: 'nano-gc',
     model: 'kimi-k3.1-pro',
-    orchestration: 'direct',
     promptVariant: 'compact',
     provider: 'codex',
     thinking: 'high',
@@ -46,7 +45,7 @@ test('an agent names prompt_variant and tool_profile last in the order of the op
   for (const text of [
     both,
     'a=codex:kimi-k3.1-pro:prompt_variant=compact',
-    'b=codex-code-mode:kimi-k3.1-pro:high:tool_profile=lean',
+    'b=codex:kimi-k3.1-pro:high:tool_profile=lean',
     'c=codex-jobs:kimi-k3.1-pro:medium:persist_finish=on:prompt_variant=compact',
   ])
     assert.equal(agentText(parseAgent(text)), text)

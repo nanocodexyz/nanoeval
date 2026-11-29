@@ -127,7 +127,7 @@ test('the configuration takes clearingCacheFloors for a claude agent and refuses
     )
   for (const text of [
     'nanox=codex:gpt-6-luna:high:clearing_cache_floors=on',
-    'nanox=codex-code-mode:gpt-6-luna:high:clearing_cache_floors=on',
+    'nanox=codex:gpt-6-luna:high:clearing_cache_floors=on',
   ])
     assert.throws(
       () => Config.parse({ ...config, agents: [parseAgent(text)] }),

@@ -119,7 +119,7 @@ test('the configuration takes codesign as false for a claude agent and refuses o
     )
   for (const text of [
     'nanox=codex:gpt-6-luna:high:codesign=off',
-    'nanox=codex-code-mode:gpt-6-luna:high:codesign=off',
+    'nanox=codex:gpt-6-luna:high:codesign=off',
     'nanox=claude-code:claude-opus-5-5:high:codesign=off',
   ])
     assert.throws(

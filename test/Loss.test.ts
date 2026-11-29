@@ -202,7 +202,7 @@ test('the configuration takes the six loss levers for a claude agent and refuses
       )
   for (const text of [
     'nanox=codex:gpt-6-luna:high:skip_finish_check=on',
-    'nanox=codex-code-mode:gpt-6-luna:high:result_effort=low',
+    'nanox=codex:gpt-6-luna:high:result_effort=low',
     'nanox=codex:gpt-6-luna:high:yield_share=25',
   ])
     assert.throws(

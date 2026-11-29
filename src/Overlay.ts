@@ -10,13 +10,13 @@ export class PendingError extends Error {
 
 export const format = 'nanoeval-overlay/1'
 
-export type Harness = 'claude' | 'claude-direct' | 'codex' | 'codex-code-mode' | 'codex-jobs'
+export type Harness = 'claude' | 'claude-direct' | 'codex' | 'codex-direct' | 'codex-jobs'
 
 export const harnesses: Record<Harness, Pick<Config.Agent, 'orchestration' | 'provider'>> = {
   claude: { provider: 'claude' },
   'claude-direct': { orchestration: 'direct', provider: 'claude' },
-  codex: { orchestration: 'direct', provider: 'codex' },
-  'codex-code-mode': { provider: 'codex' },
+  codex: { provider: 'codex' },
+  'codex-direct': { orchestration: 'direct', provider: 'codex' },
   'codex-jobs': { orchestration: 'jobs', provider: 'codex' },
 }
 

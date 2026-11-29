@@ -40,14 +40,13 @@ test('an agent names verification_requested last in the order of the options, an
   assert.deepEqual(parseAgent(verified), {
     id: 'nanox-v',
     model: 'gpt-6-luna',
-    orchestration: 'direct',
     provider: 'codex',
     thinking: 'high',
     verificationRequested: true,
   })
   for (const text of [
     verified,
-    'a=codex-code-mode:gpt-6-luna:high:verification_requested=on',
+    'a=codex:gpt-6-luna:high:verification_requested=on',
     'b=codex:gpt-6-luna:high:persist_finish=on:verification_requested=on',
   ])
     assert.equal(agentText(parseAgent(text)), text)
@@ -69,7 +68,7 @@ test('the configuration takes verificationRequested for a codex agent and refuse
       agents: [
         parseAgent('nanox=codex:gpt-6-luna:high'),
         parseAgent(verified),
-        parseAgent('nanoc-v=codex-code-mode:gpt-6-luna:high:verification_requested=on'),
+        parseAgent('nanoc-v=codex:gpt-6-luna:high:verification_requested=on'),
       ],
     }).agents.map((agent) => [agent.id, agent.verificationRequested]),
     [

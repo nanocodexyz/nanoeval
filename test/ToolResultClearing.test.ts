@@ -193,7 +193,7 @@ test('the configuration takes toolResultClearing for a claude agent and refuses 
     )
   for (const text of [
     'nanox=codex:gpt-6-luna:high:tool_result_clearing=2/10000',
-    'nanox=codex-code-mode:gpt-6-luna:high:tool_result_clearing=2/10000',
+    'nanox=codex:gpt-6-luna:high:tool_result_clearing=2/10000',
   ])
     assert.throws(
       () => Config.parse({ ...config, agents: [parseAgent(text)] }),

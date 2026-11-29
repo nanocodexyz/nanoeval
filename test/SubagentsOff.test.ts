@@ -87,7 +87,7 @@ test('an agent names subagents=off after tool_result_clearing in the order of th
     assert.throws(() => parseAgent(text), usage)
 })
 
-const codexOn = 'luna-opuscfg=codex-code-mode:gpt-6-luna:high:subagents=on'
+const codexOn = 'luna-opuscfg=codex:gpt-6-luna:high:subagents=on'
 
 test('a codex agent names subagents=on in the same place, and its text reads back', () => {
   assert.deepEqual(parseAgent(codexOn), {
@@ -100,7 +100,6 @@ test('a codex agent names subagents=on in the same place, and its text reads bac
   assert.deepEqual(parseAgent('nanox=codex:gpt-6-luna:high:subagents=on'), {
     id: 'nanox',
     model: 'gpt-6-luna',
-    orchestration: 'direct',
     provider: 'codex',
     subagents: true,
     thinking: 'high',
@@ -170,7 +169,7 @@ test('the configuration takes subagents as false for a claude agent and true for
     )
   for (const text of [
     'nanox=codex:gpt-6-luna:high:subagents=off',
-    'nanox=codex-code-mode:gpt-6-luna:high:subagents=off',
+    'nanox=codex:gpt-6-luna:high:subagents=off',
     'nanox=claude-code:claude-opus-5-5:medium:subagents=off',
   ])
     assert.throws(
@@ -231,7 +230,7 @@ test('a turn sends subagents as false only for an agent that names it, and an ag
   const codex: Turn.Turn = { ...turn, model: 'gpt-6-luna', provider: 'codex' }
   assert.equal(
     JSON.stringify(Turn.body(codex)),
-    '{"hand":"slot","model":"gpt-6-luna","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":false,"thinking":"medium"}',
+    '{"hand":"slot","model":"gpt-6-luna","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","thinking":"medium"}',
   )
   assert.equal(
     Turn.sent(codex, input),

@@ -281,7 +281,7 @@ test('an agent names the bound of the result of a code cell in tokens', () => {
     () =>
       Config.parse({
         ...config,
-        agents: [parseAgent('nanox=codex-code-mode:gpt-6-luna:high:tool_result_tokens=2000')],
+        agents: [parseAgent('nanox=codex:gpt-6-luna:high:tool_result_tokens=2000')],
       }),
     /nanox has a toolResultTokens, which only a claude session takes/,
   )

@@ -258,8 +258,9 @@ const longCell =
   storeKind === 'directory' &&
   !gateway &&
   taskNames.includes('write-greeting')
-const longCellSec = 12
-const cellYieldMs = /"CELL_YIELD_MS": "(\d+)"/.exec(Fs.readFileSync('wrangler.jsonc', 'utf8'))?.[1]
+const longCellSec = 6
+const cellYieldMs =
+  /"CELL_YIELD_MS": "(\d+)"/.exec(Fs.readFileSync('wrangler.jsonc', 'utf8'))?.[1] ?? '10000'
 const namedYieldMs = 3000
 const namedCellSec = 6
 
@@ -2038,7 +2039,7 @@ async function main(): Promise<void> {
                               : 'nanocode',
                           model: subagent ? 'claude-haiku-5-5' : realModel,
                           provider: 'claude',
-                          ...(subagent ? { thinking: 'low' } : {}),
+                          ...(subagent ? { cellYieldMs: 120_000, thinking: 'low' } : {}),
                         },
                       ]
                     : [
@@ -3153,7 +3154,9 @@ async function main(): Promise<void> {
           ' s ends in the exec that started it, and its model asks for no wait',
       )
       assert.ok(
-        longCells.every((request) => request.exec?.includes(' ' + cellYieldMs + ' ms')),
+        longCells.every((request) =>
+          request.exec?.includes('yields (default ' + cellYieldMs + ' ms'),
+        ),
         'the exec tool tells the model that a cell yields after the ' +
           cellYieldMs +
           ' ms of CELL_YIELD_MS',
@@ -3162,8 +3165,8 @@ async function main(): Promise<void> {
         namedCells.length > 0 &&
           namedCells.every(
             (request) =>
-              request.exec?.includes(' ' + namedYieldMs + ' ms') &&
-              !request.exec.includes(' ' + cellYieldMs + ' ms'),
+              request.exec?.includes('yields (default ' + namedYieldMs + ' ms') &&
+              !request.exec.includes('yields (default ' + cellYieldMs + ' ms'),
           ),
         'the exec tool of the agent that names cellYieldMs tells its model that a cell yields after its ' +
           namedYieldMs +
@@ -3173,7 +3176,9 @@ async function main(): Promise<void> {
           JSON.stringify(namedCells.map((request) => / (\d+) ms/.exec(request.exec ?? '')?.[1])),
       )
       assert.ok(
-        longCells.every((request) => !request.exec?.includes(' ' + namedYieldMs + ' ms')),
+        longCells.every(
+          (request) => !request.exec?.includes('yields (default ' + namedYieldMs + ' ms'),
+        ),
         'the agent that names no cellYieldMs is not told the yield time of the one that does',
       )
       assert.deepEqual(
@@ -5283,9 +5288,9 @@ async function main(): Promise<void> {
       assert.ok(
         directRequests.every(
           (request) =>
-            !request.tools.includes('spawn_agent') && !request.cells.includes('spawn_agent'),
+            request.tools.includes('spawn_agent') || request.cells.includes('spawn_agent'),
         ),
-        'a codex session is given no tool that starts a subagent, as a tool of its own or of its cells',
+        'a codex session is given the tool that starts a subagent, as a tool of its own or of its cells, as in nanocode exec',
       )
       assert.deepEqual(
         directRequests.flatMap((request) =>

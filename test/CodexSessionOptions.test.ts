@@ -35,14 +35,13 @@ test('a codex agent names the codex session options after clearing_cache_floors,
     maxOutputTokens: 32000,
     minWaitMs: 2000,
     model: 'deepseek-v4-pro',
-    orchestration: 'direct',
     provider: 'codex',
     thinking: 'high',
   })
   for (const text of [
     all,
     'a=codex:gpt-6-luna:high:lenient_patches=on',
-    'b=codex-code-mode:kimi-k3.1-pro:medium:min_wait_ms=1500',
+    'b=codex:kimi-k3.1-pro:medium:min_wait_ms=1500',
     'c=codex-jobs:glm-5.3:high:max_output_tokens=16000',
     'd=codex:gpt-6-luna:xhigh:persist_finish=on:context_window=200000',
     'e=codex:gpt-6-luna:high:subagents=off:clearing_cache_floors=on:lenient_patches=on',
@@ -116,7 +115,7 @@ test('a codex turn sends the session options in snake case, and a turn without t
   assert.deepEqual(body, Turn.body(codex))
   assert.equal(
     JSON.stringify(Turn.body(codex)),
-    '{"hand":"slot","model":"deepseek-v4-pro","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","subagents":false,"thinking":"high"}',
+    '{"hand":"slot","model":"deepseek-v4-pro","prompt":"Write the greeting.","provider":"codex","request_id":"turn-1","thinking":"high"}',
   )
   const sent = JSON.parse(Turn.sent(named, input))
   assert.equal(sent.min_wait_ms, 2000)

@@ -122,7 +122,7 @@ test('the configuration takes finishRetries for a claude agent and refuses bad v
     )
   for (const text of [
     'nanox=codex:gpt-6-luna:high:finish_retries=1',
-    'nanox=codex-code-mode:gpt-6-luna:high:finish_retries=1',
+    'nanox=codex:gpt-6-luna:high:finish_retries=1',
   ])
     assert.throws(
       () => Config.parse({ ...config, agents: [parseAgent(text)] }),
