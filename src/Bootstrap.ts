@@ -22,6 +22,7 @@ export const files = {
   config: 'runner.json',
   hand: 'nanocode',
   marks: 'bootstrap.marks',
+  revision: 'nanocode.revision',
   runner: 'runner.mjs',
   script: 'bootstrap.sh',
   tools: 'krun',

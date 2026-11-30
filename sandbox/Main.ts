@@ -2,6 +2,7 @@ import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
 import { parseArgs } from 'node:util'
 import type * as Config from '../src/Config.ts'
+import * as Bootstrap from '../src/Bootstrap.ts'
 import * as Pins from '../src/Pins.ts'
 import * as Slot from '../src/Slot.ts'
 import * as Runner from './Runner.ts'
@@ -20,7 +21,13 @@ if (positionals[0] !== 'runner' || !values.config) {
   console.error('usage: runner --config FILE [--detach] [--cache DIR] [--store DIR]')
   process.exit(2)
 }
-process.env['NANOEVAL_NANOCODE_REVISION'] ||= Pins.release(Slot.runtime.release)
+process.env['NANOEVAL_NANOCODE_REVISION'] ||=
+  (
+    await Fs.readFile(
+      Path.join(Path.dirname(process.argv[1]!), Bootstrap.files.revision),
+      'utf8',
+    ).catch(() => undefined)
+  )?.trim() || Pins.release(Slot.runtime.release)
 const file = Path.resolve(values.config)
 const home = Path.dirname(file)
 if (values.detach) {

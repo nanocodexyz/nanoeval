@@ -8,6 +8,7 @@ import * as Esbuild from 'esbuild'
 import * as Store from '../sandbox/Store.ts'
 import * as Bootstrap from '../src/Bootstrap.ts'
 import type * as Eval from '../src/Eval.ts'
+import * as Pins from '../src/Pins.ts'
 import * as Slot from '../src/Slot.ts'
 
 export class BuildError extends Error {
@@ -127,6 +128,12 @@ export async function build(options: build.Options): Promise<Eval.Blob & { file:
   } else await tools(Path.join(staging, Bootstrap.files.tools))
   await bundle(Path.join(staging, Bootstrap.files.runner))
   await Fs.copyFile(Path.join(repository, 'sandbox', 'slot.sh'), Path.join(staging, 'slot.sh'))
+  await Fs.writeFile(
+    Path.join(staging, Bootstrap.files.revision),
+    (options.hand
+      ? (options.handRevision ?? Pins.file((await Store.digest(options.hand)).digest))
+      : Pins.release(Slot.runtime.release)) + '\n',
+  )
   if (options.hand)
     await Fs.copyFile(
       options.hand,
@@ -153,6 +160,7 @@ export declare namespace build {
   type Options = {
     cache: string
     hand?: string
+    handRevision?: string
     out: string
     tools?: string
   }

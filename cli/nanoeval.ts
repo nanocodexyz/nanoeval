@@ -584,10 +584,12 @@ const usage = `nanoeval <command>
             before that, and leaves once no row that is left does. A row whose timeouts no
             sandbox of that length covers is taken in the first --setup-sec of a sandbox,
             and ends as an error, without another claim, if the sandbox ends first.
-  runtime   --out FILE [--cache DIR] [--hand FILE] [--publish --url URL --token T]
+  runtime   --out FILE [--cache DIR] [--hand FILE [--hand-revision LABEL]]
+            [--publish --url URL --token T]
             Build the archive a remote sandbox starts its runner from: the bundled runner,
             slot.sh, the static launcher, guest and relay, and the pinned hand, or the
-            hand FILE that --hand names. With --publish, put it in the Worker's blob store
+            hand FILE that --hand names, which runners report as LABEL or else by its
+            SHA-256. With --publish, put it in the Worker's blob store
             and print the SHA-256 that run --runtime-blob and sandbox --runtime-blob take.
   version   --url URL --token T
             Print the protocol and the commit of the Worker and of this checkout. A runner
@@ -2482,6 +2484,7 @@ async function main(
       failed: { default: false, type: 'boolean' },
       'free-disk-mb': { type: 'string' },
       hand: { type: 'string' },
+      'hand-revision': { type: 'string' },
       'hand-profile': { default: 'release', type: 'string' },
       home: { type: 'string' },
       host: { default: '127.0.0.1', type: 'string' },
@@ -3128,7 +3131,12 @@ async function main(
               token: required(values.token, 'token'),
               url: required(values.url, 'url'),
             }),
-            { cache, out, ...(values.hand ? { hand: Path.resolve(values.hand) } : {}) },
+            {
+              cache,
+              out,
+              ...(values.hand ? { hand: Path.resolve(values.hand) } : {}),
+              ...(values['hand-revision'] ? { handRevision: values['hand-revision'] } : {}),
+            },
           )),
           file: out,
         }
@@ -3136,6 +3144,7 @@ async function main(
           cache,
           out,
           ...(values.hand ? { hand: Path.resolve(values.hand) } : {}),
+          ...(values['hand-revision'] ? { handRevision: values['hand-revision'] } : {}),
         })
     console.log(built.file + ': sha256 ' + built.digest + ', ' + built.bytes + ' bytes')
     return
