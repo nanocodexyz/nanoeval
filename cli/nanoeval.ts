@@ -3533,6 +3533,7 @@ async function main(
     const handle = opened.handle
     const sandbox = E2b.connect(handle)
     const answered = await api.attach(run, {
+      ...(values.backend ? { backend: backend as 'krun' | 'ns' } : {}),
       leftSec,
       ...(values['runtime-blob'] ? { runtime: runtime.digest } : {}),
       ...(values['runner-url'] ? { url: values['runner-url'].replace(/\/+$/, '') } : {}),

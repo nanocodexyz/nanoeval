@@ -65,6 +65,7 @@ type SandboxRow = {
 }
 
 type RunnerRow = {
+  backend: 'krun' | 'ns' | null
   capabilities: string | null
   drained: string | null
   ends_at: number | null
@@ -301,6 +302,7 @@ export class Run extends DurableObject<Env> {
       ['model_requests', 'wait', 'INTEGER'],
       ['runners', 'drained', 'TEXT'],
       ['runners', 'ends_at', 'INTEGER'],
+      ['runners', 'backend', 'TEXT'],
       ['runners', 'runtime', 'TEXT'],
       ['runners', 'url', 'TEXT'],
     ]
@@ -2302,9 +2304,13 @@ export class Run extends DurableObject<Env> {
     const runtime = body?.runtime
     if (runtime !== undefined && !(typeof runtime === 'string' && /^[0-9a-f]{64}$/.test(runtime)))
       throw new Refusal(400, 'runtime is the SHA-256 of the archive the runner starts from')
+    const backend = body?.backend
+    if (backend !== undefined && backend !== 'krun' && backend !== 'ns')
+      throw new Refusal(400, 'backend is krun or ns, the slots the runner boots disks in')
     const runner = this.register(null)
     if (left !== undefined)
       this.update('runners', runner, { ends_at: Date.now() + Math.floor(left * 1000) })
+    if (backend !== undefined) this.update('runners', runner, { backend })
     if (runtime !== undefined) this.update('runners', runner, { runtime })
     if (url !== undefined) this.update('runners', runner, { url })
     return this.runnerConfig(runner)
@@ -2952,7 +2958,8 @@ export class Run extends DurableObject<Env> {
     }
     if (body.error) refuse(body.error)
     const capabilities = body.capabilities
-    if (config.sandbox.backend === 'krun' && !capabilities.krun)
+    const backend = runner.backend ?? config.sandbox.backend
+    if (backend === 'krun' && !capabilities.krun)
       refuse('the sandbox cannot start libkrun microVMs for the krun backend')
     if (config.agents.some((agent) => agent.branches) && !capabilities.fork)
       refuse('the run branches its agents, and the slots of this runner cannot fork')
@@ -2964,12 +2971,12 @@ export class Run extends DurableObject<Env> {
       refuse(
         'the run picks branches with a verifier, and this runner cannot fork probe slots for it',
       )
-    if (Config.kind(config.sandbox.backend) !== Config.kind(capabilities.backend))
+    if (Config.kind(backend) !== Config.kind(capabilities.backend))
       refuse(
         'the runner was set up for the ' +
           capabilities.backend +
           ' backend, and the run has ' +
-          Config.kind(config.sandbox.backend) +
+          Config.kind(backend) +
           ' environments',
       )
     if (capabilities.network !== config.sandbox.network)
