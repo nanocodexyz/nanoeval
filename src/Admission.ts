@@ -7,6 +7,7 @@ export type Capacity = {
 
 export type Load = {
   cpus?: number
+  disk?: Offer['disk']
   freeDiskMb?: number
   memoryMb: number
   running: number
@@ -16,8 +17,45 @@ export type Load = {
 export type Offer = {
   capacityMb: number
   cpus?: { capacity: number; free: number }
+  disk?: { cached: readonly string[]; freeMb: number }
   memoryMb: number
   slots: number
+}
+
+export type Disk = { bytes: number; digest: string; storageMb: number }
+
+export type Sizes = { ratio?: number; unpackedMb: ReadonlyMap<string, number> }
+
+export function unpackedMb(disk: Disk, sizes: Sizes): number {
+  const measured = sizes.unpackedMb.get(disk.digest)
+  if (measured !== undefined) return measured
+  if (sizes.ratio === undefined) return disk.storageMb
+  return Math.min(disk.storageMb, Math.ceil((disk.bytes * sizes.ratio) / 2 ** 20))
+}
+
+export function ratio(
+  measured: readonly { bytes: number; unpackedMb: number }[],
+): number | undefined {
+  const ratios = measured
+    .filter((entry) => entry.bytes > 0)
+    .map((entry) => (entry.unpackedMb * 2 ** 20) / entry.bytes)
+  return ratios.length ? Math.max(...ratios) : undefined
+}
+
+export function diskMb(input: {
+  cached?: readonly string[]
+  disks: readonly Disk[]
+  sizes: Sizes
+  writesMb: number
+}): number {
+  const seen = new Set(input.cached ?? [])
+  let total = input.writesMb
+  for (const disk of input.disks) {
+    if (seen.has(disk.digest)) continue
+    seen.add(disk.digest)
+    total += unpackedMb(disk, input.sizes) + Math.ceil(disk.bytes / 2 ** 20)
+  }
+  return total
 }
 
 export type Life = {
@@ -31,6 +69,12 @@ export type Share = {
   runners: number
   wholeSec: number
 }
+
+export const cpusPerThread = 1
+
+export const hostUtilization = 0.8
+
+export const slotsPerThread = 2
 
 export function clamp(requestedMemoryMb: number, capacity: Pick<Capacity, 'memoryMb'>): number {
   return Math.min(requestedMemoryMb, capacity.memoryMb)
@@ -97,6 +141,7 @@ export function offer(load: Load, capacity: Capacity): Offer {
   return {
     capacityMb: capacity.memoryMb,
     ...(cpus ? { cpus } : {}),
+    ...(load.disk ? { disk: load.disk } : {}),
     memoryMb: Math.max(0, capacity.memoryMb - load.memoryMb),
     slots: blocked ? 0 : capacity.freeDiskMb === undefined ? free : Math.min(free, 1),
   }
@@ -127,11 +172,18 @@ export function wholeFirst(share: Share): boolean {
 }
 
 export function fill<T>(
-  candidates: readonly { cpus: number; item: T; memoryMb: number; slots?: number }[],
+  candidates: readonly {
+    cpus: number
+    diskMb?: number
+    item: T
+    memoryMb: number
+    slots?: number
+  }[],
   offered: Offer & { wholeLast?: boolean },
 ): T[] {
   const chosen: T[] = []
   let cpus = offered.cpus?.free ?? 0
+  let diskMb = offered.disk?.freeMb ?? Infinity
   let memoryMb = offered.memoryMb
   let slots = 0
   const idle = offered.memoryMb >= offered.capacityMb
@@ -152,6 +204,9 @@ export function fill<T>(
     if (needed > memoryMb) continue
     const threads = offered.cpus ? Math.min(candidate.cpus * weight, offered.cpus.capacity) : 0
     if (threads > cpus) continue
+    const disk = offered.disk ? (candidate.diskMb ?? 0) : 0
+    if (disk > diskMb && !(idle && !chosen.length)) continue
+    diskMb -= disk
     cpus -= threads
     memoryMb -= needed
     slots += alone ? offered.slots : weight

@@ -818,10 +818,11 @@ const usage = `nanoeval <command>
             --baseline main. Without --baseline it is the run before this one that holds
             these arms and tasks; the first such run of a lab has none, says so, and gets
             no verdict. It exits 3 on a regression, 1 when a row errored, 0 otherwise.
-  scale     --url URL --token T RUN --max-sandboxes N --budget-usd X [--provider e2b|gateway]
-            [--template NAME] [--sandbox-lease-sec N] [--sandbox-timeout-sec N]
-            [--runtime-blob SHA256] [--runner-url URL] [--backend krun|ns] [--slots N]
-            [--memory-mb N] [--memory-overcommit] [--cpus-per-thread N]
+  scale     --url URL --token T (RUN | --all) (--max-sandboxes N | --max) --budget-usd X
+            [--provider e2b|gateway] [--template NAME] [--sandbox-lease-sec N]
+            [--sandbox-timeout-sec N] [--runtime-blob SHA256] [--runner-url URL]
+            [--backend krun|ns] [--slots N] [--memory-mb N] [--memory-overcommit]
+            [--cpu-overcommit] [--cpus-per-thread N]
             Let a run open sandboxes itself, e2b by default, paid by the Worker's access key
             (worker --e2b-wallet) up to --budget-usd, also one that was created with
             --sandboxes 0 and attached runners: while rows wait and no runner has room it
@@ -832,7 +833,14 @@ const usage = `nanoeval <command>
             --memory-overcommit and --cpus-per-thread. With --sandbox-lease-sec the run pays
             for a sandbox by that lease and extends it before it ends, up to its lifetime.
             Scaling again replaces these settings; a run that opens sandboxes of one
-            provider is not scaled on another.
+            provider is not scaled on another. --max picks the cheapest template that fits
+            each waiting row, opens as many sandboxes at once as the waiting rows fill while
+            the budget and the access key's limit pay their first lease, admits rows in each
+            by what the machine uses (--memory-overcommit, --cpu-overcommit), and closes a
+            sandbox once no waiting row fits it. --all scales every run of the Worker that
+            has rows left, each with its share of --budget-usd by its rows left. On e2b a
+            sandbox is bought by a lease and extended while its rows run, up to 24 hours,
+            and a budget above what the access key may still spend is refused.
   cancel    --url URL --token T RUN
             Cancel a run: its rows that have not ended end as cancelled, and its sandboxes
             are closed.
@@ -1885,6 +1893,7 @@ export function summary(
         ? ' of a budget of $' + status['spend'].sandboxBudgetUsd
         : '') +
       sandboxRows(status['spend'].sandboxes),
+    ...(status['wallet'] ? [walletLine(status['wallet'])] : []),
   ]
   const usd = (value: unknown) => '$' + Number(value).toFixed(4)
   const offset = (at: unknown) =>
@@ -2531,6 +2540,9 @@ async function main(
       location: { type: 'string' },
       'memory-mb': { type: 'string' },
       'max-sandboxes': { type: 'string' },
+      all: { default: false, type: 'boolean' },
+      'cpu-overcommit': { default: false, type: 'boolean' },
+      max: { default: false, type: 'boolean' },
       'memory-overcommit': { default: false, type: 'boolean' },
       'model-budget-usd': { type: 'string' },
       'model-price': { multiple: true, type: 'string' },
@@ -4160,6 +4172,24 @@ async function main(
     }
   }
 
+  if (command === 'scale' && values.all) {
+    const budgetUsd = Number(required(values['budget-usd'], 'budget-usd'))
+    const running = (await api.runs()).runs.filter(
+      (entry) =>
+        entry.state === 'running' &&
+        entry.counts &&
+        entry.counts.unclaimed + entry.counts.active > 0,
+    )
+    if (!running.length) throw new Error('no run of the Worker has rows left to scale')
+    const left = running.map((entry) => entry.counts!.unclaimed + entry.counts!.active)
+    const total = left.reduce((sum, rows) => sum + rows, 0)
+    for (const [index, entry] of running.entries()) {
+      const spent = Number((await api.status(entry.id))['spend']?.sandboxUsd ?? 0)
+      const share = spent + (budgetUsd * left[index]!) / total
+      console.log(scaledLine(entry.id, await api.scale(entry.id, scaleBody(values, share))))
+    }
+    return
+  }
   const run = await runId(api, required(rest[0], 'RUN'))
   const runIds =
     command === 'arms' || command === 'compare' || command === 'oracle'
@@ -4268,45 +4298,11 @@ async function main(
   }
   if (command === 'cancel') console.log(JSON.stringify(await api.cancel(run)))
   if (command === 'scale') {
-    const provider = values.provider === 'local' ? 'e2b' : values.provider
-    if (provider !== 'e2b' && provider !== 'gateway')
-      throw new Error('a run is scaled on the e2b or the gateway provider')
-    const scaled = await api.scale(run, {
-      ...(values.backend ? { backend: values.backend as 'krun' | 'ns' } : {}),
-      budgetUsd: Number(required(values['budget-usd'], 'budget-usd')),
-      ...(values['cpus-per-thread'] ? { cpusPerThread: Number(values['cpus-per-thread']) } : {}),
-      ...(values['sandbox-lease-sec']
-        ? { leaseSec: seconds(values['sandbox-lease-sec'], 'sandbox-lease-sec') }
-        : {}),
-      max: Number(required(values['max-sandboxes'], 'max-sandboxes')),
-      ...(values['memory-mb'] ? { memoryMb: Number(values['memory-mb']) } : {}),
-      ...(values['memory-overcommit'] ? { memoryOvercommit: true as const } : {}),
-      provider,
-      ...(values['runtime-blob'] ? { runtime: values['runtime-blob'] } : {}),
-      ...(values.slots ? { slots: Number(values.slots) } : {}),
-      ...(values.template ? { template: values.template } : {}),
-      ...(values['sandbox-timeout-sec']
-        ? { timeoutSec: seconds(values['sandbox-timeout-sec'], 'sandbox-timeout-sec') }
-        : {}),
-      ...(values['runner-url'] ? { url: values['runner-url'].replace(/\/+$/, '') } : {}),
-    })
-    console.log(
-      'run ' +
-        run +
-        ' opens up to ' +
-        scaled.max +
-        ' ' +
-        scaled.provider +
-        ' sandboxes of ' +
-        scaled.timeoutSec +
-        ' s while rows wait, within $' +
-        scaled.budgetUsd +
-        ' ($' +
-        scaled.spentUsd.toFixed(6) +
-        ' spent); ' +
-        scaled.waiting +
-        ' rows wait',
+    const scaled = await api.scale(
+      run,
+      scaleBody(values, Number(required(values['budget-usd'], 'budget-usd'))),
     )
+    console.log(scaledLine(run, scaled))
   }
   if (command === 'export') {
     const out = required(values.out, 'out')
@@ -4318,6 +4314,101 @@ async function main(
     if (rest[2]) process.stdout.write(await api.artifactBytes(run, attempt, rest[2]))
     else console.log(JSON.stringify(await api.attempt(run, attempt), null, 2))
   }
+}
+
+export function scaleBody(
+  values: Record<string, string | boolean | string[] | undefined>,
+  budgetUsd: number,
+): Protocol.Scale {
+  const text = (name: string) => (typeof values[name] === 'string' ? values[name] : undefined)
+  const required = (value: string | undefined, name: string): string => {
+    if (!value) throw new Error('--' + name + ' is required')
+    return value
+  }
+  const seconds = (value: string | undefined, name: string): number => {
+    const parsed = Number(value)
+    if (!Number.isFinite(parsed) || parsed <= 0)
+      throw new Error('--' + name + ' is a number of seconds above zero, not ' + value)
+    return parsed
+  }
+  const provider =
+    text('provider') === 'local' || text('provider') === undefined ? 'e2b' : text('provider')
+  if (provider !== 'e2b' && provider !== 'gateway')
+    throw new Error('a run is scaled on the e2b or the gateway provider')
+  const max = values['max'] === true
+  if (max && text('template'))
+    throw new Error('--max picks the template of each row: name --template or --max, not both')
+  return {
+    ...(max ? { auto: true as const } : {}),
+    ...(text('backend') ? { backend: text('backend') as 'krun' | 'ns' } : {}),
+    budgetUsd,
+    ...(max || values['cpu-overcommit'] ? { cpuOvercommit: true as const } : {}),
+    ...(text('cpus-per-thread') ? { cpusPerThread: Number(text('cpus-per-thread')) } : {}),
+    ...(text('sandbox-lease-sec')
+      ? { leaseSec: seconds(text('sandbox-lease-sec'), 'sandbox-lease-sec') }
+      : {}),
+    ...(text('max-sandboxes') || !max
+      ? { max: Number(required(text('max-sandboxes'), 'max-sandboxes')) }
+      : {}),
+    ...(text('memory-mb') ? { memoryMb: Number(text('memory-mb')) } : {}),
+    ...(max || values['memory-overcommit'] ? { memoryOvercommit: true as const } : {}),
+    provider,
+    ...(text('runtime-blob') ? { runtime: text('runtime-blob')! } : {}),
+    ...(text('slots') ? { slots: Number(text('slots')) } : {}),
+    ...(text('template') ? { template: text('template')! } : {}),
+    ...(text('sandbox-timeout-sec')
+      ? { timeoutSec: seconds(text('sandbox-timeout-sec'), 'sandbox-timeout-sec') }
+      : {}),
+    ...(text('runner-url') ? { url: text('runner-url')!.replace(/\/+$/, '') } : {}),
+  }
+}
+
+export function scaledLine(run: string, scaled: Protocol.Scaled): string {
+  return (
+    'run ' +
+    run +
+    ' opens up to ' +
+    scaled.max +
+    ' ' +
+    scaled.provider +
+    ' sandboxes of ' +
+    scaled.timeoutSec +
+    ' s while rows wait, within $' +
+    scaled.budgetUsd.toFixed(6) +
+    ' ($' +
+    scaled.spentUsd.toFixed(6) +
+    ' spent' +
+    (scaled.keyUsd === undefined
+      ? ''
+      : ', $' + scaled.keyUsd.toFixed(6) + ' left on the access key') +
+    '); ' +
+    scaled.waiting +
+    ' rows wait'
+  )
+}
+
+export function walletLine(wallet: {
+  error?: string
+  owedUsd: number
+  remainingUsd?: number
+  sandboxBudgetUsd: number
+  sandboxes?: Record<string, number>
+}): string {
+  const open = Object.entries(wallet.sandboxes ?? {})
+    .filter(([, count]) => count > 0)
+    .map(([template, count]) => count + ' ' + template)
+  return (
+    'access key: ' +
+    (wallet.remainingUsd === undefined
+      ? 'its limit could not be read: ' + (wallet.error ?? 'no answer')
+      : '$' + wallet.remainingUsd.toFixed(4) + ' of its limit left') +
+    ', the run budget $' +
+    wallet.sandboxBudgetUsd +
+    ', $' +
+    wallet.owedUsd.toFixed(4) +
+    ' owed to finish the rows in flight' +
+    (open.length ? ', open: ' + open.join(', ') : '')
+  )
 }
 
 export function sandboxRows(shares: Spend.Shares | undefined): string {

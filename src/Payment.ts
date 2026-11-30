@@ -1,8 +1,10 @@
 import { Challenge } from 'mppx'
 import { createJsonChannelStore, Mppx, tempo, type ChannelStore } from 'mppx/client'
 import { KeyAuthorization } from 'ox/tempo'
+import { createClient, http } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import { Account as TempoAccount } from 'viem/tempo'
+import { tempo as mainnet, tempoModerato } from 'viem/chains'
+import { Actions, Account as TempoAccount } from 'viem/tempo'
 import type * as Budget from './Budget.ts'
 import type * as Sql from './Sql.ts'
 
@@ -231,6 +233,40 @@ export function limits(held: Key): { limit: bigint; token: string }[] | undefine
     limit: entry.limit,
     token: entry.token.toLowerCase(),
   }))
+}
+
+export function overLimit(input: { askedUsd: number; leftUsd: number }): string {
+  return (
+    'the access key may spend $' +
+    input.leftUsd.toFixed(6) +
+    ' more, less than the $' +
+    input.askedUsd.toFixed(6) +
+    ' this budget leaves to spend: name a budget of $' +
+    input.leftUsd.toFixed(6) +
+    ' or less, or log in again with a larger --spend'
+  )
+}
+
+export async function remainingUsd(
+  held: Key,
+  options: { fetch?: typeof fetch; rpc?: string } = {},
+): Promise<number> {
+  const chain = [mainnet, tempoModerato].find((entry) => entry.id === held.chainId)
+  if (!chain) throw new KeyError('the access key is for chain ' + held.chainId + ', not Tempo')
+  const reader = createClient({
+    chain,
+    transport: http(options.rpc, options.fetch ? { fetchFn: options.fetch } : {}),
+  })
+  const left = await Promise.all(
+    (limits(held) ?? []).map((entry) =>
+      Actions.accessKey.getRemainingLimit(reader, {
+        accessKey: address(held),
+        account: held.account,
+        token: entry.token as `0x${string}`,
+      }),
+    ),
+  )
+  return left.reduce((total, entry) => total + Number(entry.remaining) / 10 ** decimals, 0)
 }
 
 export function address(held: Key): `0x${string}` {

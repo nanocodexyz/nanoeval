@@ -369,6 +369,16 @@ jobs:
           NANOEVAL_E2E_TASKS: extract-todos,uppercase-message,write-greeting
           NANOEVAL_E2E_SLOTS: '1'
           NANOEVAL_E2E_ATTEMPTS: '1'
+      - name: End to end, directory slots, a run made with no sandboxes is scaled with --max onto sandboxes whose template it picks for each row, through a scripted gateway
+        run: npm run e2e
+        env:
+          NANOEVAL_E2E_BACKEND: dir
+          NANOEVAL_E2E_GATEWAY: '1'
+          NANOEVAL_E2E_SCENARIO: scale
+          NANOEVAL_E2E_SCALE_MAX: '1'
+          NANOEVAL_E2E_TASKS: extract-todos,uppercase-message,write-greeting
+          NANOEVAL_E2E_SLOTS: '1'
+          NANOEVAL_E2E_ATTEMPTS: '1'
       - name: End to end, directory slots, blobs of the operator's store served through the Worker to a runner without it
         run: npm run e2e
         env:

@@ -10,6 +10,7 @@ import * as Claim from '../src/Claim.ts'
 import * as Config from '../src/Config.ts'
 import * as E2b from '../src/E2b.ts'
 import * as Eval from '../src/Eval.ts'
+import * as Fleet from '../src/Fleet.ts'
 import * as Fallback from '../src/Fallback.ts'
 import * as Gateway from '../src/Gateway.ts'
 import * as Harbor from '../src/Harbor.ts'
@@ -63,6 +64,7 @@ type SandboxRow = {
   paid_until: number | null
   runner: number | null
   state: 'closed' | 'creating' | 'ending' | 'failed' | 'kept' | 'ready' | 'starting' | 'unknown'
+  template: string | null
 }
 
 type RunnerRow = {
@@ -107,6 +109,7 @@ type Meta = {
   runnerToken: string
   starvedAt?: number
   strandedAt?: number
+  wallet?: { at: number; error?: string; remainingUsd?: number }
 }
 
 type Lineage = {
@@ -155,6 +158,9 @@ const tables = [
     ends_at INTEGER,
     drained TEXT
   )`,
+  'CREATE TABLE IF NOT EXISTS disk_sizes (digest TEXT PRIMARY KEY, bytes INTEGER NOT NULL, unpacked_mb INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS task_writes (task TEXT PRIMARY KEY, mb INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS task_usage (task TEXT PRIMARY KEY, cpus REAL NOT NULL, memory_mb INTEGER NOT NULL)',
   `CREATE TABLE IF NOT EXISTS payments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at INTEGER NOT NULL,
@@ -307,6 +313,7 @@ export class Run extends DurableObject<Env> {
       ['runners', 'runtime', 'TEXT'],
       ['runners', 'url', 'TEXT'],
       ['payments', 'sandbox', 'INTEGER'],
+      ['sandboxes', 'template', 'TEXT'],
     ]
     for (const [table, column, type] of added)
       if (!this.sql.all('PRAGMA table_info(' + table + ')').some((row) => row['name'] === column))
@@ -463,6 +470,15 @@ export class Run extends DurableObject<Env> {
       if (config.sandbox.provider === 'e2b') {
         const refused = Payment.refusal(this.env)
         if (refused) return json({ error: refused }, 400)
+        const payer = Payment.signer(this.env)
+        if (payer?.kind === 'access') {
+          const left = await Payment.remainingUsd(payer.key).catch(() => undefined)
+          if (left !== undefined && config.budget.sandboxUsd > left)
+            return json(
+              { error: Payment.overLimit({ askedUsd: config.budget.sandboxUsd, leftUsd: left }) },
+              400,
+            )
+        }
       }
       if (config.sandbox.provider === 'gateway' && !this.env.TEMPO_KEY)
         return json({ error: 'the gateway provider needs TEMPO_KEY' }, 400)
@@ -547,7 +563,7 @@ export class Run extends DurableObject<Env> {
     const byName = new Map(tasks.map((task) => [task.name, Config.bounded(config.limits, task)]))
     const longest =
       config.sandbox.provider === 'e2b'
-        ? E2b.maxTimeoutSec
+        ? E2b.maxLifetimeSec
         : config.sandbox.provider === 'gateway'
           ? Gateway.maxTimeoutSec
           : undefined
@@ -591,7 +607,19 @@ export class Run extends DurableObject<Env> {
         JSON.stringify({
           ...config,
           eval: { name: config.eval.name, version: snapshot.version.digest },
-          sandbox: { ...config.sandbox, timeoutSec },
+          sandbox: {
+            ...config.sandbox,
+            ...(config.sandbox.provider === 'e2b' && config.sandbox.leaseSec === undefined
+              ? {
+                  leaseSec: Config.leaseFor({
+                    lifetimeSec: timeoutSec,
+                    maxSec: E2b.maxTimeoutSec,
+                    noticeSec: config.limits.leaseSec,
+                  }),
+                }
+              : {}),
+            timeoutSec,
+          },
         }),
       )
       for (const task of tasks)
@@ -1227,6 +1255,156 @@ export class Run extends DurableObject<Env> {
       })
   }
 
+  private templateOf(row: Pick<SandboxRow, 'template'>): string {
+    return row.template ?? this.config().sandbox.template ?? E2b.defaultTemplate
+  }
+
+  private ends(now: number): Map<number, number> {
+    const config = this.config()
+    const ends = new Map<number, number>()
+    for (const row of this.rows())
+      if (Ledger.active(row) && row.runner !== null)
+        ends.set(
+          row.runner,
+          Math.max(
+            ends.get(row.runner) ?? 0,
+            (row.started_at ?? now) + Config.rowSec(config.limits, this.task(row.task)) * 1000,
+          ),
+        )
+    return ends
+  }
+
+  private owed(now = Date.now()): number {
+    if (this.config().sandbox.provider !== 'e2b') return 0
+    const ends = this.ends(now)
+    return this.sandboxes()
+      .filter(
+        (candidate) =>
+          ['creating', 'ending', 'ready', 'starting'].includes(candidate.state) &&
+          candidate.paid_until !== null &&
+          candidate.runner !== null,
+      )
+      .reduce(
+        (total, candidate) =>
+          total +
+          (E2b.usdPerSec(this.templateOf(candidate)) *
+            Math.max(
+              0,
+              Math.min(ends.get(candidate.runner!) ?? 0, candidate.expires_at ?? Infinity) -
+                candidate.paid_until!,
+            )) /
+            1000,
+        0,
+      )
+  }
+
+  private covered(runner: RunnerRow, now: number): (task: string) => boolean {
+    const config = this.config()
+    const sandbox = this.sandboxes().find((candidate) => candidate.id === runner.sandbox)
+    if (config.sandbox.provider !== 'e2b' || sandbox === undefined || sandbox.paid_until === null)
+      return () => true
+    let left = this.uncommitted()
+    let reach = Math.max(sandbox.paid_until, this.ends(now).get(runner.id) ?? 0)
+    const usdPerSec = E2b.usdPerSec(this.templateOf(sandbox))
+    return (task) => {
+      const end = Math.min(
+        now + Config.rowSec(config.limits, this.task(task)) * 1000,
+        sandbox.expires_at ?? Infinity,
+      )
+      const extra = (usdPerSec * Math.max(0, end - reach)) / 1000
+      if (extra > left) return false
+      left -= extra
+      reach = Math.max(reach, end)
+      return true
+    }
+  }
+
+  private async readWallet(provider = this.config().sandbox.provider): Promise<number | undefined> {
+    const payer = provider === 'e2b' ? Payment.signer(this.env) : undefined
+    if (payer?.kind !== 'access') return undefined
+    let read: NonNullable<Meta['wallet']>
+    try {
+      read = { at: Date.now(), remainingUsd: await Payment.remainingUsd(payer.key) }
+    } catch (error) {
+      read = { at: Date.now(), error: message(error) }
+    }
+    this.setMeta({ ...this.meta()!, wallet: read })
+    return read.remainingUsd
+  }
+
+  private sizes(): Admission.Sizes {
+    const measured = this.sql
+      .all('SELECT digest, bytes, unpacked_mb FROM disk_sizes')
+      .map((row) => ({
+        bytes: row['bytes'] as number,
+        digest: row['digest'] as string,
+        unpackedMb: row['unpacked_mb'] as number,
+      }))
+    const ratio = Admission.ratio(measured)
+    return {
+      ...(ratio === undefined ? {} : { ratio }),
+      unpackedMb: new Map(measured.map((entry) => [entry.digest, entry.unpackedMb])),
+    }
+  }
+
+  private writesMb(task: string): number {
+    const row = this.sql.all('SELECT mb FROM task_writes WHERE task = ?', task)[0]
+    return row ? (row['mb'] as number) : 0
+  }
+
+  private diskOf(sizes: Admission.Sizes, cached?: readonly string[]): (task: string) => number {
+    const writes = new Map(
+      this.sql
+        .all('SELECT task, mb FROM task_writes')
+        .map((row) => [row['task'] as string, row['mb'] as number]),
+    )
+    return (task) =>
+      Admission.diskMb({
+        ...(cached ? { cached } : {}),
+        disks: Eval.disks(this.task(task)),
+        sizes,
+        writesMb: writes.get(task) ?? 0,
+      })
+  }
+
+  private measured(report: Protocol.Report | undefined): void {
+    if (!report?.disks && !report?.writes && !report?.usage) return
+    const tasks = this.tasks()
+    const bytes = new Map(
+      tasks.flatMap((task) => Eval.disks(task).map((disk) => [disk.digest, disk.bytes] as const)),
+    )
+    const names = new Set(tasks.map((task) => task.name))
+    for (const [digest, mb] of Object.entries(report.disks ?? {}))
+      if (bytes.has(digest) && Number.isSafeInteger(mb) && mb > 0)
+        this.sql.run(
+          'INSERT INTO disk_sizes (digest, bytes, unpacked_mb) VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET unpacked_mb = MAX(unpacked_mb, excluded.unpacked_mb)',
+          digest,
+          bytes.get(digest)!,
+          mb,
+        )
+    for (const [task, used] of Object.entries(report.usage ?? {}))
+      if (
+        names.has(task) &&
+        Number.isFinite(used.cpus) &&
+        used.cpus >= 0 &&
+        Number.isSafeInteger(used.memoryMb) &&
+        used.memoryMb >= 0
+      )
+        this.sql.run(
+          'INSERT INTO task_usage (task, cpus, memory_mb) VALUES (?, ?, ?) ON CONFLICT(task) DO UPDATE SET cpus = MAX(cpus, excluded.cpus), memory_mb = MAX(memory_mb, excluded.memory_mb)',
+          task,
+          used.cpus,
+          used.memoryMb,
+        )
+    for (const [task, mb] of Object.entries(report.writes ?? {}))
+      if (names.has(task) && Number.isSafeInteger(mb) && mb >= 0)
+        this.sql.run(
+          'INSERT INTO task_writes (task, mb) VALUES (?, ?) ON CONFLICT(task) DO UPDATE SET mb = MAX(mb, excluded.mb)',
+          task,
+          mb,
+        )
+  }
+
   private drain(runner: RunnerRow, now: number): string | undefined {
     const life = this.life(runner)
     if (!life) return undefined
@@ -1311,7 +1489,10 @@ export class Run extends DurableObject<Env> {
         account: payer.account,
         budget,
         ...(payer.kind === 'access' ? { key: payer.key } : {}),
-        depositUsd: config.budget.sandboxUsd / Math.max(1, config.sandbox.max),
+        depositUsd: config.sandbox.templates
+          ? Math.max(...config.sandbox.templates.map((template) => E2b.usdPerSec(template))) *
+            (config.sandbox.leaseSec ?? config.sandbox.timeoutSec ?? E2b.maxTimeoutSec)
+          : config.budget.sandboxUsd / Math.max(1, config.sandbox.max),
         maxDepositUsd: config.budget.sandboxUsd,
         onCharge,
         wallet: this.wallet,
@@ -1576,6 +1757,29 @@ export class Run extends DurableObject<Env> {
           }
         : {}),
       lostClaims: claims.length,
+      ...(meta.wallet
+        ? {
+            wallet: {
+              ...meta.wallet,
+              owedUsd: this.owed(),
+              sandboxBudgetUsd: config.budget.sandboxUsd,
+              ...(config.sandbox.templates
+                ? {
+                    sandboxes: Object.fromEntries(
+                      config.sandbox.templates.map((template) => [
+                        template,
+                        this.sandboxes().filter(
+                          (row) =>
+                            this.templateOf(row) === template &&
+                            ['creating', 'ending', 'ready', 'starting'].includes(row.state),
+                        ).length,
+                      ]),
+                    ),
+                  }
+                : {}),
+            },
+          }
+        : {}),
       name: config.name,
       nanocode: this.pins(),
       opening:
@@ -2295,7 +2499,7 @@ export class Run extends DurableObject<Env> {
     return {
       ...(ahead.length ? { ahead } : {}),
       backend: record.backend ?? config.sandbox.backend,
-      disks: config.sandbox.disks,
+      disks: opened ? Config.disks(config.sandbox.provider) : config.sandbox.disks,
       ...(life ? { endsAt: life.endsAt } : {}),
       ...(config.sandbox.freeDiskMb === undefined ? {} : { freeDiskMb: config.sandbox.freeDiskMb }),
       ...(config.sandbox.cpusPerThread === undefined
@@ -2320,6 +2524,7 @@ export class Run extends DurableObject<Env> {
       url: this.address(runner),
       ...(config.sandbox.packageArchive ? { packageArchive: true as const } : {}),
       ...(config.sandbox.verifierCache ? { verifierCache: true as const } : {}),
+      ...(opened?.cpuOvercommit ? { cpuOvercommit: true as const } : {}),
       ...(opened?.cpusPerThread === undefined ? {} : { cpusPerThread: opened.cpusPerThread }),
       ...(opened?.memoryMb === undefined ? {} : { memoryMb: opened.memoryMb }),
       ...(opened?.memoryOvercommit ? { memoryOvercommit: true as const } : {}),
@@ -2374,6 +2579,12 @@ export class Run extends DurableObject<Env> {
     if (scaled.provider === 'gateway' && !this.env.TEMPO_KEY)
       throw new Refusal(400, 'the gateway provider needs TEMPO_KEY')
     const spent = this.spent()
+    const left = await this.readWallet(scaled.provider)
+    if (left !== undefined && scaled.budgetUsd - spent > left)
+      throw new Refusal(
+        400,
+        Payment.overLimit({ askedUsd: scaled.budgetUsd - spent, leftUsd: left }),
+      )
     if (scaled.budgetUsd < spent)
       throw new Refusal(
         400,
@@ -2402,20 +2613,22 @@ export class Run extends DurableObject<Env> {
           origin.origin +
           ': name the address it reaches the Worker at with --runner-url',
       )
-    const longest = scaled.provider === 'e2b' ? E2b.maxTimeoutSec : Gateway.maxTimeoutSec
+    const longest = scaled.provider === 'e2b' ? E2b.maxLifetimeSec : Gateway.maxTimeoutSec
     if (scaled.timeoutSec !== undefined && scaled.timeoutSec > longest)
       throw new Refusal(
         400,
         'the ' + scaled.provider + ' provider keeps a sandbox for at most ' + longest + ' s',
       )
+    const { templates: _templates, ...kept } = config.sandbox
     const sandbox = {
-      ...config.sandbox,
+      ...kept,
       ...(scaled.leaseSec === undefined ? {} : { leaseSec: scaled.leaseSec }),
-      max: scaled.max,
+      max: scaled.max ?? Math.max(1, this.rows().filter((row) => row.phase !== 'done').length),
       opened: scaled.opened,
       provider: scaled.provider,
       ...(runtime ? { runtime } : {}),
       ...(scaled.template === undefined ? {} : { template: scaled.template }),
+      ...(scaled.templates ? { templates: scaled.templates } : {}),
     }
     const open = this.rows()
       .filter((row) => row.phase !== 'done')
@@ -2429,10 +2642,19 @@ export class Run extends DurableObject<Env> {
         ),
         longest,
       )
+    const leaseSec =
+      scaled.leaseSec ??
+      (scaled.provider === 'e2b'
+        ? Config.leaseFor({
+            lifetimeSec: timeoutSec,
+            maxSec: E2b.maxTimeoutSec,
+            noticeSec: config.limits.leaseSec,
+          })
+        : undefined)
     const next = {
       ...config,
       budget: { ...config.budget, sandboxUsd: scaled.budgetUsd },
-      sandbox: { ...sandbox, timeoutSec },
+      sandbox: { ...sandbox, ...(leaseSec === undefined ? {} : { leaseSec }), timeoutSec },
     }
     Config.parse(next)
     this.sql.run(
@@ -2445,7 +2667,8 @@ export class Run extends DurableObject<Env> {
     Timeline.add(this.sql, { at: Date.now(), name: 'run.scaled' })
     return {
       budgetUsd: scaled.budgetUsd,
-      max: scaled.max,
+      ...(left === undefined ? {} : { keyUsd: left }),
+      max: sandbox.max,
       provider: scaled.provider,
       spentUsd: spent,
       timeoutSec,
@@ -2478,11 +2701,16 @@ export class Run extends DurableObject<Env> {
     return this.runnerConfig(runner)
   }
 
-  private async open(provider: Sandbox.Provider): Promise<void> {
+  private async open(provider: Sandbox.Provider, template?: string): Promise<void> {
     const meta = this.meta()!
     const config = this.config()
     const asked = Date.now()
-    this.sql.run('INSERT INTO sandboxes (state, created_at) VALUES (?, ?)', 'creating', asked)
+    this.sql.run(
+      'INSERT INTO sandboxes (state, created_at, template) VALUES (?, ?, ?)',
+      'creating',
+      asked,
+      template ?? config.sandbox.template ?? null,
+    )
     const id = this.sql.all('SELECT MAX(id) AS id FROM sandboxes')[0]!['id'] as number
     this.creating.add(id)
     const timed = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
@@ -2498,7 +2726,7 @@ export class Run extends DurableObject<Env> {
         provider.create({
           ...(config.sandbox.leaseSec === undefined ? {} : { leaseSec: config.sandbox.leaseSec }),
           metadata: { nanoeval_run: meta.id, nanoeval_sandbox: String(id) },
-          template: config.sandbox.template,
+          template: template ?? config.sandbox.template,
           timeoutSec: config.sandbox.timeoutSec!,
         }),
       )
@@ -2730,9 +2958,12 @@ export class Run extends DurableObject<Env> {
     const opening = Opening.seen(known, { now, stranded: unclaimed.length > 0 && !serving })
     if (opening !== known) this.setOpening(opening)
     if (!unclaimed.length && !lapsed.length) return
-    if (ready.some(room)) return
+    const fleet = config.sandbox.templates !== undefined
+    if (!fleet && ready.some(room)) return
     const action = Opening.next(opening, { limits: config.limits, now })
     if (action === 'wait') return
+    if (fleet)
+      return action === 'end' ? undefined : this.fleet(provider, { live, ready, rows: unclaimed })
     if (action === 'end') {
       const last = Opening.ended(opening!, { limits: config.limits, now })
       for (const row of unclaimed)
@@ -2772,6 +3003,131 @@ export class Run extends DurableObject<Env> {
     await Promise.all(Array.from({ length: wanted }, () => this.open(provider)))
   }
 
+  private shapes(): Fleet.Shape[] {
+    const config = this.config()
+    const opened = config.sandbox.opened
+    const perThread =
+      opened?.cpusPerThread === undefined ? Admission.cpusPerThread : opened.cpusPerThread
+    return (config.sandbox.templates ?? []).map((template) => {
+      const shape = E2b.shapes[template as keyof typeof E2b.shapes]
+      return {
+        cpus: perThread === null ? Infinity : shape.cpus * perThread,
+        diskMb: shape.diskMb,
+        memoryMb: opened?.memoryMb ?? Math.floor(shape.memoryMb * Admission.hostUtilization),
+        slots: opened?.slots ?? shape.cpus * Admission.slotsPerThread,
+        template,
+        usdPerSec: E2b.usdPerSec(template),
+      }
+    })
+  }
+
+  private needs(rows: readonly Ledger.Attempt[]): Fleet.Need[] {
+    const opened = this.config().sandbox.opened
+    const diskOf = this.diskOf(this.sizes())
+    const used = new Map(
+      this.sql
+        .all('SELECT task, cpus, memory_mb FROM task_usage')
+        .map((row) => [
+          row['task'] as string,
+          { cpus: row['cpus'] as number, memoryMb: row['memory_mb'] as number },
+        ]),
+    )
+    return rows.map((row) => {
+      const task = this.task(row.task)
+      const measured = used.get(row.task)
+      return {
+        cpus: opened?.cpuOvercommit && measured ? measured.cpus : task.resources.cpus,
+        diskMb: diskOf(row.task),
+        memoryMb:
+          opened?.memoryOvercommit && measured ? measured.memoryMb : task.resources.memoryMb,
+        sec: Config.rowSec(this.config().limits, task),
+        slots: Picker.slots(this.agentOf(row)),
+      }
+    })
+  }
+
+  private async fleet(
+    provider: Sandbox.Provider,
+    input: {
+      live: readonly SandboxRow[]
+      ready: readonly RunnerRow[]
+      rows: readonly Ledger.Attempt[]
+    },
+  ): Promise<void> {
+    const config = this.config()
+    const sandboxes = this.sandboxes()
+    const refused = new Set(
+      sandboxes
+        .filter(
+          (sandbox) =>
+            sandbox.state === 'failed' &&
+            this.runners().some(
+              (runner) => runner.id === sandbox.runner && runner.state === 'refused',
+            ),
+        )
+        .map((sandbox) => this.templateOf(sandbox)),
+    )
+    for (const sandbox of sandboxes)
+      if (sandbox.capabilities !== null) refused.delete(this.templateOf(sandbox))
+    const shapes = this.shapes().filter((shape) => !refused.has(shape.template))
+    await this.readWallet()
+    const planned = Fleet.plan(this.needs(input.rows), shapes, this.uncommitted())
+    if (planned.unfit > 0 && !input.ready.some((runner) => runner.sandbox === null && room(runner)))
+      await this.adopt(true, {
+        backend: config.sandbox.backend,
+        kind: 'machine',
+        network: config.sandbox.network,
+        provider: null,
+        runtime: null,
+        template: null,
+      })
+    const roomy = new Set(input.ready.filter(room).map((runner) => runner.id))
+    const busy = (template: string) =>
+      input.live.filter(
+        (sandbox) =>
+          (sandbox.template ?? config.sandbox.template) === template &&
+          (sandbox.state !== 'ready' || (sandbox.runner !== null && roomy.has(sandbox.runner))),
+      ).length
+    const claiming = input.live.length
+    let left = config.sandbox.max - claiming
+    if (left < 1) return
+    let usd = this.uncommitted()
+    const leaseSec = Math.min(
+      config.sandbox.leaseSec ?? config.sandbox.timeoutSec!,
+      config.sandbox.timeoutSec!,
+    )
+    const wave: string[] = []
+    for (const shape of [...shapes].sort((left, right) => left.usdPerSec - right.usdPerSec)) {
+      const wanted = (planned.sandboxes[shape.template] ?? 0) - busy(shape.template)
+      for (let n = 0; n < wanted && left > 0; n++) {
+        const first = shape.usdPerSec * leaseSec + E2b.requestUsd
+        if (first > usd) break
+        usd -= first
+        left--
+        wave.push(shape.template)
+      }
+    }
+    if (!wave.length) return
+    Timeline.add(this.sql, { at: Date.now(), name: 'fleet.wave' })
+    this.ctx.waitUntil(Promise.all(wave.map((template) => this.open(provider, template))))
+  }
+
+  private uncommitted(): number {
+    const config = this.config()
+    const creating = this.sandboxes().filter((sandbox) => sandbox.state === 'creating')
+    const leaseSec = Math.min(
+      config.sandbox.leaseSec ?? config.sandbox.timeoutSec ?? E2b.maxTimeoutSec,
+      config.sandbox.timeoutSec ?? E2b.maxTimeoutSec,
+    )
+    const pending = creating.reduce(
+      (total, sandbox) => total + E2b.usdPerSec(this.templateOf(sandbox)) * leaseSec,
+      0,
+    )
+    const key = this.meta()!.wallet
+    const budget = config.budget.sandboxUsd - this.spent() - this.owed() - pending
+    return key?.remainingUsd === undefined ? budget : Math.min(budget, key.remainingUsd - pending)
+  }
+
   private wanting(): boolean {
     if (!this.rows().some((row) => row.phase === 'unclaimed')) return false
     return !this.runners().some((runner) => runner.state === 'ready' && room(runner))
@@ -2798,7 +3154,7 @@ export class Run extends DurableObject<Env> {
     )
   }
 
-  private async adopt(marked: boolean): Promise<boolean> {
+  private async adopt(marked: boolean, wanted?: Members.Wanted): Promise<boolean> {
     const meta = this.meta()!
     const config = this.config()
     const at = Date.now()
@@ -2811,7 +3167,7 @@ export class Run extends DurableObject<Env> {
           unclaimed.map((row) => this.task(row.task)),
         ),
         run: meta.id,
-        wanted: Members.wanted(config.sandbox),
+        wanted: wanted ?? Members.wanted(config.sandbox),
       },
       location: meta.location,
     })
@@ -2867,10 +3223,23 @@ export class Run extends DurableObject<Env> {
         .filter((runner) => runner.drained !== null)
         .map((runner) => runner.id),
     )
+    const fleet = this.config().sandbox.templates !== undefined
+    const unfit = new Set(
+      this.runners()
+        .filter((runner) => {
+          const report = runner.report ? (JSON.parse(runner.report) as Protocol.Report) : undefined
+          return fleet && report?.unfit === true
+        })
+        .map((runner) => runner.id),
+    )
     for (const { id } of this.sandboxes()) {
       const record = this.sandboxes().find((candidate) => candidate.id === id)!
       if (record.state !== 'ready' && record.state !== 'ending') continue
-      if (waiting && !(record.runner !== null && drained.has(record.runner))) continue
+      if (
+        waiting &&
+        !(record.runner !== null && (drained.has(record.runner) || unfit.has(record.runner)))
+      )
+        continue
       if (rows.some((row) => Ledger.active(row) && row.runner === record.runner)) continue
       const handle = JSON.parse(record.handle!) as Sandbox.Handle
       if (record.member !== null && record.state === 'ready') {
@@ -2947,10 +3316,16 @@ export class Run extends DurableObject<Env> {
         ? row
         : undefined
     }
+    const idle = (record: SandboxRow) =>
+      config.sandbox.templates !== undefined &&
+      record.state === 'ready' &&
+      !this.rows().some(
+        (row) => row.phase === 'unclaimed' || (Ledger.active(row) && row.runner === record.runner),
+      )
     for (const { id } of this.sandboxes()) {
       const record = leased(id)
       if (!record) continue
-      if (record.paid_until === null || record.expires_at === null) continue
+      if (record.paid_until === null || record.expires_at === null || idle(record)) continue
       const left = record.paid_until - Date.now()
       if (left <= 0 || left > config.limits.leaseSec * 1000) continue
       const seconds = Math.min(
@@ -3320,11 +3695,15 @@ export class Run extends DurableObject<Env> {
       return idle(true)
     const drained = record.drained ?? this.drain(record, now)
     if (drained) return { ...idle(false), drained }
+    this.measured(body.report)
+    const diskOf = this.diskOf(this.sizes(), body.offer.disk?.cached)
     const fits = this.fitting(record, now)
+    const covers = this.covered(record, now)
     const pace = this.feeding(now)
     const claimed = Ledger.claim(this.sql, {
-      accepts: (row) => fits(row.task) && pace.feeds(row),
+      accepts: (row) => fits(row.task) && pace.feeds(row) && covers(row.task),
       cpusOf: (task) => Math.ceil(this.task(task).resources.cpus),
+      ...(body.offer.disk ? { diskOf } : {}),
       leaseMs: config.limits.leaseSec * 1000,
       memoryOf: (task) => this.task(task).resources.memoryMb,
       now,
@@ -3352,6 +3731,7 @@ export class Run extends DurableObject<Env> {
       rows: claimed.map((row) => ({
         agent: this.claimedAgent(row),
         claim: row.claim!,
+        disk: { needMb: diskOf(row.task), writesMb: this.writesMb(row.task) },
         id: row.id,
         leaseUntil: row.lease_until!,
         slot: row.slot!,
@@ -3363,6 +3743,7 @@ export class Run extends DurableObject<Env> {
   private heartbeat(body: Protocol.Heartbeat): Protocol.HeartbeatResponse {
     const config = this.config()
     const runner = this.known(body.runner)
+    this.measured(body.report)
     const earlier = runner.report ? (JSON.parse(runner.report) as Protocol.Report) : {}
     this.update('runners', runner.id, {
       report: JSON.stringify({ ...earlier, ...body.report }),

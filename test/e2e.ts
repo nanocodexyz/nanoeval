@@ -146,6 +146,7 @@ const paceAnswered = new Map<string, number[]>()
 let paceRefused = 0
 const fleet = scenario === 'fleet'
 const scaling = scenario === 'scale'
+const scaleAuto = process.env['NANOEVAL_E2E_SCALE_MAX'] === '1'
 const scaleBootMs = 4000
 const scaleMax = 3
 const turnLost = scenario === 'forgotten'
@@ -2493,12 +2494,12 @@ async function main(): Promise<void> {
       )
       scaledAt = Date.now()
       const scaled = await api.scale(created.id, {
+        ...(scaleAuto ? { auto: true as const } : { max: scaleMax }),
         budgetUsd: 1,
         leaseSec: sandboxLeaseSec,
-        max: scaleMax,
         provider: 'gateway',
       })
-      assert.equal(scaled.max, scaleMax)
+      assert.equal(scaled.max, scaleAuto ? total : scaleMax)
       assert.equal(scaled.waiting, total)
     } else if (attached && !stood) {
       attach(created.id, 'a')
@@ -3091,10 +3092,13 @@ async function main(): Promise<void> {
           ' claims lost',
       )
       const started = opened.filter((sandbox) => sandbox.state !== 'failed').length
-      assert.ok(
-        started >= 1 && started <= scaleMax,
-        'the run starts at most ' + scaleMax + ' sandboxes',
-      )
+      const most = scaleAuto ? total : scaleMax
+      assert.ok(started >= 1 && started <= most, 'the run starts at most ' + most + ' sandboxes')
+      if (scaleAuto)
+        assert.ok(
+          at('fleet.wave').length >= 1,
+          'a run scaled with --max opens its sandboxes in waves',
+        )
       assert.equal(errored, 0, 'no row of a scaled run errored')
     }
     if (turnLost) {

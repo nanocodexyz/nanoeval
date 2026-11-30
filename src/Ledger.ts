@@ -177,6 +177,7 @@ export function claim(sql: Sql.Sql, input: claim.Input): Attempt[] {
   const chosen = Admission.fill(
     candidates.map((row) => ({
       cpus: input.cpusOf(row.task),
+      ...(input.diskOf ? { diskMb: input.diskOf(row.task) } : {}),
       item: row,
       memoryMb: input.memoryOf(row.task),
       ...(input.slotsOf ? { slots: input.slotsOf(row) } : {}),
@@ -220,6 +221,7 @@ export declare namespace claim {
   type Input = {
     accepts?(row: Attempt): boolean
     cpusOf(task: string): number
+    diskOf?(task: string): number
     leaseMs: number
     memoryOf(task: string): number
     now: number

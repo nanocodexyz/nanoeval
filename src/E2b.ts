@@ -26,7 +26,37 @@ export const domain = 'e2b.app'
 
 export const envdPort = 49983
 
+export const defaultTemplate = 'code-interpreter-v1'
+
 export const maxTimeoutSec = 3_600
+
+export const maxLifetimeSec = 86_400
+
+export const requestUsd = 0.0001
+
+export const usdPerCpuSec = 0.0000133
+
+export const usdPerGibSec = 0.000004275
+
+export type Shape = { cpus: number; diskMb: number; memoryMb: number; requestMb: number }
+
+export const shapes: Record<(typeof templates)[number], Shape> = {
+  amp: { cpus: 2, diskMb: 20_527, memoryMb: 1_982, requestMb: 2_048 },
+  base: { cpus: 2, diskMb: 20_474, memoryMb: 473, requestMb: 512 },
+  claude: { cpus: 2, diskMb: 20_527, memoryMb: 1_982, requestMb: 2_048 },
+  'code-interpreter-v1': { cpus: 2, diskMb: 20_527, memoryMb: 1_982, requestMb: 2_048 },
+  codex: { cpus: 2, diskMb: 20_527, memoryMb: 1_982, requestMb: 2_048 },
+  desktop: { cpus: 8, diskMb: 20_616, memoryMb: 7_955, requestMb: 8_192 },
+  openclaw: { cpus: 2, diskMb: 20_544, memoryMb: 3_931, requestMb: 4_096 },
+  opencode: { cpus: 2, diskMb: 20_544, memoryMb: 3_931, requestMb: 4_096 },
+}
+
+export function usdPerSec(template: string): number {
+  const shape = shapes[template as keyof typeof shapes]
+  if (!shape)
+    throw new RequestError('E2B over MPP serves ' + templates.join(', ') + ', not ' + template)
+  return shape.cpus * usdPerCpuSec + (shape.requestMb / 1024) * usdPerGibSec
+}
 
 export const templates = [
   'amp',
@@ -130,18 +160,24 @@ export function create(options: create.Options): Sandbox.Provider {
     name: 'e2b',
     connect: (target) => connect(target, options.fetch ? { fetch: options.fetch } : {}),
     async create(input) {
-      const template = input.template ?? 'code-interpreter-v1'
+      const template = input.template ?? defaultTemplate
       if (!(templates as readonly string[]).includes(template))
         throw new RequestError('E2B over MPP serves ' + templates.join(', ') + ', not ' + template)
       if (
         !Number.isSafeInteger(input.timeoutSec) ||
         input.timeoutSec < 1 ||
-        input.timeoutSec > maxTimeoutSec
+        input.timeoutSec > maxLifetimeSec
       )
-        throw new RequestError('an E2B sandbox timeout is 1 to ' + maxTimeoutSec + ' seconds')
+        throw new RequestError('an E2B sandbox lives 1 to ' + maxLifetimeSec + ' seconds')
 
       const leaseSec =
         input.leaseSec === undefined ? undefined : Math.min(input.leaseSec, input.timeoutSec)
+      if ((leaseSec ?? input.timeoutSec) > maxTimeoutSec)
+        throw new RequestError(
+          'an E2B sandbox is bought for at most ' +
+            maxTimeoutSec +
+            ' s at a time: a longer life needs a lease that is extended',
+        )
       const started = clock()
       const response = await options.pay(control + '/sandboxes', {
         method: 'POST',

@@ -126,7 +126,7 @@ type Saved = Pick<Work, 'at' | 'memoryMb' | 'message' | 'round' | 'row' | 'sessi
 
 type Mark = { at: number; ms?: number; name: string }
 
-export const hostUtilization = 0.8
+export const hostUtilization = Admission.hostUtilization
 const firstPollMs = 25
 const script = Path.join(import.meta.dirname, 'slot.sh')
 
@@ -165,6 +165,31 @@ async function availableMb(): Promise<number | undefined> {
   const machine = found ? Math.floor(Number(found[1]) / 1024) : undefined
   if (!limited) return machine
   return Math.min(machine ?? limited.headroomMb, limited.headroomMb)
+}
+
+async function busy(): Promise<{ busy: number; total: number } | undefined> {
+  const line = (await text('/proc/stat'))?.split('\n')[0]
+  const fields = line?.startsWith('cpu ') ? line.split(/\s+/).slice(1).map(Number) : undefined
+  if (!fields || fields.length < 5 || fields.some((field) => !Number.isFinite(field)))
+    return undefined
+  const total = fields.reduce((sum, field) => sum + field, 0)
+  return { busy: total - fields[3]! - fields[4]!, total }
+}
+
+async function used(cgroup: string | undefined, sinceMs: number) {
+  if (!cgroup) return undefined
+  const peak = Number(await text(Path.join(cgroup, 'memory.peak')))
+  const usec = Number(
+    /^usage_usec (\d+)$/m.exec((await text(Path.join(cgroup, 'cpu.stat'))) ?? '')?.[1],
+  )
+  const ms = Date.now() - sinceMs
+  if (!Number.isFinite(peak) || !Number.isFinite(usec) || ms <= 0) return undefined
+  return { cpus: usec / 1000 / ms, memoryMb: Math.ceil(peak / 2 ** 20) }
+}
+
+async function allocatedMb(file: string): Promise<number | undefined> {
+  const stat = await Fs.stat(file).catch(() => undefined)
+  return stat ? Math.ceil((stat.blocks * 512) / 2 ** 20) : undefined
 }
 
 async function freeDiskMb(paths: readonly string[]): Promise<number> {
@@ -628,6 +653,11 @@ async function attend(
   const reported: Mark[] = []
   let claimAt = 0
   const mark = '.run-' + config.run
+  const unpackedMbs = new Map<string, number>()
+  const writes = new Map<string, number>()
+  const usage = new Map<string, { cpus: number; memoryMb: number }>()
+  const claimedAt = new Map<string, number>()
+  let sampled = await busy()
   let fault: string | undefined
   let finished = false
   let frees = 0
@@ -805,6 +835,21 @@ async function attend(
     for (const slot of branchSlots(item))
       if (slot !== item.row.slot && (await exists(Path.join(home, 'slots', slot))))
         await output(slots.down(slot, 'keep'), env)
+    const written = await allocatedMb(Path.join(directory(item), 'upper.ext4'))
+    if (written !== undefined)
+      writes.set(item.row.task.name, Math.max(writes.get(item.row.task.name) ?? 0, written))
+    const measured = await used(
+      (await text(Path.join(directory(item), 'cgroup')))?.trim() || undefined,
+      claimedAt.get(item.row.id) ?? item.at,
+    )
+    claimedAt.delete(item.row.id)
+    if (measured) {
+      const before = usage.get(item.row.task.name)
+      usage.set(item.row.task.name, {
+        cpus: Math.max(before?.cpus ?? 0, measured.cpus),
+        memoryMb: Math.max(before?.memoryMb ?? 0, measured.memoryMb),
+      })
+    }
     await output(slots.down(item.row.slot, marked ? 'remove' : 'keep'), env)
     if (marked) await Disks.forget(disk!.trim())
     item.watcher?.close()
@@ -916,6 +961,8 @@ async function attend(
         marks.push({ at: fetchAt, ms: unpackAt - fetchAt, name: 'attempt.disk.fetch' })
         await converter.unpack(packed, prefix + '.ext4')
         await Fs.writeFile(prefix + mark, '')
+        const unpacked = await allocatedMb(prefix + '.ext4')
+        if (unpacked) unpackedMbs.set(environment.disk.digest, unpacked)
         marks.push({ at: unpackAt, ms: Date.now() - unpackAt, name: 'attempt.disk.unpack' })
         if (config.disks === 'remove') await Fs.rm(packed, { force: true })
       })().finally(() => unpacking.delete(prefix))
@@ -1019,6 +1066,8 @@ async function attend(
       await Fs.copyFile(await Store.ensure(stores, { blob, cache }), file)
       await Fs.chmod(file, 0o644)
     }
+    const room = (item.row.disk?.needMb ?? 0) + (config.freeDiskMb ?? 0)
+    if (item.row.disk && (await freeDiskMb([home, cache])) < room) await reclaim(room)
     const environment = task.environment
     const [disk] = await Promise.all([
       environment.kind === 'disk'
@@ -1776,7 +1825,9 @@ async function attend(
       item.marks.push({ at: Date.now(), name: 'attempt.retry' })
       log('attempt ' + item.row.id + ' stumbled in ' + item.stage + ': ' + reason)
       const final = error instanceof Store.MissingError || error instanceof Store.DigestError
-      const full = item.stage === 'prepare' && (error as NodeJS.ErrnoException).code === 'ENOSPC'
+      const full =
+        (item.stage === 'prepare' || item.stage === 'up') &&
+        (error as NodeJS.ErrnoException).code === 'ENOSPC'
       if (final || item.errors > config.limits.stepRetries)
         await (full ? giveBack(item, reason) : fail(item, 'environment', reason)).catch(dropped)
       else item.next = Date.now() + config.pollMs
@@ -1958,17 +2009,56 @@ async function attend(
     if (config.slots === undefined) capacity.slots = Cpus.slots(capabilities.cpus, others.slots)
     if (perThread !== null)
       capacity.cpus = Cpus.vcpus(capabilities.cpus, { held: others.cpus, perThread })
-    const cpus = rows.reduce(
-      (total, item) =>
-        total +
-        Math.min(Math.ceil(item.row.task.resources.cpus), whole ?? Infinity) *
-          Picker.slots(item.row.agent),
-      0,
-    )
+    const declared = (list: readonly Work[]) =>
+      list.reduce(
+        (total, item) =>
+          total +
+          Math.min(Math.ceil(item.row.task.resources.cpus), whole ?? Infinity) *
+            Picker.slots(item.row.agent),
+        0,
+      )
+    const sample = config.cpuOvercommit ? await busy() : undefined
+    const busyThreads =
+      sample && sampled && sample.total > sampled.total
+        ? ((sample.busy - sampled.busy) / (sample.total - sampled.total)) * capabilities.cpus
+        : undefined
+    if (sample) sampled = sample
+    const cpus =
+      busyThreads === undefined || perThread === null || !rows.length
+        ? declared(rows)
+        : Math.ceil(busyThreads * perThread) +
+          declared(rows.filter((item) => item.stage === 'prepare' || item.stage === 'up'))
     const running = rows.reduce((total, item) => total + Picker.slots(item.row.agent), 0)
     await publish({ cpus, slots: running })
+    let reserved = 0
+    for (const item of rows) {
+      if (item.stage === 'prepare' || item.stage === 'up') reserved += item.row.disk?.needMb ?? 0
+      else
+        reserved += Math.max(
+          0,
+          (item.row.disk?.writesMb ?? 0) -
+            ((await allocatedMb(Path.join(directory(item), 'upper.ext4'))) ?? 0),
+        )
+    }
+    const names = await Fs.readdir(Path.join(cache, 'disks')).catch(() => [] as string[])
+    const cached = names
+      .filter((name) => name.endsWith('.ext4'))
+      .map((name) => name.slice(0, -'.ext4'.length))
+      .filter((digest) => !unpacking.has(Path.join(cache, 'disks', digest)))
+    let reclaimable = 0
+    if (config.disks === 'remove')
+      for (const digest of Disks.idle(names, { held: needed(), mark }))
+        reclaimable += (await allocatedMb(Path.join(cache, 'disks', digest + '.ext4'))) ?? 0
+    const disk = {
+      cached,
+      freeMb: Math.max(
+        0,
+        (await freeDiskMb([home, cache])) + reclaimable - reserved - (config.freeDiskMb ?? 0),
+      ),
+    }
     return {
       ...(whole === undefined ? {} : { cpus }),
+      disk,
       ...(capacity.freeDiskMb === undefined ? {} : { freeDiskMb: await freeDiskMb([home, cache]) }),
       memoryMb: Admission.held(
         rows.map((item) => ({
@@ -1986,6 +2076,9 @@ async function attend(
     }
   }
   const report = (current: Admission.Load): Protocol.Report => ({
+    ...(unpackedMbs.size ? { disks: Object.fromEntries(unpackedMbs) } : {}),
+    ...(writes.size ? { writes: Object.fromEntries(writes) } : {}),
+    ...(usage.size ? { usage: Object.fromEntries(usage) } : {}),
     ...(current.freeDiskMb === undefined ? {} : { freeDiskMb: current.freeDiskMb }),
     offer: Admission.offer(current, capacity),
     running: current.running,
@@ -2116,6 +2209,7 @@ async function attend(
                 stage: 'prepare',
               }
               work.set(row.id, item)
+              claimedAt.set(row.id, item.at)
               up.add(item)
               log('claimed ' + row.id + ' ' + row.task.name)
               if (earlier && !earlier.busy) {

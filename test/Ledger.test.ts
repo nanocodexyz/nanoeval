@@ -897,3 +897,41 @@ test('a claim that ended writes nothing to its row, and the row starts again fro
     ['released', null],
   )
 })
+
+test('a runner that says what disk it has free takes the rows whose disks fit it, an empty one takes one that does not', () => {
+  const offer = { capacityMb: 8000, memoryMb: 8000, slots: 4 }
+  const rows = [
+    { cpus: 1, diskMb: 6000, item: 'big', memoryMb: 1000 },
+    { cpus: 1, diskMb: 3000, item: 'mid', memoryMb: 1000 },
+    { cpus: 1, diskMb: 2500, item: 'small', memoryMb: 1000 },
+  ]
+  assert.deepEqual(Admission.fill(rows, { ...offer, disk: { cached: [], freeMb: 6000 } }), ['big'])
+  assert.deepEqual(
+    Admission.fill(rows, { ...offer, disk: { cached: [], freeMb: 5600 }, memoryMb: 7000 }),
+    ['mid', 'small'],
+  )
+  assert.deepEqual(Admission.fill(rows, { ...offer, disk: { cached: [], freeMb: 100 } }), ['big'])
+  assert.deepEqual(Admission.fill(rows, offer), ['big', 'mid', 'small'])
+})
+
+test('the disk a row needs is its unpacked disks, their packed blobs and what its task wrote before, measured where it can be', () => {
+  const disk = { bytes: 400 * 2 ** 20, digest: 'a', storageMb: 20_480 }
+  const other = { bytes: 100 * 2 ** 20, digest: 'b', storageMb: 20_480 }
+  const unknown = { ratio: undefined, unpackedMb: new Map<string, number>() }
+  assert.equal(Admission.unpackedMb(disk, unknown), 20_480)
+  const sizes = {
+    ratio: Admission.ratio([{ bytes: 100 * 2 ** 20, unpackedMb: 330 }]),
+    unpackedMb: new Map([['b', 330]]),
+  }
+  assert.equal(Admission.unpackedMb(disk, sizes), 1320)
+  assert.equal(Admission.unpackedMb(other, sizes), 330)
+  assert.equal(
+    Admission.diskMb({ disks: [disk, other], sizes, writesMb: 50 }),
+    1320 + 400 + 330 + 100 + 50,
+  )
+  assert.equal(
+    Admission.diskMb({ cached: ['a'], disks: [disk, other, other], sizes, writesMb: 0 }),
+    430,
+  )
+  assert.equal(Admission.ratio([]), undefined)
+})

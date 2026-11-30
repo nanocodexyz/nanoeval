@@ -253,9 +253,13 @@ test('templates and lifetimes outside what E2B serves over MPP are refused befor
   )
   await assert.rejects(
     provider.create({ metadata: {}, template: 'base', timeoutSec: 3601 }),
-    /an E2B sandbox timeout is 1 to 3600 seconds/,
+    /bought for at most 3600 s at a time/,
   )
-  assert.equal(E2b.maxTimeoutSec, 3600, 'E2B over MPP keeps a sandbox an hour at most')
+  await assert.rejects(
+    provider.create({ leaseSec: 600, metadata: {}, template: 'base', timeoutSec: 86_401 }),
+    /an E2B sandbox lives 1 to 86400 seconds/,
+  )
+  assert.equal(E2b.maxTimeoutSec, 3600, 'E2B over MPP sells at most an hour in one request')
   assert.equal(seen.length, 0, 'a lifetime E2B charges and then refuses is never sent')
 })
 
@@ -282,6 +286,28 @@ test('a sandbox bought by the lease is extended before it ends, and one that is 
     provider.renew!({ ...created.handle, id: 'gone' }, 300),
     (error: E2b.RefusedError) => error.name === 'E2b.RefusedError' && error.status === 404,
   )
+})
+
+test('a sandbox that outlives an hour is bought by the lease, and each template is priced by its shape', async () => {
+  seen.length = 0
+  const created = await E2b.create({
+    api: base,
+    envd: base,
+    now: () => 1_000_000,
+    pay: paid,
+  }).create({
+    leaseSec: 3600,
+    metadata: {},
+    template: 'base',
+    timeoutSec: 28_800,
+  })
+  assert.equal(created.expiresAt, 1_000_000 + 28_800_000)
+  assert.equal(created.paidUntil, 1_000_000 + 3_600_000)
+  assert.equal(JSON.parse(seen.at(-1)!.body).timeout, 3600)
+  assert.equal(Math.round(E2b.usdPerSec('base') * 3600 * 1e4) / 1e4, 0.1035)
+  assert.equal(Math.round(E2b.usdPerSec('code-interpreter-v1') * 3600 * 1e4) / 1e4, 0.1265)
+  assert.equal(Math.round(E2b.usdPerSec('opencode') * 3600 * 1e4) / 1e4, 0.1573)
+  assert.equal(Math.round(E2b.usdPerSec('desktop') * 3600 * 1e4) / 1e4, 0.5062)
 })
 
 test('an envelope round-trips through the stream collector', async () => {

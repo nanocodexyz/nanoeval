@@ -107,8 +107,12 @@ test('a runner whose slot frees while the run holds its claim ends that claim an
     server.close()
     Fs.rmSync(root, { force: true, recursive: true })
   }
+  assert.ok(
+    claims.every((claim) => claim.offer.disk !== undefined && claim.offer.disk.freeMb >= 0),
+    'every claim offers the disk its runner has free',
+  )
   assert.deepEqual(
-    claims.map((claim) => claim.offer),
+    claims.map(({ offer: { disk: _, ...offer } }) => offer),
     [
       { capacityMb: memoryMb, memoryMb, slots: 2 },
       { capacityMb: memoryMb, memoryMb: 1, slots: 1 },

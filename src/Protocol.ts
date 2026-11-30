@@ -14,11 +14,14 @@ export const artifactBytes = 4 * 1024 * 1024
 export const logBytes = 65_536
 
 export type Report = {
+  disks?: Record<string, number>
   freeDiskMb?: number
   offer?: Admission.Offer
   running: number
   starved?: boolean
   unfit?: boolean
+  usage?: Record<string, { cpus: number; memoryMb: number }>
+  writes?: Record<string, number>
 }
 
 export type Held = { claim: string; id: string }
@@ -49,6 +52,7 @@ export type Claimed = {
     preflight?: true
   }
   claim: string
+  disk?: { needMb: number; writesMb: number }
   id: string
   leaseUntil: number
   slot: string
@@ -67,11 +71,13 @@ export type ClaimResponse = {
 export type Attach = { backend?: 'krun' | 'ns'; leftSec?: number; runtime?: string; url?: string }
 
 export type Scale = {
+  auto?: true
   backend?: 'krun' | 'ns'
   budgetUsd: number
+  cpuOvercommit?: true
   cpusPerThread?: number | null
   leaseSec?: number
-  max: number
+  max?: number
   memoryMb?: number
   memoryOvercommit?: true
   provider: 'e2b' | 'gateway'
@@ -84,6 +90,7 @@ export type Scale = {
 
 export type Scaled = {
   budgetUsd: number
+  keyUsd?: number
   max: number
   provider: 'e2b' | 'gateway'
   spentUsd: number

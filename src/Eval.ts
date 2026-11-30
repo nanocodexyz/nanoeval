@@ -470,6 +470,22 @@ export function blobs(task: Task, options: { solution: boolean }): Blob[] {
   ]
 }
 
+export function disks(task: Task): { bytes: number; digest: string; storageMb: number }[] {
+  const separate = task.verifier.separate
+  return [
+    ...(task.environment.kind === 'disk'
+      ? [{ ...task.environment.disk, storageMb: task.resources.storageMb }]
+      : []),
+    ...(task.compose?.services ?? []).map((service) => ({
+      ...service.image.disk,
+      storageMb: task.resources.storageMb,
+    })),
+    ...(separate?.environment
+      ? [{ ...separate.environment.disk, storageMb: separate.resources.storageMb }]
+      : []),
+  ]
+}
+
 export function withoutSolution(task: Task): Task {
   const { solution: _, ...rest } = task
   return rest

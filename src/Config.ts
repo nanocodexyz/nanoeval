@@ -223,6 +223,7 @@ export type Config = {
     runtime?: Eval.Blob
     slots?: number
     template?: string
+    templates?: readonly string[]
     timeoutSec?: number
     verifierCache?: true
     warm?: { idleSec: number; usd: number }
@@ -232,6 +233,7 @@ export type Config = {
 
 export type Opened = {
   backend?: 'krun' | 'ns'
+  cpuOvercommit?: true
   cpusPerThread?: number | null
   memoryMb?: number
   memoryOvercommit?: true
@@ -242,18 +244,31 @@ export type Opened = {
 export type Scaled = {
   budgetUsd: number
   leaseSec?: number
-  max: number
+  max?: number
   opened: Opened
   provider: 'e2b' | 'gateway'
   template?: string
+  templates?: readonly string[]
   timeoutSec?: number
+}
+
+export function templates(provider: 'e2b' | 'gateway'): readonly string[] {
+  return provider === 'e2b' ? ['base', 'opencode', 'desktop'] : ['base', 'desktop']
 }
 
 export function opened(value: unknown, name: string): Opened {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     fail(name + ' is an object')
   const given = value as Record<string, unknown>
-  const known = ['backend', 'cpusPerThread', 'memoryMb', 'memoryOvercommit', 'slots', 'url']
+  const known = [
+    'backend',
+    'cpuOvercommit',
+    'cpusPerThread',
+    'memoryMb',
+    'memoryOvercommit',
+    'slots',
+    'url',
+  ]
   const unknown = Object.keys(given).filter((key) => !known.includes(key))
   if (unknown.length) fail(name + ' has no ' + unknown.join(', '))
   if (given['backend'] !== undefined && given['backend'] !== 'krun' && given['backend'] !== 'ns')
@@ -266,6 +281,8 @@ export function opened(value: unknown, name: string): Opened {
     fail(name + '.cpusPerThread is a number above 0, or null to count no vCPUs of rows')
   if (given['memoryOvercommit'] !== undefined && given['memoryOvercommit'] !== true)
     fail(name + '.memoryOvercommit is true or absent')
+  if (given['cpuOvercommit'] !== undefined && given['cpuOvercommit'] !== true)
+    fail(name + '.cpuOvercommit is true or absent')
   if (
     given['url'] !== undefined &&
     !(typeof given['url'] === 'string' && /^https?:\/\/[^/]+$/.test(given['url']))
@@ -273,6 +290,7 @@ export function opened(value: unknown, name: string): Opened {
     fail(name + '.url is the origin, http or https, at which its runners reach the Worker')
   return {
     ...(given['backend'] === undefined ? {} : { backend: given['backend'] as 'krun' | 'ns' }),
+    ...(given['cpuOvercommit'] ? { cpuOvercommit: true as const } : {}),
     ...(given['cpusPerThread'] === undefined
       ? {}
       : { cpusPerThread: given['cpusPerThread'] as number | null }),
@@ -301,17 +319,26 @@ export function scaled(config: Pick<Config, 'limits' | 'sandbox'>, value: unknow
         ? given['budgetUsd']
         : fail('budgetUsd is the sandbox budget of the run, a number above 0'),
     ...(leaseSec === undefined ? {} : { leaseSec }),
-    max: integer(given['max'], 'max', 1),
+    ...(given['max'] === undefined && given['auto'] === true
+      ? {}
+      : { max: integer(given['max'], 'max', 1) }),
     opened: opened(
       Object.fromEntries(
-        ['backend', 'cpusPerThread', 'memoryMb', 'memoryOvercommit', 'slots', 'url'].flatMap(
-          (key) => (given[key] === undefined ? [] : [[key, given[key]]]),
-        ),
+        [
+          'backend',
+          'cpuOvercommit',
+          'cpusPerThread',
+          'memoryMb',
+          'memoryOvercommit',
+          'slots',
+          'url',
+        ].flatMap((key) => (given[key] === undefined ? [] : [[key, given[key]]])),
       ),
       'scale',
     ),
     provider,
     ...(typeof given['template'] === 'string' ? { template: given['template'] } : {}),
+    ...(given['auto'] === true ? { templates: templates(provider) } : {}),
     ...(given['timeoutSec'] === undefined
       ? {}
       : { timeoutSec: integer(given['timeoutSec'], 'timeoutSec', 1) }),
@@ -321,6 +348,7 @@ export function scaled(config: Pick<Config, 'limits' | 'sandbox'>, value: unknow
 export type Runner = {
   ahead?: Protocol.Ahead[]
   backend: Backend
+  cpuOvercommit?: true
   cpusPerThread?: number | null
   disks: 'keep' | 'remove'
   endsAt?: number
@@ -392,7 +420,12 @@ export function lifetimeSec(
   rows: readonly Pick<Eval.Task, 'agent' | 'setupTimeoutSec' | 'verifier'>[],
 ): number {
   const lanes = Array.from(
-    { length: Math.max(config.sandbox.max, 1) * (config.sandbox.slots ?? 1) },
+    {
+      length: Math.max(
+        1,
+        Math.min(rows.length, Math.max(config.sandbox.max, 1) * (config.sandbox.slots ?? 1)),
+      ),
+    },
     () => 0,
   )
   const longest = rows
@@ -400,6 +433,21 @@ export function lifetimeSec(
     .sort((left, right) => right - left)
   for (const seconds of longest) lanes[lanes.indexOf(Math.min(...lanes))]! += seconds
   return Math.ceil(config.limits.setupSec + Math.max(...lanes))
+}
+
+export function leaseFor(input: {
+  lifetimeSec: number
+  maxSec: number
+  noticeSec: number
+}): number {
+  return Math.max(
+    input.noticeSec,
+    Math.min(
+      input.maxSec,
+      input.lifetimeSec,
+      Math.ceil(Math.sqrt(2 * input.noticeSec * input.lifetimeSec)),
+    ),
+  )
 }
 
 export function rowSec(
@@ -1047,6 +1095,16 @@ export function parse(value: unknown): Config {
           }),
       ...(sandbox.slots === undefined ? {} : { slots: integer(sandbox.slots, 'sandbox.slots', 1) }),
       ...(typeof sandbox.template === 'string' ? { template: sandbox.template } : {}),
+      ...(sandbox.templates === undefined
+        ? {}
+        : {
+            templates:
+              Array.isArray(sandbox.templates) &&
+              sandbox.templates.length > 0 &&
+              sandbox.templates.every((template) => typeof template === 'string')
+                ? sandbox.templates
+                : fail('sandbox.templates is a list of the templates the run picks from'),
+          }),
       ...(sandbox.timeoutSec === undefined
         ? {}
         : { timeoutSec: integer(sandbox.timeoutSec, 'sandbox.timeoutSec', 1) }),

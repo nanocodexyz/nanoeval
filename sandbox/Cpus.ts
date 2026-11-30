@@ -1,5 +1,6 @@
 import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
+import * as Admission from '../src/Admission.ts'
 import * as Memory from './Memory.ts'
 
 async function read(file: string): Promise<string | undefined> {
@@ -41,9 +42,9 @@ export declare namespace limit {
   type Options = Memory.limit.Options & { status: string }
 }
 
-export const cpusPerThread = 1
+export const cpusPerThread = Admission.cpusPerThread
 
-export const slotsPerThread = 2
+export const slotsPerThread = Admission.slotsPerThread
 
 export function crowded(slots: number, threads: number): boolean {
   return slots > threads * slotsPerThread

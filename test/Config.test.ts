@@ -220,3 +220,10 @@ test('a scale names its provider, its sandboxes and its budget, and the settings
     /backend/,
   )
 })
+
+test('a lease balances what a renewal pays twice against what a close leaves unspent', () => {
+  assert.equal(Config.leaseFor({ lifetimeSec: 7200, maxSec: 3600, noticeSec: 60 }), 930)
+  assert.equal(Config.leaseFor({ lifetimeSec: 86_400, maxSec: 3600, noticeSec: 60 }), 3220)
+  assert.equal(Config.leaseFor({ lifetimeSec: 30, maxSec: 3600, noticeSec: 60 }), 60)
+  assert.equal(Config.leaseFor({ lifetimeSec: 600, maxSec: 3600, noticeSec: 60 }), 269)
+})
