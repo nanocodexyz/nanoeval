@@ -349,3 +349,25 @@ test('an access key proves it owns a sandbox with a keychain signature that carr
     proving.close()
   }
 })
+
+test('the paid requests of one wallet go one at a time, and an urgent one goes before the ones that wait', async () => {
+  const held = Payment.lock()
+  const order: string[] = []
+  let release!: () => void
+  const first = held.run(async () => {
+    order.push('create 1')
+    await new Promise<void>((resolve) => (release = resolve))
+  }, false)
+  const second = held.run(async () => void order.push('create 2'), false)
+  const renewal = held.run(async () => void order.push('renewal'), true)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(order, ['create 1'])
+  release()
+  await Promise.all([first, second, renewal])
+  assert.deepEqual(order, ['create 1', 'renewal', 'create 2'])
+  await assert.rejects(
+    held.run(async () => Promise.reject(new Error('refused')), false),
+    /refused/,
+  )
+  assert.equal(await held.run(async () => 'next', false), 'next')
+})

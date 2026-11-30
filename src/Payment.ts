@@ -61,7 +61,9 @@ export type Probe = { body?: string; headers: Record<string, string>; method: st
 
 export type Unclosed = { channelId: string; error: string }
 
-export type Wallet = { channels: ChannelStore; kv: Kv }
+export type Lock = { run<T>(work: () => Promise<T>, urgent: boolean): Promise<T> }
+
+export type Wallet = { channels: ChannelStore; kv: Kv; lock: Lock }
 
 const channelPrefix = 'channel:'
 
@@ -134,6 +136,28 @@ export function stored(sql: Sql.Sql): Kv {
   }
 }
 
+export function lock(): Lock {
+  let busy = false
+  const waiting: { start(): void; urgent: boolean }[] = []
+  const next = () => {
+    const urgent = waiting.findIndex((entry) => entry.urgent)
+    const [entry] = waiting.splice(urgent === -1 ? 0 : urgent, 1)
+    if (entry) entry.start()
+    else busy = false
+  }
+  return {
+    async run(work, urgent) {
+      if (busy) await new Promise<void>((start) => waiting.push({ start, urgent }))
+      busy = true
+      try {
+        return await work()
+      } finally {
+        next()
+      }
+    },
+  }
+}
+
 export function wallet(kv: Kv = memory()): Wallet {
   return {
     channels: createJsonChannelStore({
@@ -142,6 +166,7 @@ export function wallet(kv: Kv = memory()): Wallet {
       set: (key, value) => kv.set(channelPrefix + key, value),
     }),
     kv,
+    lock: lock(),
   }
 }
 
@@ -307,7 +332,7 @@ export function payer(
       ...(options.key ? { resolveAccount: proofSigner(options.key) } : {}),
     }),
   ]
-  return (input, init) => {
+  const pay = (input: string, init?: RequestInit): Promise<Response> => {
     const paid: Paid = {
       ...(typeof init?.body === 'string' ? { body: init.body } : {}),
       method: (init?.method ?? 'GET').toUpperCase(),
@@ -354,6 +379,10 @@ export function payer(
       polyfill: false,
       ...(options.trustedRealms ? { trustedTempoProofRealms: options.trustedRealms } : {}),
     }).fetch(input, init)
+  }
+  return (input, init) => {
+    const urgent = (init?.method ?? 'GET').toUpperCase() !== 'POST' || input.endsWith('/timeout')
+    return held.lock.run(() => pay(input, init), urgent)
   }
 }
 
