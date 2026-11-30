@@ -17,13 +17,15 @@
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
+    "accounts": "1.0.20261122210330",
     "hyparquet": "1.32.0",
-    "mppx": "0.16.0",
+    "mppx": "0.21.1",
     "nanocode-egress": "https://github.com/nanocodexyz/egress/releases/download/build-a0ff241/nanocode-egress-a0ff241.tgz",
     "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-5e4f217/nanocode-ts-5e4f217.tgz",
+    "ox": "0.14.67",
     "smol-toml": "1.9.1",
     "undici": "7.30.1",
-    "viem": "2.57.7",
+    "viem": "2.58.4",
     "ws": "8.21.0"
   },
   "devDependencies": {

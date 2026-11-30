@@ -1,5 +1,4 @@
 import { DurableObject } from 'cloudflare:workers'
-import { privateKeyToAccount } from 'viem/accounts'
 import * as Budget from '../src/Budget.ts'
 import type * as Config from '../src/Config.ts'
 import * as E2b from '../src/E2b.ts'
@@ -290,10 +289,12 @@ export class Pool extends DurableObject<Env> {
         onCharge,
         ...(this.env.TEMPO_GATEWAY_URL ? { url: this.env.TEMPO_GATEWAY_URL } : {}),
       })
+    const payer = Payment.signer(this.env)!
     return E2b.create({
       pay: Payment.payer({
-        account: privateKeyToAccount(this.env.TEMPO_PRIVATE_KEY as `0x${string}`),
+        account: payer.account,
         budget,
+        ...(payer.kind === 'access' ? { key: payer.key } : {}),
         onCharge,
         wallet: this.wallet,
       }),
@@ -301,10 +302,11 @@ export class Pool extends DurableObject<Env> {
   }
 
   private async closeChannels(): Promise<void> {
-    if (!Payment.open(this.wallet) || !this.env.TEMPO_PRIVATE_KEY) return
+    const payer = Payment.open(this.wallet) ? Payment.signer(this.env) : undefined
+    if (!payer) return
     if (Members.all(this.sql).some((member) => ['assigned', 'idle'].includes(member.state))) return
     const result = await Payment.close({
-      account: privateKeyToAccount(this.env.TEMPO_PRIVATE_KEY as `0x${string}`),
+      account: payer.account,
       wallet: this.wallet,
     })
     for (const unclosed of result.unclosed)

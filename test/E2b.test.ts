@@ -261,6 +261,7 @@ test('the payer refuses a challenge over budget without creating a credential', 
     account: privateKeyToAccount(generatePrivateKey()),
     budget: Budget.create({ limitUsd: 0.005 }),
     onCharge: (charge) => void charges.push(charge),
+    trustedRealms: { [base]: 'mpp.e2b.dev' },
   })
   seen.length = 0
   await assert.rejects(

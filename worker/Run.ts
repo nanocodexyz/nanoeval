@@ -1,5 +1,4 @@
 import { DurableObject } from 'cloudflare:workers'
-import { privateKeyToAccount } from 'viem/accounts'
 import * as Admission from '../src/Admission.ts'
 import * as Branch from '../src/Branch.ts'
 import * as Cascade from '../src/Cascade.ts'
@@ -448,8 +447,10 @@ export class Run extends DurableObject<Env> {
           { error: 'the local provider needs LOCAL_SANDBOX_URL and LOCAL_SANDBOX_TOKEN' },
           400,
         )
-      if (config.sandbox.provider === 'e2b' && !this.env.TEMPO_PRIVATE_KEY)
-        return json({ error: 'the e2b provider needs TEMPO_PRIVATE_KEY' }, 400)
+      if (config.sandbox.provider === 'e2b') {
+        const refused = Payment.refusal(this.env)
+        if (refused) return json({ error: refused }, 400)
+      }
       if (config.sandbox.provider === 'gateway' && !this.env.TEMPO_KEY)
         return json({ error: 'the gateway provider needs TEMPO_KEY' }, 400)
     }
@@ -1290,10 +1291,12 @@ export class Run extends DurableObject<Env> {
         onCharge,
         ...(this.env.TEMPO_GATEWAY_URL ? { url: this.env.TEMPO_GATEWAY_URL } : {}),
       })
+    const payer = Payment.signer(this.env)!
     return E2b.create({
       pay: Payment.payer({
-        account: privateKeyToAccount(this.env.TEMPO_PRIVATE_KEY as `0x${string}`),
+        account: payer.account,
         budget,
+        ...(payer.kind === 'access' ? { key: payer.key } : {}),
         maxDepositUsd: config.budget.sandboxUsd,
         onCharge,
         wallet: this.wallet,
@@ -1302,10 +1305,11 @@ export class Run extends DurableObject<Env> {
   }
 
   private async closeChannels(): Promise<void> {
-    if (!Payment.open(this.wallet) || !this.env.TEMPO_PRIVATE_KEY) return
+    const payer = Payment.open(this.wallet) ? Payment.signer(this.env) : undefined
+    if (!payer) return
     const startedAt = Date.now()
     const result = await Payment.close({
-      account: privateKeyToAccount(this.env.TEMPO_PRIVATE_KEY as `0x${string}`),
+      account: payer.account,
       wallet: this.wallet,
     })
     const ms = Date.now() - startedAt

@@ -1,5 +1,8 @@
 import { Challenge } from 'mppx'
 import { createJsonChannelStore, Mppx, tempo, type ChannelStore } from 'mppx/client'
+import { KeyAuthorization } from 'ox/tempo'
+import { privateKeyToAccount } from 'viem/accounts'
+import { Account as TempoAccount } from 'viem/tempo'
 import type * as Budget from './Budget.ts'
 import type * as Sql from './Sql.ts'
 
@@ -20,6 +23,26 @@ export type Account = Parameters<typeof tempo.charge>[0] extends infer P
   : never
 
 export type Closed = { amount: string; channelId: string; url: string }
+
+export class KeyError extends Error {
+  override name = 'Payment.KeyError'
+}
+
+export type Key = {
+  account: `0x${string}`
+  chainId: number
+  keyAuthorization: KeyAuthorization.Rpc
+  privateKey: `0x${string}`
+}
+
+export type Payer =
+  | { kind: 'access'; account: Account; key: Key }
+  | { kind: 'root'; account: Account }
+
+export type Secrets = {
+  TEMPO_ACCESS_KEY?: string | undefined
+  TEMPO_PRIVATE_KEY?: string | undefined
+}
 
 export type Kv = {
   delete(key: string): void
@@ -116,12 +139,102 @@ export function wallet(kv: Kv = memory()): Wallet {
   }
 }
 
-export function prefer<const T extends { challenge: { intent: string } }>(
+export function key(text: string): Key {
+  let value: Partial<Key>
+  try {
+    value = JSON.parse(text) as Partial<Key>
+  } catch {
+    throw new KeyError('TEMPO_ACCESS_KEY is not JSON: write it with nanoeval wallet login')
+  }
+  const hex = (field: unknown, bytes: number) =>
+    typeof field === 'string' && new RegExp('^0x[0-9a-fA-F]{' + bytes * 2 + '}$').test(field)
+  if (!hex(value.account, 20)) throw new KeyError('TEMPO_ACCESS_KEY names no account')
+  if (!hex(value.privateKey, 32)) throw new KeyError('TEMPO_ACCESS_KEY holds no private key')
+  if (!Number.isSafeInteger(value.chainId)) throw new KeyError('TEMPO_ACCESS_KEY names no chain')
+  if (typeof value.keyAuthorization !== 'object' || value.keyAuthorization === null)
+    throw new KeyError('TEMPO_ACCESS_KEY holds no key authorization')
+  const authorization = KeyAuthorization.fromRpc(value.keyAuthorization)
+  if (authorization.type === 'configurable')
+    throw new KeyError('TEMPO_ACCESS_KEY authorizes a configurable account, not an access key')
+  if (Number(authorization.chainId) !== value.chainId)
+    throw new KeyError('the key authorization of TEMPO_ACCESS_KEY is for another chain')
+  const address = privateKeyToAccount(value.privateKey!).address
+  if (address.toLowerCase() !== authorization.address.toLowerCase())
+    throw new KeyError('the private key of TEMPO_ACCESS_KEY is not the key it authorizes')
+  return value as Key
+}
+
+export function signer(secrets: Secrets): Payer | undefined {
+  if (secrets.TEMPO_ACCESS_KEY && secrets.TEMPO_PRIVATE_KEY)
+    throw new KeyError('set TEMPO_ACCESS_KEY or TEMPO_PRIVATE_KEY, not both')
+  if (secrets.TEMPO_PRIVATE_KEY)
+    return {
+      kind: 'root',
+      account: privateKeyToAccount(secrets.TEMPO_PRIVATE_KEY as `0x${string}`),
+    }
+  if (!secrets.TEMPO_ACCESS_KEY) return undefined
+  const held = key(secrets.TEMPO_ACCESS_KEY)
+  return {
+    kind: 'access',
+    account: TempoAccount.fromSecp256k1(held.privateKey, {
+      access: held.account,
+      keyAuthorization: KeyAuthorization.fromRpc(held.keyAuthorization),
+    }),
+    key: held,
+  }
+}
+
+export function refusal(secrets: Secrets): string | undefined {
+  try {
+    return signer(secrets)
+      ? undefined
+      : 'the e2b provider needs TEMPO_ACCESS_KEY, from nanoeval wallet login, or TEMPO_PRIVATE_KEY'
+  } catch (error) {
+    if (error instanceof KeyError) return error.message
+    throw error
+  }
+}
+
+export function limits(held: Key): { limit: bigint; token: string }[] | undefined {
+  return KeyAuthorization.fromRpc(held.keyAuthorization).limits?.map((entry) => ({
+    limit: entry.limit,
+    token: entry.token.toLowerCase(),
+  }))
+}
+
+export function address(held: Key): `0x${string}` {
+  return KeyAuthorization.fromRpc(held.keyAuthorization).address
+}
+
+export function expiry(held: Key): number | undefined {
+  const at = KeyAuthorization.fromRpc(held.keyAuthorization).expiry
+  return at ? Number(at) : undefined
+}
+
+export function payable(held: Key | undefined) {
+  const tokens = held ? limits(held)?.map((entry) => entry.token) : undefined
+  return <const T extends { challenge: { request?: unknown } }>(candidate: T): boolean => {
+    if (!held) return true
+    const request = candidate.challenge.request as {
+      currency?: unknown
+      methodDetails?: { chainId?: unknown }
+    }
+    if (request.methodDetails?.chainId !== held.chainId) return false
+    return (
+      tokens === undefined ||
+      (typeof request.currency === 'string' && tokens.includes(request.currency.toLowerCase()))
+    )
+  }
+}
+
+export function prefer<const T extends { challenge: { intent: string; request?: unknown } }>(
   candidates: readonly T[],
+  held?: Key,
 ): T[] {
+  const able = candidates.filter(payable(held))
   return [
-    ...candidates.filter((candidate) => candidate.challenge.intent === 'session'),
-    ...candidates.filter((candidate) => candidate.challenge.intent !== 'session'),
+    ...able.filter((candidate) => candidate.challenge.intent === 'session'),
+    ...able.filter((candidate) => candidate.challenge.intent !== 'session'),
   ]
 }
 
@@ -168,8 +281,9 @@ export function payer(
       await options.onCharge(charge)
       return credential
     },
-    orderChallenges: prefer,
+    orderChallenges: (candidates) => prefer(candidates, options.key),
     polyfill: false,
+    ...(options.trustedRealms ? { trustedTempoProofRealms: options.trustedRealms } : {}),
   })
   return (input, init) => mppx.fetch(input, init)
 }
@@ -179,8 +293,10 @@ export declare namespace payer {
     account: Account
     budget: Budget.Budget
     fetch?: typeof fetch
+    key?: Key
     maxDepositUsd?: number
     onCharge(charge: Charge): void | Promise<void>
+    trustedRealms?: Record<string, string>
     wallet?: Wallet
   }
 }
@@ -192,7 +308,12 @@ export function open(held: Wallet): number {
 export async function close(options: close.Options): Promise<close.ReturnType> {
   const send =
     options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init))
-  const method = tempo.session({ account: options.account, channelStore: options.wallet.channels })
+  const method = (origin: string | undefined) =>
+    tempo.session({
+      account: options.account,
+      channelStore: options.wallet.channels,
+      ...(origin === undefined ? {} : { origin }),
+    })
   const probes = options.wallet.kv
     .keys(probePrefix)
     .map((key) => JSON.parse(options.wallet.kv.get(key)!) as Probe)
@@ -230,7 +351,7 @@ type Session = ReturnType<typeof tempo.session>
 
 async function closeOne(input: {
   entry: Entry
-  method: Session
+  method: (origin: string | undefined) => Session
   probes: readonly Probe[]
   send: typeof fetch
 }): Promise<Closed> {
@@ -238,6 +359,7 @@ async function closeOne(input: {
   const same = (left: unknown, right: string) =>
     typeof left === 'string' && left.toLowerCase() === right.toLowerCase()
   for (const probe of input.probes) {
+    if (entry.origin !== undefined && new URL(probe.url).origin !== entry.origin) continue
     const asked = await input.send(probe.url, {
       ...(probe.body === undefined ? {} : { body: probe.body }),
       headers: { ...probe.headers, 'payment-session': entry.channelId },
@@ -274,7 +396,7 @@ async function closeOne(input: {
       BigInt(snapshot.acceptedCumulative) <= entry.cumulativeAmount
         ? snapshot.acceptedCumulative
         : String(entry.cumulativeAmount)
-    const credential = await input.method.createCredential({
+    const credential = await input.method(entry.origin).createCredential({
       challenge: challenge as Parameters<Session['createCredential']>[0]['challenge'],
       context: {
         action: 'close',

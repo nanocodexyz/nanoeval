@@ -4,7 +4,9 @@ import type { AddressInfo } from 'node:net'
 import { after, before, test } from 'node:test'
 import { Credential } from 'mppx'
 import { Session } from 'mppx/tempo'
+import { KeyAuthorization } from 'ox/tempo'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
+import { Account as TempoAccount } from 'viem/tempo'
 import * as Budget from '../src/Budget.ts'
 import * as Payment from '../src/Payment.ts'
 
@@ -103,6 +105,96 @@ test('a session offer is taken before a charge offer, each kept in the order off
     Payment.prefer(candidates).map((candidate) => candidate.challenge.id),
     ['s1', 's2', 'c1', 'c2'],
   )
+})
+
+const signed = async (options: { chainId?: number; token?: string } = {}) => {
+  const root = TempoAccount.fromSecp256k1(generatePrivateKey())
+  const privateKey = generatePrivateKey()
+  const authorization = await root.signKeyAuthorization(
+    { address: privateKeyToAccount(privateKey).address, type: 'secp256k1' },
+    {
+      chainId: BigInt(options.chainId ?? 4217),
+      expiry: 4_000_000_000,
+      limits: [{ limit: 5_000_000n, token: (options.token ?? currency) as `0x${string}` }],
+    },
+  )
+  return {
+    account: root.address,
+    chainId: options.chainId ?? 4217,
+    keyAuthorization: KeyAuthorization.toRpc(authorization),
+    privateKey,
+  }
+}
+
+test('an access key is read back with its account, chain, limits and expiry', async () => {
+  const value = await signed()
+  const key = Payment.key(JSON.stringify(value))
+  assert.equal(key.account, value.account)
+  assert.equal(Payment.address(key), privateKeyToAccount(value.privateKey).address)
+  assert.deepEqual(Payment.limits(key), [{ limit: 5_000_000n, token: currency }])
+  assert.equal(Payment.expiry(key), 4_000_000_000)
+  const payer = Payment.signer({ TEMPO_ACCESS_KEY: JSON.stringify(value) })!
+  assert.equal(payer.kind === 'access' && payer.key.account, value.account)
+})
+
+test('an access key that does not hold together is refused', async () => {
+  const value = await signed()
+  assert.throws(() => Payment.key('{'), Payment.KeyError)
+  assert.throws(
+    () => Payment.key(JSON.stringify({ ...value, privateKey: generatePrivateKey() })),
+    /is not the key it authorizes/,
+  )
+  assert.throws(() => Payment.key(JSON.stringify({ ...value, chainId: 42431 })), /another chain/)
+  assert.throws(() => Payment.key(JSON.stringify({ ...value, account: 'me' })), /names no account/)
+})
+
+test('one wallet secret pays, and none or two are refused before a run is created', async () => {
+  const value = JSON.stringify(await signed())
+  assert.equal(Payment.signer({}), undefined)
+  assert.match(Payment.refusal({})!, /needs TEMPO_ACCESS_KEY/)
+  assert.match(
+    Payment.refusal({ TEMPO_ACCESS_KEY: value, TEMPO_PRIVATE_KEY: generatePrivateKey() })!,
+    /not both/,
+  )
+  assert.match(Payment.refusal({ TEMPO_ACCESS_KEY: '{}' })!, /names no account/)
+  assert.equal(Payment.refusal({ TEMPO_ACCESS_KEY: value }), undefined)
+  assert.equal(Payment.signer({ TEMPO_PRIVATE_KEY: generatePrivateKey() })!.kind, 'root')
+})
+
+test('an access key takes only the offers of its chain and of the tokens it may spend', async () => {
+  const key = Payment.key(JSON.stringify(await signed()))
+  const offer = (id: string, intent: string, chainId: number, token: string) => ({
+    challenge: { id, intent, request: { currency: token, methodDetails: { chainId } } },
+  })
+  const other = '0x20c0000000000000000000006a37DA5C996874BE'
+  const candidates = [
+    offer('c-other', 'charge', 4217, other),
+    offer('c', 'charge', 4217, currency.toUpperCase().replace('0X', '0x')),
+    offer('s-testnet', 'session', 42431, currency),
+    offer('s', 'session', 4217, currency),
+  ]
+  assert.deepEqual(
+    Payment.prefer(candidates, key).map((candidate) => candidate.challenge.id),
+    ['s', 'c'],
+  )
+  assert.equal(Payment.prefer(candidates).length, 4)
+})
+
+test('an access key that may spend none of the offered tokens signs nothing', async () => {
+  const key = Payment.key(
+    JSON.stringify(await signed({ token: '0x20c0000000000000000000006a37DA5C996874BE' })),
+  )
+  const charges: Payment.Charge[] = []
+  const pay = Payment.payer({
+    account: Payment.signer({ TEMPO_ACCESS_KEY: JSON.stringify(key) })!.account,
+    budget: Budget.create({ limitUsd: 1 }),
+    key,
+    onCharge: (charge) => void charges.push(charge),
+  })
+  seen.length = 0
+  await assert.rejects(pay(base + '/sandboxes', { body: '{}', method: 'POST' }), /No method found/)
+  assert.equal(charges.length, 0)
+  assert.ok(seen.every((request) => request.authorization === undefined))
 })
 
 test('the payer keeps the unpaid request of a session offer to close the channel on', async () => {

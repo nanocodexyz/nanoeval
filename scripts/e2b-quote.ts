@@ -26,6 +26,7 @@ if (response.status !== 402) {
 }
 
 for (const challenge of Challenge.fromResponseList(response)) {
+  if (challenge.method !== 'tempo') continue
   const request = challenge.request as { amount: string; currency: string }
   console.log(
     [

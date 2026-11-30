@@ -29,6 +29,7 @@ import * as Loop from '../src/Loop.ts'
 import * as Overlay from '../src/Overlay.ts'
 import type * as Ledger from '../src/Ledger.ts'
 import * as Pace from '../src/Pace.ts'
+import type * as Payment from '../src/Payment.ts'
 import * as Pins from '../src/Pins.ts'
 import * as Picker from '../src/Picker.ts'
 import * as Price from '../src/Price.ts'
@@ -89,7 +90,7 @@ const usage = `nanoeval <command>
             and unpacked environment disks.
   worker    --token T [--host 127.0.0.1] [--port 8787] [--state output/worker] [--tick-ms 500]
             [--sandbox-url URL --sandbox-token T] [--claude-login FILE] [--codex-login FILE]
-            [--public-url URL] [--nanocode-ts DIR]
+            [--public-url URL] [--nanocode-ts DIR] [--e2b-wallet [--wallet FILE] [--chain C]]
             Run the Worker under local workerd. Model API keys and base URLs are taken from
             ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN (sent as a bearer token),
             ANTHROPIC_BASE_URL, OPENAI_API_KEY and OPENAI_BASE_URL, and TEMPO_KEY with
@@ -116,6 +117,24 @@ const usage = `nanoeval <command>
             the package.
             PLAN_SECRET, which seals a plan signed in with nanoeval plans, is taken from the
             environment, or made once and kept in a private file of the state directory.
+            --e2b-wallet hands the access key of nanoeval wallet login to the Worker as
+            TEMPO_ACCESS_KEY, so run --provider e2b pays E2B with it.
+  wallet    login --spend TOKEN=AMOUNT... --expires DURATION [--chain mainnet|testnet]
+            | publish | status [--json] | logout | push --secret-command CMD [--pushed FILE]
+            [--wallet FILE]
+            The Tempo access key that pays E2B over MPP for run --provider e2b. login asks
+            Tempo ID for an access key of this machine that may spend at most the --spend
+            amounts in all (usdc.e, ousd or a token address, which must be the token E2B is
+            paid in) until --expires (such as 7d), prints the page and the code to approve it
+            with in a browser, waits for the approval and publishes the key on chain with a
+            transfer of 0 of its first token to the account itself. The key and its session
+            stay in --wallet (~/.config/nanoeval/tempo-id.json, readable by its owner only)
+            and are never printed. status prints the account, the key, its expiry and what
+            is left of each limit on chain, and exits 1 unless the key is active. publish
+            publishes a key whose login could not. logout signs this machine out. push runs CMD
+            with sh when the key changed since its last push, with TEMPO_ACCESS_KEY in
+            NANOEVAL_SECRET_NAME and the key on standard input, such as
+            'npx wrangler secret put "$NANOEVAL_SECRET_NAME"' for a deployed Worker.
   plan      refresh [--codex-login FILE] [--claude-login FILE] [--within-sec 21600]
             [--secret-command CMD [--relay-url-file FILE] [--pushed FILE]]
             Refresh each named plan login with its refresh token when its token ends within
@@ -2423,6 +2442,7 @@ async function main(
       'build-only': { default: false, type: 'boolean' },
       'ca-bundle': { type: 'string' },
       cache: { type: 'string' },
+      chain: { type: 'string' },
       claims: { default: '3', type: 'string' },
       close: { default: false, type: 'boolean' },
       closed: { default: false, type: 'boolean' },
@@ -2438,11 +2458,13 @@ async function main(
       draws: { type: 'string' },
       'dry-run': { default: false, type: 'boolean' },
       e2b: { type: 'string' },
+      'e2b-wallet': { default: false, type: 'boolean' },
       'ends-in-sec': { type: 'string' },
       errored: { default: false, type: 'boolean' },
       eval: { type: 'string' },
       'exclude-tasks': { type: 'string' },
       'exec-timeout-ms': { default: '600000', type: 'string' },
+      expires: { type: 'string' },
       help: { default: false, short: 'h', type: 'boolean' },
       'fail-on': { multiple: true, type: 'string' },
       failed: { default: false, type: 'boolean' },
@@ -2520,6 +2542,7 @@ async function main(
       slots: { type: 'string' },
       'slots-only': { default: false, type: 'boolean' },
       sources: { type: 'string' },
+      spend: { multiple: true, type: 'string' },
       state: { type: 'string' },
       'step-retries': { default: '3', type: 'string' },
       'stop-sec': { default: '30', type: 'string' },
@@ -2538,6 +2561,7 @@ async function main(
       'web-blocklist': { type: 'string' },
       'verifier-max-sec': { type: 'string' },
       wait: { default: false, type: 'boolean' },
+      wallet: { type: 'string' },
       'warm-budget-usd': { default: '0', type: 'string' },
       'warm-sec': { type: 'string' },
       unlike: { default: false, type: 'boolean' },
@@ -2653,6 +2677,11 @@ async function main(
     return
   }
 
+  if (command === 'wallet') {
+    await wallet(rest, values)
+    return
+  }
+
   if (command === 'worker') {
     const vars: Record<string, string> = {
       ACCESS_TOKEN: required(values.token, 'token'),
@@ -2664,6 +2693,15 @@ async function main(
     }
     vars['TICK_MS'] = values['tick-ms']
     if (values['public-url']) vars['PUBLIC_URL'] = values['public-url']
+    if (values['e2b-wallet']) {
+      const Wallet = await import('./Wallet.ts')
+      vars['TEMPO_ACCESS_KEY'] = JSON.stringify(
+        await Wallet.current({
+          network: Wallet.network(values.chain),
+          store: Path.resolve(values.wallet ?? Wallet.defaultStore()),
+        }),
+      )
+    }
 
     const files = loginFiles(values)
     const logins = Object.keys(files).length
@@ -4180,6 +4218,102 @@ export function commands(text: string): string[] {
 
 export class UnknownCommandError extends Error {
   override name = 'Cli.UnknownCommandError'
+}
+
+async function wallet(
+  rest: readonly string[],
+  values: {
+    chain?: string
+    expires?: string
+    json?: boolean
+    pushed?: string
+    'secret-command'?: string
+    spend?: string[]
+    wallet?: string
+  },
+): Promise<void> {
+  const [action] = rest
+  const Wallet = await import('./Wallet.ts')
+  const store = Path.resolve(values.wallet ?? Wallet.defaultStore())
+  const network = Wallet.network(values.chain)
+  const show = async (key: Payment.Key) => {
+    const state = await Wallet.status(key, Wallet.client(key))
+    if (values.json) console.log(JSON.stringify(Wallet.json(key, state), null, 2))
+    else for (const line of Wallet.describe(key, state)) console.log(line)
+    return state
+  }
+  if (action === 'login') {
+    const policy = Wallet.policy(values)
+    const controller = new AbortController()
+    const cancel = () => controller.abort(new Error('the login was cancelled'))
+    process.once('SIGINT', cancel)
+    let key: Payment.Key
+    try {
+      key = await Wallet.login({
+        onCode: (code) =>
+          console.log(
+            'open ' +
+              code.verificationUriComplete +
+              ' and approve the code ' +
+              code.userCode +
+              ' within ' +
+              code.expiresIn +
+              ' s',
+          ),
+        policy,
+        signal: controller.signal,
+        store,
+      })
+    } finally {
+      process.off('SIGINT', cancel)
+    }
+    const reader = Wallet.client(key)
+    if ((await Wallet.status(key, reader)).state === 'pending')
+      console.log('published in ' + (await Wallet.publish(key, reader)))
+    await show(key)
+    return
+  }
+  if (action === 'publish') {
+    const key = await Wallet.current({ network, store })
+    const reader = Wallet.client(key)
+    const state = await Wallet.status(key, reader)
+    if (state.state !== 'pending')
+      throw new Error('the access key is ' + state.state + ', so there is nothing to publish')
+    console.log('published in ' + (await Wallet.publish(key, reader)))
+    await show(key)
+    return
+  }
+  if (action === 'status') {
+    const state = await show(await Wallet.current({ network, store }))
+    if (state.state !== 'active') process.exitCode = 1
+    return
+  }
+  if (action === 'logout') {
+    await Wallet.logout({ network, store })
+    console.log(
+      'signed out: the access key stays authorized on chain until it expires or the wallet revokes it',
+    )
+    return
+  }
+  if (action === 'push') {
+    const command = values['secret-command']
+    if (!command) throw new Error('--secret-command is required')
+    const key = await Wallet.current({ network, store })
+    const pushed = await Plan.push(
+      { TEMPO_ACCESS_KEY: JSON.stringify(key) },
+      {
+        command,
+        state: Path.resolve(
+          values.pushed ?? Path.join(Os.homedir(), '.config', 'nanoeval', 'wallet-pushed.json'),
+        ),
+      },
+    )
+    console.log(
+      pushed.length ? 'pushed ' + pushed.join(', ') : 'nothing changed since the last push',
+    )
+    return
+  }
+  throw new Error('nanoeval wallet takes login, publish, status, logout or push')
 }
 
 function unknown(command: string): UnknownCommandError {

@@ -47,7 +47,8 @@ The shape of the second is the shape here: import once, a durable table, runners
 | `sandbox/Converter.ts` | Node | Where a task environment becomes a disk, and where a disk is packed and unpacked: three commands of the launcher in `krun/` |
 | `sandbox/Sandboxd.ts` | Any machine | The local provider's daemon: makes one machine a sandbox host |
 | `src/Sandbox.ts`, `src/Local.ts`, `src/E2b.ts`, `src/Gateway.ts` | Worker | The provider contract and its three providers |
-| `src/Payment.ts`, `src/Budget.ts` | Worker | MPP charges through mppx, refused past the run's budget, recorded in the ledger |
+| `src/Payment.ts`, `src/Budget.ts` | Worker | MPP sessions and charges through mppx, signed with a Tempo access key, refused past the run's budget, recorded in the ledger |
+| `cli/Wallet.ts` | Node | `nanoeval wallet`: the access key from the device grant of Tempo ID, its publication and its state on chain |
 | `src/Task.ts`, `src/Atif.ts`, `src/Harbor.ts`, `src/Result.ts`, `src/Verdict.ts` | Worker and CLI | Harbor task loading, ATIF-v1.7 trajectories, Harbor job export, outcomes, and what a verifier's facts mean |
 | `src/Judge.ts` | Worker | The judge request a verifier writes and the answer it reads |
 | `src/Compare.ts`, `src/Baseline.ts` | CLI | The table of `nanoeval compare`: the agents of one or more runs side by side, which agent of a baseline an agent is set against and whether the two are the same agent, and the baseline that `latest` stands for |
@@ -697,7 +698,7 @@ A machine's network is host policy, and `sandboxd` passes it to the runners it s
 **E2B over MPP.** `src/E2b.ts` talks to `https://mpp.e2b.dev`, whose bodies match E2B's REST API:
 
 1. `POST /sandboxes {templateID, timeout, metadata}` answers `402` with `WWW-Authenticate: Payment …` challenges (`method="tempo"`, intents `charge` and `session`, each in two six-decimal tokens).
-2. `src/Payment.ts` builds the payer with mppx (`tempo.charge`). Its `onChallenge` hook reads the amount, charges the run's budget, signs the credential, and records the charge. A challenge over budget is refused before anything is signed.
+2. `src/Payment.ts` builds the payer with mppx (`tempo.session`, then `tempo.charge`). It takes only offers of the chain and the tokens of its key, a session before a charge. Its `onChallenge` hook reads the amount, charges the run's budget, signs the credential, and records the charge. A challenge over budget is refused before anything is signed. The run closes its channels when it ends.
 3. The paid response, `201`, carries `sandboxID` and `envdAccessToken`. Commands then go to envd at `https://49983-<id>.e2b.app/process.Process/Start` as a Connect server stream in JSON, and files to `/files` as `application/octet-stream`, both with the token. That data plane is free.
 4. `DELETE /sandboxes/<id>` is a paid request too, $0.0001, and answers `204`.
 
@@ -707,13 +708,15 @@ Two ways pay for a sandbox:
 
 | | The Worker pays | The operator pays |
 | --- | --- | --- |
-| How | `nanoeval run --provider e2b`, with `TEMPO_PRIVATE_KEY` in the Worker | `nanoeval run --sandboxes 0 --runtime`, any MPP client for `POST /sandboxes`, then `nanoeval sandbox --run RUN --e2b ANSWER.json` |
-| Budget | `--sandbox-budget-usd`, checked before each charge is signed, charges in the run's `payments` | The payer's own limit. The run records no payment |
+| How | `nanoeval run --provider e2b`, with `TEMPO_ACCESS_KEY` (or `TEMPO_PRIVATE_KEY`) in the Worker | `nanoeval run --sandboxes 0 --runtime`, any MPP client for `POST /sandboxes`, then `nanoeval sandbox --run RUN --e2b ANSWER.json` |
+| Budget | `--sandbox-budget-usd`, checked before each charge is signed, charges in the run's `payments`, and the limit of the access key on chain | The payer's own limit. The run records no payment |
 | Lifetime | The run's, see [Budget and payments](#budget-and-payments) | Whatever the operator bought |
 | Ends | The run kills the sandbox when its runner holds no row | The operator kills it, or it expires |
-| State | Run against a local mock only | Run for real, see [DECISIONS.md](DECISIONS.md#2026-11-11-e2b-for-real-slots-without-kvm-a-runner-without-a-checkout-a-paid-run) |
+| State | Run against a local mock, and the access key on Tempo's testnet against a local MPP server | Run for real, see [DECISIONS.md](DECISIONS.md#2026-11-11-e2b-for-real-slots-without-kvm-a-runner-without-a-checkout-a-paid-run) |
 
 The answer of the paid request holds the sandbox's access token: keep the file private and delete it with the sandbox.
+
+**The access key.** The Worker pays with a Tempo access key, not with the operator's account key. `nanoeval wallet login` (`cli/Wallet.ts`) runs the device grant of Tempo ID through the Accounts SDK (`accounts`, client `cli:nanoeval`): Tempo ID returns a key authorization that the operator's account signed for a key this machine generated, with a limit for each token the key may spend and an expiry, and the SDK keeps the key and the session in a file of its owner. The login publishes the key on chain with a transfer of 0 to the account itself, so no payment of the Worker carries the authorization and two payments at once never race to install it. `TEMPO_ACCESS_KEY` is that key as JSON: the account, the chain, the key authorization in the node's RPC form and the key's private key. `Payment.key` refuses one whose private key is not the key its authorization names, whose authorization is for another chain or for a configurable account, and `Payment.signer` turns it into a viem Tempo account that signs as the key for the account (`Account.fromSecp256k1` with `access`), which still carries the authorization should the key not be on chain yet. The chain enforces the key's limits and expiry, so a Worker that leaks its secret leaks at most what is left of the limit. The payer drops every offer of another chain or of a token the key has no limit for, so it never signs a payment that the chain would refuse.
 
 The E2B JavaScript SDK is not used. It cannot pay, and it needs `nodejs_compat`. The envd protocol it wraps is two requests.
 
@@ -728,10 +731,10 @@ Requests carry `Gateway-App: nanoeval`, so the sandboxes of every run are listed
 
 | | E2B over MPP | The gateway |
 | --- | --- | --- |
-| Secret in the Worker | `TEMPO_PRIVATE_KEY`, a wallet key that signs charges | `TEMPO_KEY`, a key with a budget of its own, which also pays the models |
+| Secret in the Worker | `TEMPO_ACCESS_KEY`, an access key with limits and an expiry, or `TEMPO_PRIVATE_KEY`, an account key | `TEMPO_KEY`, a key with a budget of its own, which also pays the models |
 | Paid | The whole lifetime at creation | A lease, renewed while rows need the sandbox |
 | Commands | envd, as `user` with `sudo` | The gateway's `exec`, as root |
-| State | Run against a local mock only | Run for real: four runs each leased one `desktop` sandbox, started their runner in it and terminated it, and the first attempt started 8.5 to 17 s after the run was created, the lease and the bootstrap included. All 89 tasks of Terminal-Bench 2.1 then ran in four such sandboxes. A renewal has been paid to a scripted gateway only: the real one sold none. See [DECISIONS.md](DECISIONS.md#2026-11-12-the-whole-of-terminal-bench-21-on-leased-sandboxes) |
+| State | Run against a local mock, and its access key on Tempo's testnet | Run for real: four runs each leased one `desktop` sandbox, started their runner in it and terminated it, and the first attempt started 8.5 to 17 s after the run was created, the lease and the bootstrap included. All 89 tasks of Terminal-Bench 2.1 then ran in four such sandboxes. A renewal has been paid to a scripted gateway only: the real one sold none. See [DECISIONS.md](DECISIONS.md#2026-11-12-the-whole-of-terminal-bench-21-on-leased-sandboxes) |
 
 ## Tasks and results
 
@@ -930,7 +933,6 @@ Designs that are not built, with what they would cover. None of this is implemen
 | A checkout and `npm ci` in the sandbox | 300 MB and a registry at run time, in a sandbox whose Node does not run TypeScript. The runner is one file of 40 kB |
 | A custom E2B template with nanoeval installed | E2B over MPP serves public templates only |
 | A lifetime that is a guess, or a fixed hour | A sandbox that expires loses its rows, and one bought too long is paid in full. The bound comes from the tasks, and an operator may name a shorter one |
-| MPP sessions for E2B | Charges need no channel state. Sessions are planned: one deposit, vouchers per request, the remainder refunded on close |
 | crun or podman with the krun runtime, or krunvm | A container engine and an image store on every sandbox host, where a runner needs neither: it boots a disk. krunvm manages images through buildah |
 | Firecracker | A VMM executable with an API socket per VM, block devices only, and tap devices that need root. libkrun links into one unprivileged process and shares directories |
 | The guest tool proxy of `nanocodex-vm` | It reimplemented `exec_command`, `write_stdin`, `apply_patch` and `view_image` in a guest. The released hand is that implementation now. Only a narrow exec port remains, for the hand, the solution and the verifier |
