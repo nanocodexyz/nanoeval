@@ -563,7 +563,8 @@ const usage = `nanoeval <command>
   sandbox   --url URL --token T --run RUN --e2b FILE --sandbox-timeout-sec N [--opened-at TIME]
             [--open TEMPLATE --sandbox-budget-usd N [--wallet FILE] [--chain C]]
             [--runtime-blob SHA256] [--runner-url URL] [--backend krun|ns] [--slots N]
-            [--memory-mb N] [--memory-overcommit] [--free-disk-mb N] [--poll-ms N]
+            [--memory-mb N] [--memory-overcommit] [--cpus-per-thread N] [--free-disk-mb N]
+            [--poll-ms N]
             Attach a runner in an E2B sandbox that someone else opened and paid for: FILE is
             the answer of POST https://mpp.e2b.dev/sandboxes, with its sandboxID and
             envdAccessToken. The run must have been created with --runtime, through an
@@ -3554,6 +3555,7 @@ async function main(
       ...(values.backend ? { backend } : {}),
       ...(values['free-disk-mb'] ? { freeDiskMb: Number(values['free-disk-mb']) } : {}),
       ...(values['memory-mb'] ? { memoryMb: Number(values['memory-mb']) } : {}),
+      ...(values['cpus-per-thread'] ? { cpusPerThread: Number(values['cpus-per-thread']) } : {}),
       ...(values['memory-overcommit'] ? { memoryOvercommit: true as const } : {}),
       ...(values['poll-ms'] ? { pollMs: Number(values['poll-ms']) } : {}),
       ...(values.slots ? { slots: Number(values.slots) } : {}),
