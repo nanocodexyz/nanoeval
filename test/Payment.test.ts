@@ -277,3 +277,75 @@ test('a channel with no recorded session request is reported, not dropped', asyn
   assert.match(result.unclosed[0]!.error, /no recorded request offered a session/)
   assert.equal(Payment.open(wallet), 1)
 })
+
+test('a request that is not a POST is short where the channel holds less than its session voucher needs', async () => {
+  const wallet = Payment.wallet()
+  await opened(wallet)
+  const candidate = (amount: string) => ({
+    challenge: {
+      intent: 'session',
+      request: { amount, currency, methodDetails: { chainId: 4217 }, recipient },
+    },
+  })
+  const kill = Payment.short(wallet, { method: 'DELETE', url: 'https://mpp.example/sandboxes/s' })
+  const create = Payment.short(wallet, { method: 'POST', url: 'https://mpp.example/sandboxes' })
+  assert.equal(kill(candidate(String(1_000_000 - 6627))), false)
+  assert.equal(kill(candidate(String(1_000_000 - 6627 + 1))), true)
+  assert.equal(create(candidate(String(1_000_000))), false)
+  assert.equal(
+    Payment.short(Payment.wallet(), { method: 'DELETE', url: 'https://mpp.example/sandboxes/s' })(
+      candidate('100'),
+    ),
+    false,
+  )
+})
+
+test('an access key proves it owns a sandbox with a keychain signature that carries no key authorization', async () => {
+  const value = await signed()
+  const key = Payment.key(JSON.stringify(value))
+  const proofs: string[] = []
+  const proving = Http.createServer((request, response) => {
+    const authorization = request.headers.authorization
+    if (authorization?.startsWith('Payment ')) {
+      proofs.push(authorization)
+      response.writeHead(204).end()
+      return
+    }
+    response.writeHead(402, {
+      'www-authenticate':
+        'Payment id="proof", realm="127.0.0.1", method="tempo", intent="charge", request="' +
+        Buffer.from(
+          JSON.stringify({ amount: '0', currency, methodDetails: { chainId: 4217 }, recipient }),
+        ).toString('base64url') +
+        '", description="Authorize sandbox access", expires="2099-01-01T00:00:00.000Z"',
+    })
+    response.end('{}')
+  })
+  await new Promise<void>((resolve) => proving.listen(0, '127.0.0.1', resolve))
+  try {
+    const charges: Payment.Charge[] = []
+    const pay = Payment.payer({
+      account: Payment.signer({ TEMPO_ACCESS_KEY: JSON.stringify(value) })!.account,
+      budget: Budget.create({ limitUsd: 0 }),
+      key,
+      onCharge: (charge) => void charges.push(charge),
+    })
+    const response = await pay(
+      'http://127.0.0.1:' + (proving.address() as AddressInfo).port + '/sandboxes/s/timeout',
+      { body: '{"timeout":600}', method: 'POST' },
+    )
+    assert.equal(response.status, 204)
+    assert.equal(charges[0]!.usd, 0)
+    const credential = Credential.deserialize<{ signature: string; type: string }>(proofs[0]!)
+    assert.equal(credential.payload.type, 'proof')
+    assert.equal(credential.source, 'did:pkh:eip155:4217:' + value.account)
+    assert.equal(credential.payload.signature.length, 2 + 2 * (1 + 20 + 65))
+    assert.ok(
+      credential.payload.signature
+        .toLowerCase()
+        .startsWith('0x04' + value.account.slice(2).toLowerCase()),
+    )
+  } finally {
+    proving.close()
+  }
+})

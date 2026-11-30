@@ -24,6 +24,10 @@ export type Account = Parameters<typeof tempo.charge>[0] extends infer P
 
 export type Closed = { amount: string; channelId: string; url: string }
 
+export class ShortError extends Error {
+  override name = 'Payment.ShortError'
+}
+
 export class KeyError extends Error {
   override name = 'Payment.KeyError'
 }
@@ -240,6 +244,39 @@ export function prefer<const T extends { challenge: { intent: string; request?: 
   ]
 }
 
+export function short(held: Wallet, paid: Paid) {
+  return (candidate: { challenge: { intent: string; request?: unknown } }): boolean => {
+    if (paid.method === 'POST' || candidate.challenge.intent !== 'session') return false
+    const request = candidate.challenge.request as {
+      amount?: unknown
+      currency?: unknown
+      methodDetails?: { chainId?: unknown }
+      recipient?: unknown
+    }
+    if (typeof request.amount !== 'string' || !/^\d+$/.test(request.amount)) return false
+    const origin = new URL(paid.url).origin
+    const same = (left: unknown, right: unknown) =>
+      typeof left === 'string' &&
+      typeof right === 'string' &&
+      left.toLowerCase() === right.toLowerCase()
+    for (const key of held.kv.keys(channelPrefix)) {
+      const entry = JSON.parse(held.kv.get(key)!) as StoredEntry
+      if (!entry.opened || (entry.origin !== undefined && entry.origin !== origin)) continue
+      if (Number(entry.chainId) !== Number(request.methodDetails?.chainId)) continue
+      if (!same(entry.descriptor.payee, request.recipient)) continue
+      if (!same(entry.descriptor.token, request.currency)) continue
+      return BigInt(entry.deposit) - BigInt(entry.cumulativeAmount) < BigInt(request.amount)
+    }
+    return false
+  }
+}
+
+export function proofSigner(held: Key) {
+  const account = TempoAccount.fromSecp256k1(held.privateKey, { access: held.account })
+  return ({ operation }: { operation: { kind: string } }) =>
+    operation.kind === 'signPaymentProof' ? account : undefined
+}
+
 export function payer(
   options: payer.Options,
 ): (input: string, init?: RequestInit) => Promise<Response> {
@@ -265,7 +302,10 @@ export function payer(
         : { maxDeposit: options.maxDepositUsd.toFixed(decimals) }),
       topUpAmount: (Number(step > 0n ? step : 1n) / 10 ** decimals).toFixed(decimals),
     }),
-    tempo.charge({ account: options.account }),
+    tempo.charge({
+      account: options.account,
+      ...(options.key ? { resolveAccount: proofSigner(options.key) } : {}),
+    }),
   ]
   return (input, init) => {
     const paid: Paid = {
@@ -287,6 +327,17 @@ export function payer(
           realm: challenge.realm,
           usd: usd(String(request.amount)),
         }
+        if (short(held, paid)({ challenge }))
+          throw new ShortError(
+            'the channel holds less than a voucher of ' +
+              charge.amount +
+              ' for ' +
+              paid.method +
+              ' ' +
+              paid.url +
+              ' needs, and mppx posts its top-up to that URL, which takes only ' +
+              paid.method,
+          )
         options.budget.charge(charge.usd, charge.description || challenge.realm)
         const amount = BigInt(charge.amount)
         const credential = await (
