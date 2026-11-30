@@ -59,6 +59,7 @@ export const nanocode = App.create<Env>({
     Forward.create({
       fetch: async (request, dispatch) => {
         const name = dispatch.provider ?? 'claude'
+        if (name === 'antigravity') return refuse('no ' + name + ' credential is set')
         const headers = new Headers(request.headers)
         const source = new URL(request.url)
         const login = dispatch.subscription && dispatch.payer !== 'plan' && Logins.held(env, name)
@@ -259,8 +260,9 @@ export const nanocode = App.create<Env>({
     }
   },
   subscription: async (_account, env, provider) =>
-    Logins.held(env, provider) ||
-    (provider === 'claude' && (await Vault.unusable(env)) === undefined),
+    provider !== 'antigravity' &&
+    (Logins.held(env, provider) ||
+      (provider === 'claude' && (await Vault.unusable(env)) === undefined)),
   workspace: false,
 })
 
