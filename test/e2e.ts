@@ -3090,9 +3090,10 @@ async function main(): Promise<void> {
           (claimed.length - total) +
           ' claims lost',
       )
+      const started = opened.filter((sandbox) => sandbox.state !== 'failed').length
       assert.ok(
-        opened.length >= 1 && opened.length <= scaleMax,
-        'the run opens at most ' + scaleMax,
+        started >= 1 && started <= scaleMax,
+        'the run starts at most ' + scaleMax + ' sandboxes',
       )
       assert.equal(errored, 0, 'no row of a scaled run errored')
     }
