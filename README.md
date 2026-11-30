@@ -1265,6 +1265,16 @@ node cli/nanoeval.ts wallet push --secret-command 'npx wrangler secret put "$NAN
 node cli/nanoeval.ts run --eval terminal-bench-2.1 --oracle --provider e2b --template desktop --slots 3 \
   --sandbox-budget-usd 1 --wait
 
+# The Worker opens, tops up and closes sandboxes for a run that exists, also one made with --sandboxes 0
+# for attached runners, on a Worker at a loopback address and with --backend krun. The Worker serves the
+# blobs of its machine's directory store to them, so nothing is pushed.
+node cli/nanoeval.ts worker --token "$TOKEN" --e2b-wallet --store ~/.local/share/nanoeval/store
+node cli/nanoeval.ts runtime --out runtime.tgz --glibc 2.35 --publish --url "$URL" --token "$TOKEN"   # prints SHA256
+node cli/nanoeval.ts scale --url "$URL" --token "$TOKEN" RUN --max-sandboxes 8 --budget-usd 20 \
+  --template desktop --runtime-blob SHA256 --runner-url https://TUNNEL.example \
+  --backend ns --slots 6 --memory-overcommit --cpus-per-thread 2
+node cli/nanoeval.ts status --url "$URL" --token "$TOKEN" RUN   # the sandbox spend, and what a row cost
+
 # This command pays, with the same access key, and attaches the sandbox to any run: one made without
 # --runtime, on a Worker at a loopback address, or with --backend krun.
 node cli/nanoeval.ts runtime --out runtime.tgz --publish --url "$URL" --token "$TOKEN"   # prints SHA256
@@ -1278,12 +1288,14 @@ node cli/nanoeval.ts sandbox --url "$URL" --token "$TOKEN" --run RUN --open desk
 | | State |
 | --- | --- |
 | The operator pays | Run for real: four runs in one `desktop` sandbox, 13 attempts, oracle and `gpt-6-luna`, three slots at once, no attempt errored |
-| The Worker pays | The provider and the payer ran against a local mock. The access key paid a charge and a session on Tempo's testnet to a local MPP server. No key was put in a Worker, and none paid E2B |
+| The Worker pays | The provider and the payer ran against a local mock. The access key paid a charge and a session on Tempo's testnet to a local MPP server, its channel opened with the price of the first request and topped up by each shortfall. No key was put in a Worker, and none paid E2B from one |
+| `nanoeval scale` | Run for real on 2026-11-30: a local Worker with `--e2b-wallet --store` behind a quick tunnel scaled an oracle run of krun slots, made with `--sandboxes 0`, onto three `base` sandboxes opened in one tick, ns slots, blobs read from the operator's store through the Worker, 12 of 12 passed, each charge tied to its sandbox and shared over its rows. End to end against the scripted gateway on directory slots (`NANOEVAL_E2E_SCENARIO=scale`). An extension from the Worker is refused, so name no lease there yet |
+| A sandbox extended over MPP (`POST /sandboxes/ID/timeout`) | Paid for real on 2026-11-30 with the access key on a `base` sandbox: extended to 600, 3,600 and 5,400 s from the moment of each call, each priced as a create of that length |
 | This command pays (`sandbox --open`) | Run for real on 2026-11-30: `desktop` sandboxes paid with an access key on Tempo mainnet ($0.50626 each), attached to a SWE-Atlas-QnA-AA run and a Terminal-Bench 4.1 run on a local Worker behind a quick tunnel, rows on ns slots with the sessions' model calls and judge verdicts as on the operator's krun slots |
 | envd: commands, files, the access token | Run for real |
 | `DELETE /sandboxes/ID` | Run for real |
 
-**What it costs.** E2B bills $0.0001 per request and, when a sandbox is created, its whole lifetime: $0.0000133 per vCPU-second and $0.000004275 per GiB-second, which is $0.127 an hour for `code-interpreter-v1` (2 vCPUs, 2 GiB) and $0.506 for `desktop` (8 vCPUs, 8 GiB). Nothing is refunded for a sandbox that is killed early. Over MPP a sandbox lives an hour at most, and a request for more is charged before it is refused: nanoeval sends none, and with another client ask for 3,600 s or less, and send one request before several. A run that opens sandboxes itself buys the longest its rows can keep the slots busy, from their timeouts, up to that hour: name `--sandbox-timeout-sec` when you know better.
+**What it costs.** E2B bills $0.0001 per request and, when a sandbox is created, its whole lifetime: $0.0000133 per vCPU-second and $0.000004275 per GiB-second, which is $0.127 an hour for `code-interpreter-v1` (2 vCPUs, 2 GiB) and $0.506 for `desktop` (8 vCPUs, 8 GiB). Nothing is refunded for a sandbox that is killed early. Over MPP a create of more than an hour was charged before it was refused, so nanoeval asks for 3,600 s or less. A running sandbox can be extended (`POST /sandboxes/ID/timeout`, priced as a create of that length from the call), which set one end 5,427 s after its start (one such `base` sandbox ran a command 3,802 s after it booted). A run that opens sandboxes itself buys the longest its rows can keep the slots busy, from their timeouts, up to that hour: name `--sandbox-timeout-sec` when you know better.
 
 **The end of a sandbox.** `nanoeval sandbox` takes the timeout the sandbox was opened with (`--sandbox-timeout-sec`, counted from the time the answer file was written, or from `--opened-at`) and tells the run when the sandbox ends. Its runner then takes a row only while the setup, agent and verifier timeouts of the row end before the sandbox does. These are worst cases: with `--setup-sec 600` a Terminal-Bench row of 900 s and 900 s is taken in the first 20 minutes of an hour, and 33 of the 89 tasks allow more than an hour in all. Such a row is taken only in the first `--setup-sec` of a sandbox, which is the most time there is for it, and if the sandbox ends first it ends as an error and is not claimed again. When no row that is left fits, the runner leaves, `status` says so, and rows that no runner could take for `--setup-sec` end as errors that `run --rerun RUN --errored` picks up: open another sandbox before that to go on. A shorter `--setup-sec` lets a sandbox take rows for longer. Every charge the Worker signs is checked against `--sandbox-budget-usd` first and listed under `payments` in the run's status.
 
