@@ -84,6 +84,10 @@ before(async () => {
         response.writeHead(204).end()
         return
       }
+      if (url.endsWith('/timeout')) {
+        response.writeHead(url === '/sandboxes/gone/timeout' ? 404 : 204).end()
+        return
+      }
       response.writeHead(201, { 'content-type': 'application/json' })
       response.end(
         JSON.stringify({
@@ -221,6 +225,23 @@ test('a sandbox is created through the paying fetch and driven through envd', as
   await provider.kill(created.handle)
   assert.equal(seen.at(-1)!.method, 'DELETE')
   assert.equal(seen.at(-1)!.url, '/sandboxes/sandbox1')
+  let refused = false
+  await E2b.create({
+    api: base,
+    pay: (input, init) => {
+      if (init?.method === 'DELETE' && !refused) {
+        refused = true
+        return Promise.reject(new Error('the channel could not be topped up for the kill'))
+      }
+      return paid(input, init)
+    },
+  }).kill(created.handle)
+  assert.equal(seen.at(-1)!.url, '/sandboxes/sandbox1/timeout')
+  assert.deepEqual(
+    JSON.parse(seen.at(-1)!.body),
+    { timeout: 1 },
+    'a kill that cannot be paid sets the end of the sandbox 1 s ahead',
+  )
 })
 
 test('templates and lifetimes outside what E2B serves over MPP are refused before paying', async () => {
@@ -236,6 +257,31 @@ test('templates and lifetimes outside what E2B serves over MPP are refused befor
   )
   assert.equal(E2b.maxTimeoutSec, 3600, 'E2B over MPP keeps a sandbox an hour at most')
   assert.equal(seen.length, 0, 'a lifetime E2B charges and then refuses is never sent')
+})
+
+test('a sandbox bought by the lease is extended before it ends, and one that is gone is refused', async () => {
+  let now = 1_000_000
+  const provider = E2b.create({ api: base, envd: base, now: () => now, pay: paid })
+  seen.length = 0
+  const created = await provider.create({
+    leaseSec: 300,
+    metadata: {},
+    template: 'base',
+    timeoutSec: 3600,
+  })
+  assert.equal(created.expiresAt, 1_000_000 + 3_600_000, 'the lifetime is what the run asked')
+  assert.equal(created.paidUntil, 1_000_000 + 300_000, 'the lease is what was paid')
+  assert.equal(JSON.parse(seen.at(-1)!.body).timeout, 300, 'the create buys the lease only')
+  now = 1_250_000
+  const renewed = await provider.renew!(created.handle, 300)
+  assert.deepEqual(renewed, { paidUntil: 1_550_000 })
+  const extended = seen.at(-1)!
+  assert.equal(extended.url, '/sandboxes/sandbox1/timeout')
+  assert.deepEqual(JSON.parse(extended.body), { timeout: 300 })
+  await assert.rejects(
+    provider.renew!({ ...created.handle, id: 'gone' }, 300),
+    (error: E2b.RefusedError) => error.name === 'E2b.RefusedError' && error.status === 404,
+  )
 })
 
 test('an envelope round-trips through the stream collector', async () => {

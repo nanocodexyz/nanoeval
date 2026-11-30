@@ -167,3 +167,17 @@ test('two failures in a row that do not pass close the opening, for the setup li
   const passed = Opening.failed(state, { at: 3000, message: cap, passing: true })
   assert.equal(passed.strikes, 0, 'a refusal that passes is no failure in a row')
 })
+
+test('the creates of one wave that fail together count as one strike', () => {
+  const limits = { leaseSec: 3, setupSec: 600 }
+  let state: Opening.Failed | undefined
+  for (const at of [1_000, 1_100, 1_200])
+    state = Opening.failed(state, { askedAt: 0, at, message: 'no runner', passing: false })
+  assert.equal(state!.failures, 3)
+  assert.equal(state!.strikes, 1)
+  assert.equal(state!.pauses, 1)
+  assert.equal(Opening.next(state, { limits, now: 1_300 }), 'open')
+  state = Opening.failed(state, { askedAt: 1_300, at: 2_000, message: 'no runner', passing: false })
+  assert.equal(state.strikes, 2, 'a create asked after the wave failed is a strike of its own')
+  assert.equal(Opening.next(state, { limits, now: 2_100 }), 'wait')
+})

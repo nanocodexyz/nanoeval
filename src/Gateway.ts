@@ -227,14 +227,22 @@ export function create(options: create.Options): Sandbox.Provider {
       )
     const budgeted = operation !== 'terminate'
     if (budgeted) options.budget.charge(charge.usd, 'compute.' + operation)
-    await options.onCharge(charge)
+    const paid: Payment.Paid = {
+      ...(typeof sent.body === 'string' ? { body: sent.body } : {}),
+      method: 'POST',
+      url: base + operation,
+    }
+    await options.onCharge(charge, paid)
     const kept = (outcome: string) =>
-      options.onCharge({
-        ...charge,
-        amount: '0',
-        description: charge.description + ' ' + outcome,
-        usd: 0,
-      })
+      options.onCharge(
+        {
+          ...charge,
+          amount: '0',
+          description: charge.description + ' ' + outcome,
+          usd: 0,
+        },
+        paid,
+      )
     let response: Response
     let answer = ''
     const paidAt = Date.now()
@@ -404,7 +412,7 @@ export declare namespace create {
     fetch?: Fetch
     key: string
     onCall?(call: { ms: number; operation: string; paid: boolean }): void
-    onCharge(charge: Payment.Charge): void | Promise<void>
+    onCharge(charge: Payment.Charge, paid?: Payment.Paid): void | Promise<void>
     url?: string
   }
 }

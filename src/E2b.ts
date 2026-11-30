@@ -5,6 +5,15 @@ export class RequestError extends Error {
   override name = 'E2b.RequestError'
 }
 
+export class RefusedError extends Error {
+  override name = 'E2b.RefusedError'
+  readonly status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
 export class StreamError extends Error {
   override name = 'E2b.StreamError'
 }
@@ -131,6 +140,8 @@ export function create(options: create.Options): Sandbox.Provider {
       )
         throw new RequestError('an E2B sandbox timeout is 1 to ' + maxTimeoutSec + ' seconds')
 
+      const leaseSec =
+        input.leaseSec === undefined ? undefined : Math.min(input.leaseSec, input.timeoutSec)
       const started = clock()
       const response = await options.pay(control + '/sandboxes', {
         method: 'POST',
@@ -138,7 +149,7 @@ export function create(options: create.Options): Sandbox.Provider {
         body: JSON.stringify({
           metadata: input.metadata,
           templateID: template,
-          timeout: input.timeoutSec,
+          timeout: leaseSec ?? input.timeoutSec,
         }),
       })
       if (!response.ok)
@@ -154,12 +165,50 @@ export function create(options: create.Options): Sandbox.Provider {
           (await response.json()) as Created,
           options.envd ? { envd: options.envd } : {},
         ),
+        ...(leaseSec === undefined ? {} : { paidUntil: started + leaseSec * 1000 }),
       }
     },
+    async renew(target, seconds) {
+      if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > maxTimeoutSec)
+        throw new RequestError('an E2B sandbox timeout is 1 to ' + maxTimeoutSec + ' seconds')
+      const asked = clock()
+      const response = await options.pay(
+        control + '/sandboxes/' + encodeURIComponent(target.id) + '/timeout',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ timeout: seconds }),
+        },
+      )
+      if (!response.ok)
+        throw new RefusedError(
+          'E2B refused to extend the sandbox with ' +
+            response.status +
+            ': ' +
+            (await response.text()).slice(0, 500),
+          response.status,
+        )
+      await response.body?.cancel()
+      return { paidUntil: asked + seconds * 1000 }
+    },
     async kill(handle) {
-      const response = await options.pay(control + '/sandboxes/' + encodeURIComponent(handle.id), {
-        method: 'DELETE',
-      })
+      const sandbox = control + '/sandboxes/' + encodeURIComponent(handle.id)
+      const response = await options.pay(sandbox, { method: 'DELETE' }).catch((error: unknown) =>
+        options
+          .pay(sandbox + '/timeout', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ timeout: 1 }),
+          })
+          .catch((again: unknown) => {
+            throw new RequestError(
+              'E2B could not be paid to end the sandbox: ' +
+                String(error) +
+                ', and then to set its end 1 s ahead: ' +
+                String(again),
+            )
+          }),
+      )
       if (!response.ok && response.status !== 404)
         throw new RequestError(
           'E2B refused the kill with ' +

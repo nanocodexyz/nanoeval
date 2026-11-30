@@ -145,6 +145,9 @@ const paceWindowMs = 2000
 const paceAnswered = new Map<string, number[]>()
 let paceRefused = 0
 const fleet = scenario === 'fleet'
+const scaling = scenario === 'scale'
+const scaleBootMs = 4000
+const scaleMax = 3
 const turnLost = scenario === 'forgotten'
 const lapse = scenario === 'lapse'
 const sooner = scenario === 'sooner'
@@ -1433,6 +1436,8 @@ async function main(): Promise<void> {
   const sandboxToken = Crypto.randomBytes(16).toString('hex')
   const cache = Path.join(out, 'cache')
   const storeRoot = Path.join(out, 'store')
+  const runnerStore = storeKind === 'served' ? Path.join(out, 'store-runner') : storeRoot
+  const served = storeKind === 'served' ? await Store.serve(storeRoot) : undefined
 
   const kept = await Revision.port()
   const port = kept.port
@@ -1480,7 +1485,7 @@ async function main(): Promise<void> {
       ...hostPolicy,
       ...guest?.variables,
       NANOEVAL_CACHE: guest ? Guest.root + '/cache' : cache,
-      NANOEVAL_STORE: seen(storeRoot),
+      NANOEVAL_STORE: seen(runnerStore),
     },
     execTimeoutMs: 600_000,
     host: '127.0.0.1',
@@ -1492,6 +1497,7 @@ async function main(): Promise<void> {
   const mock = gateway
     ? await MockGateway.start({
         ...(slowStart ? { bootstrapMs: () => noticeSec * 1000 + 1000 } : {}),
+        ...(scaling ? { bootstrapMs: () => scaleBootMs } : {}),
         ...(capped ? { cap: 1, lifetimeSec: cappedLifeSec } : {}),
         key: 'sk-tempo-' + Crypto.randomBytes(16).toString('hex'),
         model: (path, body, cost) => {
@@ -1565,6 +1571,7 @@ async function main(): Promise<void> {
     LOCAL_SANDBOX_URL: sandboxd.url,
     TICK_MS: tickMs,
     ...(mock ? { TEMPO_GATEWAY_URL: mock.url, TEMPO_KEY: mock.key } : {}),
+    ...served?.vars,
     ...(upstream.url && !mock ? { ANTHROPIC_BASE_URL: upstream.url } : {}),
     ...((model === 'scripted' || installed || scenario === 'judge') && !mock && !loginLane
       ? { ANTHROPIC_API_KEY: 'scripted' }
@@ -1684,7 +1691,7 @@ async function main(): Promise<void> {
         '--cache',
         Path.join(out, 'cache-' + name),
         '--store',
-        storeRoot,
+        runnerStore,
         '--slots',
         String(slots),
         '--slot-env',
@@ -1721,7 +1728,7 @@ async function main(): Promise<void> {
         '--cache',
         Path.join(out, 'cache-' + name),
         '--store',
-        storeRoot,
+        runnerStore,
         '--slots',
         String(slots),
         '--lease-sec',
@@ -2268,11 +2275,13 @@ async function main(): Promise<void> {
             ? patienceSec!
             : stopped
               ? 5
-              : spent
-                ? 15
-                : taken
-                  ? 3 * leaseSec
-                  : 600,
+              : scaling
+                ? 30
+                : spent
+                  ? 15
+                  : taken
+                    ? 3 * leaseSec
+                    : 600,
         stepRetries: failures ? 1 : 3,
         ...(bounded ? { verifierMaxSec: boundSec } : {}),
       },
@@ -2284,7 +2293,7 @@ async function main(): Promise<void> {
         ...(gateway
           ? { leaseSec: lapse ? lapseLeaseSec! : measuredLease ? noticeSec : sandboxLeaseSec }
           : {}),
-        max: attached ? 0 : capped || fleet ? 2 : 1,
+        max: attached || scaling ? 0 : capped || fleet ? 2 : 1,
         ...(packing ? { memoryMb: 768 } : {}),
         network,
         pollMs,
@@ -2412,6 +2421,7 @@ async function main(): Promise<void> {
       assert.deepEqual(claudePlan.grants, ['authorization_code'])
     }
     const started = Date.now()
+    let scaledAt: number | undefined
     const created = await api.create(config)
     const total = directories.length * agents.length * config.attempts
     assert.equal(created.attempts, total)
@@ -2436,7 +2446,7 @@ async function main(): Promise<void> {
           created.id +
           ' other.ext4 other.run-other',
       )
-    if ((capped || fleet || lapse || sooner) && !mock)
+    if ((capped || fleet || lapse || sooner || scaling) && !mock)
       throw new Error('the ' + scenario + ' scenario runs through the scripted gateway')
     assert.deepEqual(created.eval, { name: evalName, version: version.digest })
     if (ending) {
@@ -2472,6 +2482,24 @@ async function main(): Promise<void> {
       attach(created.id, 'b')
     } else if (overcommitted) {
       attach(created.id, 'a', ['--memory-mb', String(admittedMb), '--memory-overcommit'])
+    } else if (scaling) {
+      const heldSec = 2 * config.limits.setupSec + 5
+      await new Promise((resolve) => setTimeout(resolve, heldSec * 1000))
+      const waited = await api.status(created.id)
+      assert.equal(
+        waited['counts'].unclaimed,
+        total,
+        'a run with no sandboxes and no runner ends no row as unscheduled in ' + heldSec + ' s',
+      )
+      scaledAt = Date.now()
+      const scaled = await api.scale(created.id, {
+        budgetUsd: 1,
+        leaseSec: sandboxLeaseSec,
+        max: scaleMax,
+        provider: 'gateway',
+      })
+      assert.equal(scaled.max, scaleMax)
+      assert.equal(scaled.waiting, total)
     } else if (attached && !stood) {
       attach(created.id, 'a')
       if (scenario !== 'resume' && !releasing) attach(created.id, 'b')
@@ -3028,6 +3056,46 @@ async function main(): Promise<void> {
     const wallMs = Date.now() - started
     console.log(summary(status))
     Fs.writeFileSync(Path.join(out, 'status.json'), JSON.stringify(status, null, 2) + '\n')
+    if (scaling) {
+      const opened = status['sandboxes'] as { id: number; state: string }[]
+      const marks = (await api.timeline(created.id)).marks as { at: number; name: string }[]
+      const at = (name: string) => marks.filter((mark) => mark.name === name).map((mark) => mark.at)
+      const claimed = (
+        await Promise.all(
+          (status['attempts'] as { id: string }[]).map((row) => api.attempt(created.id, row.id)),
+        )
+      ).flatMap((attempt) =>
+        (attempt.claims as { claimedAt: number }[]).map((claim) => claim.claimedAt),
+      )
+      const errored = (status['attempts'] as { outcome: string }[]).filter(
+        (row) => row.outcome === 'errored',
+      ).length
+      const since = (time: number) => ((time - scaledAt!) / 1000).toFixed(1)
+      console.log(
+        'scale: ' +
+          opened.length +
+          ' sandboxes, created at +' +
+          at('sandbox.create').map(since).join(' +') +
+          ' s, runners ready at +' +
+          at('runner.hello').map(since).join(' +') +
+          ' s, first claim +' +
+          since(Math.min(...claimed)) +
+          ' s, last claim +' +
+          since(Math.max(...claimed)) +
+          ' s, done +' +
+          since(Date.now()) +
+          ' s after the scale, ' +
+          errored +
+          ' errored, ' +
+          (claimed.length - total) +
+          ' claims lost',
+      )
+      assert.ok(
+        opened.length >= 1 && opened.length <= scaleMax,
+        'the run opens at most ' + scaleMax,
+      )
+      assert.equal(errored, 0, 'no row of a scaled run errored')
+    }
     if (turnLost) {
       const after = (at: number | undefined) => (at === undefined ? 'never' : at - lostAt! + ' ms')
       console.log(
@@ -5699,7 +5767,7 @@ async function main(): Promise<void> {
           'the reasoning tokens of ' + agent.id + ' are those its model calls reported',
         )
     }
-    if (!attached && !fleet && !turnLost && !lapse)
+    if (!attached && !fleet && !turnLost && !lapse && !scaling)
       assert.equal(peak, Math.min(slots, total), 'the sandbox fills every slot')
     if (cached) {
       if (!disk) throw new Error('the cache scenario runs on krun or ns slots')

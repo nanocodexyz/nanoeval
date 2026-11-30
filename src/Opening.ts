@@ -45,19 +45,26 @@ export function retryAfterSec(error: unknown): number | undefined {
 
 export function failed(
   state: Failed | undefined,
-  input: { at: number; message: string; passing: boolean; retryAfterSec?: number },
+  input: {
+    askedAt?: number
+    at: number
+    message: string
+    passing: boolean
+    retryAfterSec?: number
+  },
 ): Failed {
+  const fresh = !state || input.askedAt === undefined || input.askedAt > state.lastAt
   return {
     ...(state?.alone === undefined ? {} : { alone: state.alone }),
     failures: (state?.failures ?? 0) + 1,
     lastAt: input.at,
     message: input.message,
-    pauses: (state?.pauses ?? 0) + 1,
+    pauses: (state?.pauses ?? 0) + (fresh ? 1 : 0),
     ...(input.retryAfterSec === undefined
       ? {}
       : { retryAt: input.at + input.retryAfterSec * 1000 }),
     since: state?.since ?? input.at,
-    strikes: input.passing ? 0 : (state?.strikes ?? 0) + 1,
+    strikes: input.passing ? 0 : (state?.strikes ?? 0) + (fresh ? 1 : 0),
   }
 }
 

@@ -3,6 +3,8 @@ import * as Storage from './Storage.ts'
 
 const digestPattern = /^[0-9a-f]{64}$/
 
+const secretHeader = 'x-nanoeval-store-secret'
+
 export class RangeError extends Error {
   override name = 'Blobs.RangeError'
 }
@@ -24,7 +26,7 @@ export async function serve(request: Request, env: Env, digest: string): Promise
   } catch (error) {
     return Storage.json({ error: 'the range was refused: ' + Storage.message(error) }, 416)
   }
-  if (!object) return Storage.json({ error: 'blob not found' }, 404)
+  if (!object) return env.STORE_URL ? stored(request, env, digest) : missing()
   return new Response(object.body, {
     headers: {
       'accept-ranges': 'bytes',
@@ -35,6 +37,35 @@ export async function serve(request: Request, env: Env, digest: string): Promise
         : {}),
     },
     status: from ? 206 : 200,
+  })
+}
+
+const missing = () => Storage.json({ error: 'blob not found' }, 404)
+
+async function stored(request: Request, env: Env, digest: string): Promise<Response> {
+  const range = request.headers.get('range')
+  const answer = await fetch(env.STORE_URL + '/blobs/' + digest, {
+    headers: { [secretHeader]: env.STORE_SECRET ?? '', ...(range ? { range } : {}) },
+  })
+  if (answer.status === 404) {
+    await answer.body?.cancel()
+    return missing()
+  }
+  if (!answer.ok)
+    return Storage.json(
+      {
+        error: 'the store of the operator answered ' + answer.status + ': ' + (await answer.text()),
+      },
+      502,
+    )
+  return new Response(answer.body, {
+    headers: Object.fromEntries(
+      ['accept-ranges', 'content-length', 'content-range', 'content-type'].flatMap((name) => {
+        const value = answer.headers.get(name)
+        return value === null ? [] : [[name, value]]
+      }),
+    ),
+    status: answer.status,
   })
 }
 

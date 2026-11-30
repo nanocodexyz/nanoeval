@@ -35,6 +35,7 @@ import * as Retry from '../src/Retry.ts'
 import * as Route from '../src/Route.ts'
 import type * as Runs from '../src/Runs.ts'
 import * as Sandbox from '../src/Sandbox.ts'
+import * as Spend from '../src/Spend.ts'
 import * as SqlSetup from '../src/Sql.ts'
 import { Tally } from '../src/Tally.ts'
 import * as Timeline from '../src/Timeline.ts'
@@ -305,6 +306,7 @@ export class Run extends DurableObject<Env> {
       ['runners', 'backend', 'TEXT'],
       ['runners', 'runtime', 'TEXT'],
       ['runners', 'url', 'TEXT'],
+      ['payments', 'sandbox', 'INTEGER'],
     ]
     for (const [table, column, type] of added)
       if (!this.sql.all('PRAGMA table_info(' + table + ')').some((row) => row['name'] === column))
@@ -366,6 +368,11 @@ export class Run extends DurableObject<Env> {
         const { id } = (await request.json()) as { id: string }
         this.setMeta({ ...meta, reruns: [...meta.reruns, id] })
         return json({ ok: true })
+      }
+      if (request.method === 'POST' && parts[0] === 'scale') {
+        const scaled = await this.scale((await request.json().catch(() => ({}))) as Protocol.Scale)
+        this.ctx.waitUntil(this.tick())
+        return json(scaled)
       }
       if (request.method === 'POST' && parts[0] === 'runners')
         return json(this.attach((await request.json().catch(() => ({}))) as Protocol.Attach), 201)
@@ -1276,12 +1283,13 @@ export class Run extends DurableObject<Env> {
       })
 
     const budget = Budget.create({ limitUsd: config.budget.sandboxUsd, spentUsd: this.spent() })
-    const onCharge = (charge: Payment.Charge) => {
+    const onCharge = (charge: Payment.Charge, paid?: Payment.Paid) => {
       this.sql.run(
-        'INSERT INTO payments (at, usd, detail) VALUES (?, ?, ?)',
+        'INSERT INTO payments (at, usd, detail, sandbox) VALUES (?, ?, ?, ?)',
         Date.now(),
         charge.usd,
         JSON.stringify(charge),
+        paid ? this.paidFor(paid) : null,
       )
     }
     if (config.sandbox.provider === 'gateway')
@@ -1303,11 +1311,34 @@ export class Run extends DurableObject<Env> {
         account: payer.account,
         budget,
         ...(payer.kind === 'access' ? { key: payer.key } : {}),
+        depositUsd: config.budget.sandboxUsd / Math.max(1, config.sandbox.max),
         maxDepositUsd: config.budget.sandboxUsd,
         onCharge,
         wallet: this.wallet,
       }),
     })
+  }
+
+  private paidFor(paid: Payment.Paid): number | null {
+    const path = new URL(paid.url).pathname.split('/').filter(Boolean)
+    const handled = (id: string) =>
+      this.sandboxes().find(
+        (row) => row.handle !== null && (JSON.parse(row.handle) as Sandbox.Handle).id === id,
+      )?.id ?? null
+    if (path[0] === 'v1' && path[1] === 'compute') {
+      const named = (JSON.parse(paid.body ?? '{}') as { sandboxId?: unknown }).sandboxId
+      return typeof named === 'string' ? handled(named) : null
+    }
+    if (path[0] !== 'sandboxes') return null
+    if (path[1] === undefined) {
+      const named = Number(
+        (JSON.parse(paid.body ?? '{}') as { metadata?: Record<string, string> }).metadata?.[
+          'nanoeval_sandbox'
+        ],
+      )
+      return Number.isSafeInteger(named) ? named : null
+    }
+    return handled(decodeURIComponent(path[1]))
   }
 
   private async closeChannels(): Promise<void> {
@@ -1585,6 +1616,7 @@ export class Run extends DurableObject<Env> {
         modelUsd: this.modelSpent(),
         sandboxBudgetUsd: config.budget.sandboxUsd,
         sandboxUsd: this.spent(),
+        sandboxes: this.sandboxShares(),
         toolsUsd: tools['usd'] as number,
         uncostedAttempts: Result.uncosted(results),
         unpricedResponses: unpriced['responses'] as number,
@@ -1594,6 +1626,28 @@ export class Run extends DurableObject<Env> {
       state: meta.finishedAt === null ? 'running' : 'finished',
       strandedAt: rows.some((row) => row.phase === 'unclaimed') ? (meta.strandedAt ?? null) : null,
     }
+  }
+
+  private sandboxShares(): Spend.Shares {
+    return Spend.sandboxes({
+      claims: this.sql
+        .all('SELECT attempt, runner, claimed_at, ended_at FROM claims')
+        .map((row) => ({
+          attempt: String(row['attempt']),
+          claimedAt: Number(row['claimed_at']),
+          endedAt: row['ended_at'] === null ? null : Number(row['ended_at']),
+          runner: Number(row['runner']),
+        })),
+      now: Date.now(),
+      paid: this.sql
+        .all('SELECT sandbox, usd FROM payments WHERE sandbox IS NOT NULL')
+        .map((row) => ({ sandbox: Number(row['sandbox']), usd: Number(row['usd']) })),
+      sandboxOf: new Map(
+        this.runners().flatMap((runner) =>
+          runner.sandbox === null ? [] : [[runner.id, runner.sandbox] as const],
+        ),
+      ),
+    })
   }
 
   private harbor() {
@@ -2187,6 +2241,7 @@ export class Run extends DurableObject<Env> {
     if (unopened)
       this.setOpening(
         Opening.failed(this.meta()!.opening, {
+          askedAt: row.created_at,
           at: Date.now(),
           message: error,
           ...unopened,
@@ -2234,10 +2289,12 @@ export class Run extends DurableObject<Env> {
     const meta = this.meta()!
     const config = this.config()
     const ahead = this.ahead(runner)
-    const life = this.life(this.known(runner))
+    const record = this.known(runner)
+    const life = this.life(record)
+    const opened = record.sandbox === null ? undefined : config.sandbox.opened
     return {
       ...(ahead.length ? { ahead } : {}),
-      backend: config.sandbox.backend,
+      backend: record.backend ?? config.sandbox.backend,
       disks: config.sandbox.disks,
       ...(life ? { endsAt: life.endsAt } : {}),
       ...(config.sandbox.freeDiskMb === undefined ? {} : { freeDiskMb: config.sandbox.freeDiskMb }),
@@ -2263,6 +2320,10 @@ export class Run extends DurableObject<Env> {
       url: this.address(runner),
       ...(config.sandbox.packageArchive ? { packageArchive: true as const } : {}),
       ...(config.sandbox.verifierCache ? { verifierCache: true as const } : {}),
+      ...(opened?.cpusPerThread === undefined ? {} : { cpusPerThread: opened.cpusPerThread }),
+      ...(opened?.memoryMb === undefined ? {} : { memoryMb: opened.memoryMb }),
+      ...(opened?.memoryOvercommit ? { memoryOvercommit: true as const } : {}),
+      ...(opened?.slots === undefined ? {} : { slots: opened.slots }),
     }
   }
 
@@ -2281,14 +2342,115 @@ export class Run extends DurableObject<Env> {
 
   private register(sandbox: number | null): number {
     const now = Date.now()
+    const opened = sandbox === null ? undefined : this.config().sandbox.opened
     this.sql.run(
-      'INSERT INTO runners (sandbox, state, registered_at, seen_at) VALUES (?, ?, ?, ?)',
+      'INSERT INTO runners (sandbox, state, registered_at, seen_at, backend, url) VALUES (?, ?, ?, ?, ?, ?)',
       sandbox,
       'starting',
       now,
       now,
+      opened?.backend ?? null,
+      opened?.url ?? null,
     )
     return this.sql.all('SELECT MAX(id) AS id FROM runners')[0]!['id'] as number
+  }
+
+  private async scale(body: Protocol.Scale): Promise<Protocol.Scaled> {
+    const meta = this.meta()!
+    const config = this.config()
+    if (meta.finishedAt !== null || meta.cancelled) throw new Refusal(409, 'the run has ended')
+    const scaled = Config.scaled(config, body)
+    if (config.sandbox.max > 0 && config.sandbox.provider !== scaled.provider)
+      throw new Refusal(
+        409,
+        'the run opens sandboxes of the ' +
+          config.sandbox.provider +
+          ' provider, and is scaled on that provider only',
+      )
+    if (scaled.provider === 'e2b') {
+      const refused = Payment.refusal(this.env)
+      if (refused) throw new Refusal(400, refused)
+    }
+    if (scaled.provider === 'gateway' && !this.env.TEMPO_KEY)
+      throw new Refusal(400, 'the gateway provider needs TEMPO_KEY')
+    const spent = this.spent()
+    if (scaled.budgetUsd < spent)
+      throw new Refusal(
+        400,
+        'the run has spent $' + spent.toFixed(6) + ' on sandboxes, more than the budget asked',
+      )
+    let runtime = config.sandbox.runtime
+    if (body.runtime !== undefined) {
+      const head = this.env.BLOBS ? await this.env.BLOBS.head(body.runtime) : null
+      if (!head)
+        throw new Refusal(
+          400,
+          'the Worker holds no blob ' + body.runtime + ': nanoeval runtime --publish puts it there',
+        )
+      runtime = { bytes: head.size, digest: body.runtime }
+    }
+    if (!runtime && scaled.provider === 'e2b')
+      throw new Refusal(
+        400,
+        'a sandbox starts its runner from a runtime archive: name one with --runtime-blob, which nanoeval runtime --publish prints',
+      )
+    const origin = new URL(scaled.opened.url ?? meta.publicUrl)
+    if (scaled.provider === 'e2b' && ['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname))
+      throw new Refusal(
+        400,
+        'a sandbox cannot reach the Worker at ' +
+          origin.origin +
+          ': name the address it reaches the Worker at with --runner-url',
+      )
+    const longest = scaled.provider === 'e2b' ? E2b.maxTimeoutSec : Gateway.maxTimeoutSec
+    if (scaled.timeoutSec !== undefined && scaled.timeoutSec > longest)
+      throw new Refusal(
+        400,
+        'the ' + scaled.provider + ' provider keeps a sandbox for at most ' + longest + ' s',
+      )
+    const sandbox = {
+      ...config.sandbox,
+      ...(scaled.leaseSec === undefined ? {} : { leaseSec: scaled.leaseSec }),
+      max: scaled.max,
+      opened: scaled.opened,
+      provider: scaled.provider,
+      ...(runtime ? { runtime } : {}),
+      ...(scaled.template === undefined ? {} : { template: scaled.template }),
+    }
+    const open = this.rows()
+      .filter((row) => row.phase !== 'done')
+      .map((row) => Config.bounded(config.limits, this.task(row.task)))
+    const timeoutSec =
+      scaled.timeoutSec ??
+      Math.min(
+        Config.lifetimeSec(
+          { limits: config.limits, sandbox: { ...sandbox, slots: scaled.opened.slots } },
+          open,
+        ),
+        longest,
+      )
+    const next = {
+      ...config,
+      budget: { ...config.budget, sandboxUsd: scaled.budgetUsd },
+      sandbox: { ...sandbox, timeoutSec },
+    }
+    Config.parse(next)
+    this.sql.run(
+      'INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)',
+      'config',
+      JSON.stringify(next),
+    )
+    const { restranded: _, strandedAt: __, ...rest } = this.meta()!
+    this.setMeta(rest)
+    Timeline.add(this.sql, { at: Date.now(), name: 'run.scaled' })
+    return {
+      budgetUsd: scaled.budgetUsd,
+      max: scaled.max,
+      provider: scaled.provider,
+      spentUsd: spent,
+      timeoutSec,
+      waiting: this.rows().filter((row) => row.phase === 'unclaimed').length,
+    }
   }
 
   private attach(body: Protocol.Attach): Config.Runner {
@@ -2386,7 +2548,7 @@ export class Run extends DurableObject<Env> {
                 run: meta.id,
                 runtime,
                 token: meta.runnerToken,
-                url: meta.publicUrl,
+                url: this.address(runner),
               }),
             ),
           )
@@ -2472,7 +2634,7 @@ export class Run extends DurableObject<Env> {
       const { restranded, strandedAt, ...rest } = this.meta()!
       if (strandedAt !== undefined || restranded) this.setMeta(rest)
     }
-    if (config.sandbox.max > 0) return forget()
+    if (config.sandbox.max > 0 || !this.runners().length) return forget()
     const able = this.runners()
       .filter(
         (runner) =>
@@ -2567,8 +2729,7 @@ export class Run extends DurableObject<Env> {
     const known = this.meta()!.opening
     const opening = Opening.seen(known, { now, stranded: unclaimed.length > 0 && !serving })
     if (opening !== known) this.setOpening(opening)
-    if ((!unclaimed.length && !lapsed.length) || live.some((sandbox) => sandbox.state !== 'ready'))
-      return
+    if (!unclaimed.length && !lapsed.length) return
     if (ready.some(room)) return
     const action = Opening.next(opening, { limits: config.limits, now })
     if (action === 'wait') return
@@ -2588,7 +2749,27 @@ export class Run extends DurableObject<Env> {
     const claiming = live.filter(
       (sandbox) => sandbox.runner === null || !drained.has(sandbox.runner),
     )
-    if (claiming.length < config.sandbox.max && !(await this.adopt(true))) await this.open(provider)
+    const starting = claiming.filter((sandbox) => sandbox.state !== 'ready').length
+    const held = new Map<number, number>()
+    for (const row of this.rows())
+      if (row.runner !== null && Ledger.active(row))
+        held.set(row.runner, (held.get(row.runner) ?? 0) + 1)
+    const each =
+      config.sandbox.opened?.slots ??
+      config.sandbox.slots ??
+      Math.max(
+        1,
+        ...live.flatMap((sandbox) =>
+          sandbox.runner === null ? [] : [held.get(sandbox.runner) ?? 0],
+        ),
+      )
+    const wanted = Math.min(
+      config.sandbox.max - claiming.length,
+      Math.ceil((unclaimed.length + lapsed.length) / each) - starting,
+    )
+    if (wanted < 1) return
+    if (await this.adopt(true)) return
+    await Promise.all(Array.from({ length: wanted }, () => this.open(provider)))
   }
 
   private wanting(): boolean {
@@ -2807,12 +2988,15 @@ export class Run extends DurableObject<Env> {
           this.update('sandboxes', id, { expires_at: ends })
           continue
         }
+        const refused =
+          error instanceof Gateway.RefusedError || error instanceof E2b.RefusedError
+            ? error.status
+            : undefined
         const unsold =
           error instanceof Budget.ExceededError ||
-          (error instanceof Gateway.RefusedError && error.status !== 404) ||
+          (refused !== undefined && refused !== 404) ||
           error instanceof Gateway.UnpricedError
-        const passing =
-          error instanceof Gateway.RefusedError && (error.status === 429 || error.status >= 500)
+        const passing = refused !== undefined && (refused === 429 || refused >= 500)
         if (unsold)
           this.update('sandboxes', id, {
             error: message(error),

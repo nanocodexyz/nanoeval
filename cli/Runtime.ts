@@ -114,6 +114,65 @@ export async function hand(file: string, cache: string): Promise<void> {
   await Fs.writeFile(file, Zlib.gunzipSync(await Fs.readFile(packed)), { mode: 0o755 })
 }
 
+export function glibc(bytes: Uint8Array): string | undefined {
+  const found = Buffer.from(bytes)
+    .toString('latin1')
+    .match(/GLIBC_2\.[0-9]+(\.[0-9]+)?/g)
+  if (!found) return undefined
+  return [...new Set(found.map((name) => name.slice('GLIBC_'.length)))].sort(newer).at(-1)
+}
+
+export function newer(left: string, right: string): number {
+  const a = left.split('.').map(Number)
+  const b = right.split('.').map(Number)
+  for (let index = 0; index < Math.max(a.length, b.length); index++)
+    if ((a[index] ?? 0) !== (b[index] ?? 0)) return (a[index] ?? 0) - (b[index] ?? 0)
+  return 0
+}
+
+export async function handBuild(
+  options: handBuild.Options,
+): Promise<{ file: string; label: string }> {
+  if (!/^2\.[0-9]+$/.test(options.glibc))
+    throw new BuildError('--glibc is a version such as 2.35, not ' + options.glibc)
+  const target = targets(process.arch).hand + '.' + options.glibc
+  const directory = Path.join(options.cache, 'hand-target')
+  await run(
+    [
+      'cargo',
+      'zigbuild',
+      '--locked',
+      '--release',
+      '-p',
+      'nanocode-cli',
+      '--bin',
+      'nanocode',
+      '--target',
+      target,
+      '--target-dir',
+      directory,
+    ],
+    options.nanocode,
+  ).catch((error: unknown) => {
+    throw new BuildError(
+      'cargo zigbuild builds the hand for glibc ' +
+        options.glibc +
+        ' and needs zig and cargo-zigbuild (cargo install cargo-zigbuild): ' +
+        (error as Error).message,
+    )
+  })
+  const revision = (await run(['git', 'rev-parse', '--short=12', 'HEAD'], options.nanocode)).trim()
+  const dirty = (await run(['git', 'status', '--porcelain'], options.nanocode)).trim()
+  return {
+    file: Path.join(directory, targets(process.arch).hand, 'release', 'nanocode'),
+    label: Pins.hand(revision + (dirty ? '+changes' : '')),
+  }
+}
+
+export declare namespace handBuild {
+  type Options = { cache: string; glibc: string; nanocode: string }
+}
+
 export async function build(options: build.Options): Promise<Eval.Blob & { file: string }> {
   const staging = options.out + '.staging'
   await Fs.rm(staging, { force: true, recursive: true })
@@ -128,19 +187,26 @@ export async function build(options: build.Options): Promise<Eval.Blob & { file:
   } else await tools(Path.join(staging, Bootstrap.files.tools))
   await bundle(Path.join(staging, Bootstrap.files.runner))
   await Fs.copyFile(Path.join(repository, 'sandbox', 'slot.sh'), Path.join(staging, 'slot.sh'))
+  const placed = Path.join(staging, Bootstrap.files.hand)
+  if (options.hand) await Fs.copyFile(options.hand, placed, Fs.constants.COPYFILE_EXCL)
+  else await hand(placed, options.cache)
+  const needs = glibc(await Fs.readFile(placed))
+  if (options.glibc && needs && newer(needs, options.glibc) > 0)
+    throw new BuildError(
+      'the hand needs glibc ' +
+        needs +
+        ', and the sandboxes have ' +
+        options.glibc +
+        ': build it for them with runtime --hand-build NANOCODE --glibc ' +
+        options.glibc,
+    )
   await Fs.writeFile(
     Path.join(staging, Bootstrap.files.revision),
     (options.hand
-      ? (options.handRevision ?? Pins.file((await Store.digest(options.hand)).digest))
+      ? (options.handRevision ?? Pins.file((await Store.digest(options.hand)).digest)) +
+        (needs ? ' glibc' + needs : ' static')
       : Pins.release(Slot.runtime.release)) + '\n',
   )
-  if (options.hand)
-    await Fs.copyFile(
-      options.hand,
-      Path.join(staging, Bootstrap.files.hand),
-      Fs.constants.COPYFILE_EXCL,
-    )
-  else await hand(Path.join(staging, Bootstrap.files.hand), options.cache)
   await run(
     [
       'bash',
@@ -159,6 +225,7 @@ export async function build(options: build.Options): Promise<Eval.Blob & { file:
 export declare namespace build {
   type Options = {
     cache: string
+    glibc?: string
     hand?: string
     handRevision?: string
     out: string

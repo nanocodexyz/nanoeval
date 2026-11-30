@@ -170,3 +170,53 @@ test('a run may bound the time of the verifier of every row, and says which task
   const both = { agentMaxSec: 600, setupSec: 600, verifierMaxSec: 240 }
   assert.equal(Config.rowSec(both, Config.bounded(both, task)), 600 + 600 + 240)
 })
+
+test('a scale names its provider, its sandboxes and its budget, and the settings of the runners in them', () => {
+  const config = { limits: { leaseSec: 60 } } as Parameters<typeof Config.scaled>[0]
+  assert.deepEqual(
+    Config.scaled(config, {
+      backend: 'ns',
+      budgetUsd: 20,
+      cpusPerThread: 2,
+      leaseSec: 1800,
+      max: 8,
+      memoryOvercommit: true,
+      provider: 'e2b',
+      slots: 6,
+      template: 'desktop',
+      url: 'https://worker.example',
+    }),
+    {
+      budgetUsd: 20,
+      leaseSec: 1800,
+      max: 8,
+      opened: {
+        backend: 'ns',
+        cpusPerThread: 2,
+        memoryOvercommit: true,
+        slots: 6,
+        url: 'https://worker.example',
+      },
+      provider: 'e2b',
+      template: 'desktop',
+    },
+  )
+  assert.throws(
+    () => Config.scaled(config, { budgetUsd: 1, max: 1, provider: 'local' }),
+    /provider/,
+  )
+  assert.throws(() => Config.scaled(config, { budgetUsd: 0, max: 1, provider: 'e2b' }), /budgetUsd/)
+  assert.throws(() => Config.scaled(config, { budgetUsd: 1, max: 0, provider: 'e2b' }), /max/)
+  assert.throws(
+    () => Config.scaled(config, { budgetUsd: 1, leaseSec: 30, max: 1, provider: 'e2b' }),
+    /leaseSec/,
+  )
+  assert.throws(
+    () => Config.scaled(config, { budgetUsd: 1, max: 1, provider: 'e2b', url: 'https://a/b' }),
+    /url/,
+  )
+  assert.throws(
+    () => Config.scaled(config, { backend: 'dir', budgetUsd: 1, max: 1, provider: 'e2b' }),
+    /backend/,
+  )
+})

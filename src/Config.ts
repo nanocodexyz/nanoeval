@@ -216,6 +216,7 @@ export type Config = {
     max: number
     memoryMb?: number
     network: Slot.Network
+    opened?: Opened
     packageArchive?: true
     pollMs: number
     provider: 'e2b' | 'gateway' | 'local'
@@ -227,6 +228,94 @@ export type Config = {
     warm?: { idleSec: number; usd: number }
   }
   webBlocklist?: Blocklist.List
+}
+
+export type Opened = {
+  backend?: 'krun' | 'ns'
+  cpusPerThread?: number | null
+  memoryMb?: number
+  memoryOvercommit?: true
+  slots?: number
+  url?: string
+}
+
+export type Scaled = {
+  budgetUsd: number
+  leaseSec?: number
+  max: number
+  opened: Opened
+  provider: 'e2b' | 'gateway'
+  template?: string
+  timeoutSec?: number
+}
+
+export function opened(value: unknown, name: string): Opened {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    fail(name + ' is an object')
+  const given = value as Record<string, unknown>
+  const known = ['backend', 'cpusPerThread', 'memoryMb', 'memoryOvercommit', 'slots', 'url']
+  const unknown = Object.keys(given).filter((key) => !known.includes(key))
+  if (unknown.length) fail(name + ' has no ' + unknown.join(', '))
+  if (given['backend'] !== undefined && given['backend'] !== 'krun' && given['backend'] !== 'ns')
+    fail(name + '.backend is krun or ns')
+  if (
+    given['cpusPerThread'] !== undefined &&
+    given['cpusPerThread'] !== null &&
+    !(typeof given['cpusPerThread'] === 'number' && given['cpusPerThread'] > 0)
+  )
+    fail(name + '.cpusPerThread is a number above 0, or null to count no vCPUs of rows')
+  if (given['memoryOvercommit'] !== undefined && given['memoryOvercommit'] !== true)
+    fail(name + '.memoryOvercommit is true or absent')
+  if (
+    given['url'] !== undefined &&
+    !(typeof given['url'] === 'string' && /^https?:\/\/[^/]+$/.test(given['url']))
+  )
+    fail(name + '.url is the origin, http or https, at which its runners reach the Worker')
+  return {
+    ...(given['backend'] === undefined ? {} : { backend: given['backend'] as 'krun' | 'ns' }),
+    ...(given['cpusPerThread'] === undefined
+      ? {}
+      : { cpusPerThread: given['cpusPerThread'] as number | null }),
+    ...(given['memoryMb'] === undefined
+      ? {}
+      : { memoryMb: integer(given['memoryMb'], name + '.memoryMb', 1) }),
+    ...(given['memoryOvercommit'] ? { memoryOvercommit: true as const } : {}),
+    ...(given['slots'] === undefined ? {} : { slots: integer(given['slots'], name + '.slots', 1) }),
+    ...(given['url'] === undefined ? {} : { url: given['url'] as string }),
+  }
+}
+
+export function scaled(config: Pick<Config, 'limits' | 'sandbox'>, value: unknown): Scaled {
+  if (typeof value !== 'object' || value === null) fail('a scale is an object')
+  const given = value as Record<string, unknown>
+  const provider = choice(given['provider'], 'provider', ['e2b', 'gateway'])
+  const leaseSec =
+    given['leaseSec'] === undefined ? undefined : integer(given['leaseSec'], 'leaseSec', 1)
+  if (leaseSec !== undefined && leaseSec < config.limits.leaseSec)
+    fail('leaseSec is at least limits.leaseSec, the notice a renewal is given')
+  return {
+    budgetUsd:
+      typeof given['budgetUsd'] === 'number' &&
+      Number.isFinite(given['budgetUsd']) &&
+      given['budgetUsd'] > 0
+        ? given['budgetUsd']
+        : fail('budgetUsd is the sandbox budget of the run, a number above 0'),
+    ...(leaseSec === undefined ? {} : { leaseSec }),
+    max: integer(given['max'], 'max', 1),
+    opened: opened(
+      Object.fromEntries(
+        ['backend', 'cpusPerThread', 'memoryMb', 'memoryOvercommit', 'slots', 'url'].flatMap(
+          (key) => (given[key] === undefined ? [] : [[key, given[key]]]),
+        ),
+      ),
+      'scale',
+    ),
+    provider,
+    ...(typeof given['template'] === 'string' ? { template: given['template'] } : {}),
+    ...(given['timeoutSec'] === undefined
+      ? {}
+      : { timeoutSec: integer(given['timeoutSec'], 'timeoutSec', 1) }),
+  }
 }
 
 export type Runner = {
@@ -942,6 +1031,7 @@ export function parse(value: unknown): Config {
         ? {}
         : { memoryMb: integer(sandbox.memoryMb, 'sandbox.memoryMb', 1) }),
       network: sandbox.network,
+      ...(sandbox.opened === undefined ? {} : { opened: opened(sandbox.opened, 'sandbox.opened') }),
       ...(sandbox.packageArchive ? { packageArchive: true as const } : {}),
       pollMs: integer(sandbox.pollMs, 'sandbox.pollMs', 1),
       provider: choice(sandbox.provider, 'sandbox.provider', ['e2b', 'gateway', 'local']),

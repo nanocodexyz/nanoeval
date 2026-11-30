@@ -35,6 +35,8 @@ export type Key = {
   privateKey: `0x${string}`
 }
 
+export type Paid = { body?: string; method: string; url: string }
+
 export type Payer =
   | { kind: 'access'; account: Account; key: Key }
   | { kind: 'root'; account: Account }
@@ -253,49 +255,66 @@ export function payer(
     }
     return response
   }
-  const mppx = Mppx.create({
-    fetch: recording,
-    methods: [
-      tempo.session({
-        account: options.account,
-        channelStore: held.channels,
-        ...(options.maxDepositUsd === undefined
-          ? {}
-          : { maxDeposit: options.maxDepositUsd.toFixed(decimals) }),
-      }),
-      tempo.charge({ account: options.account }),
-    ],
-    onChallenge: async (challenge, helpers) => {
-      const request = challenge.request as { amount?: unknown; currency?: unknown }
-      const charge: Charge = {
-        amount: String(request.amount),
-        currency: String(request.currency),
-        description: challenge.description ?? '',
-        intent: challenge.intent,
-        method: challenge.method,
-        realm: challenge.realm,
-        usd: usd(String(request.amount)),
-      }
-      options.budget.charge(charge.usd, charge.description || challenge.realm)
-      const credential = await helpers.createCredential()
-      await options.onCharge(charge)
-      return credential
-    },
-    orderChallenges: (candidates) => prefer(candidates, options.key),
-    polyfill: false,
-    ...(options.trustedRealms ? { trustedTempoProofRealms: options.trustedRealms } : {}),
-  })
-  return (input, init) => mppx.fetch(input, init)
+  const step = BigInt(Math.round((options.depositUsd ?? 0) * 10 ** decimals))
+  const methods = [
+    tempo.session({
+      account: options.account,
+      channelStore: held.channels,
+      ...(options.maxDepositUsd === undefined
+        ? {}
+        : { maxDeposit: options.maxDepositUsd.toFixed(decimals) }),
+      topUpAmount: (Number(step > 0n ? step : 1n) / 10 ** decimals).toFixed(decimals),
+    }),
+    tempo.charge({ account: options.account }),
+  ]
+  return (input, init) => {
+    const paid: Paid = {
+      ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+      method: (init?.method ?? 'GET').toUpperCase(),
+      url: input,
+    }
+    return Mppx.create({
+      fetch: recording,
+      methods,
+      onChallenge: async (challenge, helpers) => {
+        const request = challenge.request as { amount?: unknown; currency?: unknown }
+        const charge: Charge = {
+          amount: String(request.amount),
+          currency: String(request.currency),
+          description: challenge.description ?? '',
+          intent: challenge.intent,
+          method: challenge.method,
+          realm: challenge.realm,
+          usd: usd(String(request.amount)),
+        }
+        options.budget.charge(charge.usd, charge.description || challenge.realm)
+        const amount = BigInt(charge.amount)
+        const credential = await (
+          helpers.createCredential as (context?: unknown) => Promise<string>
+        )(
+          challenge.intent === 'session' && !held.kv.keys(channelPrefix).length
+            ? { depositRaw: String(amount > step ? amount : step) }
+            : undefined,
+        )
+        await options.onCharge(charge, paid)
+        return credential
+      },
+      orderChallenges: (candidates) => prefer(candidates, options.key),
+      polyfill: false,
+      ...(options.trustedRealms ? { trustedTempoProofRealms: options.trustedRealms } : {}),
+    }).fetch(input, init)
+  }
 }
 
 export declare namespace payer {
   type Options = {
     account: Account
     budget: Budget.Budget
+    depositUsd?: number
     fetch?: typeof fetch
     key?: Key
     maxDepositUsd?: number
-    onCharge(charge: Charge): void | Promise<void>
+    onCharge(charge: Charge, paid: Paid): void | Promise<void>
     trustedRealms?: Record<string, string>
     wallet?: Wallet
   }

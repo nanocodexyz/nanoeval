@@ -37,6 +37,8 @@ export type Env = App.Env & {
   PUBLIC_URL?: string
   RUN_LOCATION_HINT?: string
   RUNS: DurableObjectNamespace
+  STORE_SECRET?: string
+  STORE_URL?: string
   TEMPO_GATEWAY_URL?: string
   TEMPO_ACCESS_KEY?: string
   TEMPO_KEY?: string

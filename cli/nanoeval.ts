@@ -41,6 +41,7 @@ import type * as Runs from '../src/Runs.ts'
 import * as Sandbox from '../src/Sandbox.ts'
 import * as Scorecard from '../src/Scorecard.ts'
 import * as Slot from '../src/Slot.ts'
+import type * as Spend from '../src/Spend.ts'
 import * as Subset from '../src/Subset.ts'
 import * as Task from '../src/Task.ts'
 import * as Timeline from '../src/Timeline.ts'
@@ -585,6 +586,7 @@ const usage = `nanoeval <command>
             sandbox of that length covers is taken in the first --setup-sec of a sandbox,
             and ends as an error, without another claim, if the sandbox ends first.
   runtime   --out FILE [--cache DIR] [--hand FILE [--hand-revision LABEL]]
+            [--hand-build NANOCODE --glibc VERSION] [--glibc VERSION]
             [--publish --url URL --token T]
             Build the archive a remote sandbox starts its runner from: the bundled runner,
             slot.sh, the static launcher, guest and relay, and the pinned hand, or the
@@ -816,6 +818,21 @@ const usage = `nanoeval <command>
             --baseline main. Without --baseline it is the run before this one that holds
             these arms and tasks; the first such run of a lab has none, says so, and gets
             no verdict. It exits 3 on a regression, 1 when a row errored, 0 otherwise.
+  scale     --url URL --token T RUN --max-sandboxes N --budget-usd X [--provider e2b|gateway]
+            [--template NAME] [--sandbox-lease-sec N] [--sandbox-timeout-sec N]
+            [--runtime-blob SHA256] [--runner-url URL] [--backend krun|ns] [--slots N]
+            [--memory-mb N] [--memory-overcommit] [--cpus-per-thread N]
+            Let a run open sandboxes itself, e2b by default, paid by the Worker's access key
+            (worker --e2b-wallet) up to --budget-usd, also one that was created with
+            --sandboxes 0 and attached runners: while rows wait and no runner has room it
+            opens as many at once as the waiting rows fill, up to --max-sandboxes, and
+            closes each once no row waits for it. The runners in them start from the
+            runtime archive of the run or of --runtime-blob, reach the Worker at
+            --runner-url, boot --backend slots, and take --slots, --memory-mb,
+            --memory-overcommit and --cpus-per-thread. With --sandbox-lease-sec the run pays
+            for a sandbox by that lease and extends it before it ends, up to its lifetime.
+            Scaling again replaces these settings; a run that opens sandboxes of one
+            provider is not scaled on another.
   cancel    --url URL --token T RUN
             Cancel a run: its rows that have not ended end as cancelled, and its sandboxes
             are closed.
@@ -1649,6 +1666,14 @@ export function client(options: { token: string; url: string }) {
       >,
     cancel: async (run: string) =>
       (await call('/v1/runs/' + run + '/cancel', { method: 'POST' })).json(),
+    scale: async (run: string, body: Protocol.Scale) =>
+      (await (
+        await call('/v1/runs/' + run + '/scale', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+      ).json()) as Protocol.Scaled,
     create: async (config: Config.Config, placement: { location?: string } = {}) =>
       (await (
         await call('/v1/runs' + (placement.location ? '?location=' + placement.location : ''), {
@@ -1858,7 +1883,8 @@ export function summary(
       Number(status['spend'].sandboxUsd).toFixed(4) +
       (status['spend'].sandboxBudgetUsd
         ? ' of a budget of $' + status['spend'].sandboxBudgetUsd
-        : ''),
+        : '') +
+      sandboxRows(status['spend'].sandboxes),
   ]
   const usd = (value: unknown) => '$' + Number(value).toFixed(4)
   const offset = (at: unknown) =>
@@ -2464,6 +2490,7 @@ async function main(
       code: { type: 'string' },
       'codex-login': { type: 'string' },
       config: { type: 'string' },
+      'budget-usd': { type: 'string' },
       'cpus-per-thread': { type: 'string' },
       days: { type: 'string' },
       deadline: { default: false, type: 'boolean' },
@@ -2483,7 +2510,9 @@ async function main(
       'fail-on': { multiple: true, type: 'string' },
       failed: { default: false, type: 'boolean' },
       'free-disk-mb': { type: 'string' },
+      glibc: { type: 'string' },
       hand: { type: 'string' },
+      'hand-build': { type: 'string' },
       'hand-revision': { type: 'string' },
       'hand-profile': { default: 'release', type: 'string' },
       home: { type: 'string' },
@@ -2501,6 +2530,7 @@ async function main(
       limit: { type: 'string' },
       location: { type: 'string' },
       'memory-mb': { type: 'string' },
+      'max-sandboxes': { type: 'string' },
       'memory-overcommit': { default: false, type: 'boolean' },
       'model-budget-usd': { type: 'string' },
       'model-price': { multiple: true, type: 'string' },
@@ -2721,6 +2751,19 @@ async function main(
       )
     }
 
+    const storeRoot = Path.resolve(values.store ?? Store.defaultRoot())
+    const served =
+      values.store ||
+      (await Fs.stat(Path.join(storeRoot, 'sha256')).then(
+        (stat) => stat.isDirectory(),
+        () => false,
+      ))
+        ? await Store.serve(storeRoot)
+        : undefined
+    if (served) {
+      Object.assign(vars, served.vars)
+      console.error('blobs that the Worker does not hold are served from the store ' + storeRoot)
+    }
     const files = loginFiles(values)
     const logins = Object.keys(files).length
       ? await Login.serve(files, {
@@ -3124,6 +3167,22 @@ async function main(
 
   if (command === 'runtime') {
     const out = Path.resolve(required(values.out, 'out'))
+    const made = values['hand-build']
+      ? await Runtime.handBuild({
+          cache,
+          glibc: required(values.glibc, 'glibc'),
+          nanocode: Path.resolve(values['hand-build']),
+        })
+      : undefined
+    const handOptions = {
+      ...(made
+        ? { hand: made.file, handRevision: made.label }
+        : values.hand
+          ? { hand: Path.resolve(values.hand) }
+          : {}),
+      ...(values['hand-revision'] ? { handRevision: values['hand-revision'] } : {}),
+      ...(values.glibc ? { glibc: values.glibc } : {}),
+    }
     const built = values.publish
       ? {
           ...(await Runtime.publish(
@@ -3131,21 +3190,11 @@ async function main(
               token: required(values.token, 'token'),
               url: required(values.url, 'url'),
             }),
-            {
-              cache,
-              out,
-              ...(values.hand ? { hand: Path.resolve(values.hand) } : {}),
-              ...(values['hand-revision'] ? { handRevision: values['hand-revision'] } : {}),
-            },
+            { cache, out, ...handOptions },
           )),
           file: out,
         }
-      : await Runtime.build({
-          cache,
-          out,
-          ...(values.hand ? { hand: Path.resolve(values.hand) } : {}),
-          ...(values['hand-revision'] ? { handRevision: values['hand-revision'] } : {}),
-        })
+      : await Runtime.build({ cache, out, ...handOptions })
     console.log(built.file + ': sha256 ' + built.digest + ', ' + built.bytes + ' bytes')
     return
   }
@@ -3206,6 +3255,7 @@ async function main(
       'runner',
       'runs',
       'sandbox',
+      'scale',
       'scorecard',
       'status',
       'timeline',
@@ -4217,6 +4267,47 @@ async function main(
     console.log(Timeline.table(timeline.marks, timeline.createdAt))
   }
   if (command === 'cancel') console.log(JSON.stringify(await api.cancel(run)))
+  if (command === 'scale') {
+    const provider = values.provider === 'local' ? 'e2b' : values.provider
+    if (provider !== 'e2b' && provider !== 'gateway')
+      throw new Error('a run is scaled on the e2b or the gateway provider')
+    const scaled = await api.scale(run, {
+      ...(values.backend ? { backend: values.backend as 'krun' | 'ns' } : {}),
+      budgetUsd: Number(required(values['budget-usd'], 'budget-usd')),
+      ...(values['cpus-per-thread'] ? { cpusPerThread: Number(values['cpus-per-thread']) } : {}),
+      ...(values['sandbox-lease-sec']
+        ? { leaseSec: seconds(values['sandbox-lease-sec'], 'sandbox-lease-sec') }
+        : {}),
+      max: Number(required(values['max-sandboxes'], 'max-sandboxes')),
+      ...(values['memory-mb'] ? { memoryMb: Number(values['memory-mb']) } : {}),
+      ...(values['memory-overcommit'] ? { memoryOvercommit: true as const } : {}),
+      provider,
+      ...(values['runtime-blob'] ? { runtime: values['runtime-blob'] } : {}),
+      ...(values.slots ? { slots: Number(values.slots) } : {}),
+      ...(values.template ? { template: values.template } : {}),
+      ...(values['sandbox-timeout-sec']
+        ? { timeoutSec: seconds(values['sandbox-timeout-sec'], 'sandbox-timeout-sec') }
+        : {}),
+      ...(values['runner-url'] ? { url: values['runner-url'].replace(/\/+$/, '') } : {}),
+    })
+    console.log(
+      'run ' +
+        run +
+        ' opens up to ' +
+        scaled.max +
+        ' ' +
+        scaled.provider +
+        ' sandboxes of ' +
+        scaled.timeoutSec +
+        ' s while rows wait, within $' +
+        scaled.budgetUsd +
+        ' ($' +
+        scaled.spentUsd.toFixed(6) +
+        ' spent); ' +
+        scaled.waiting +
+        ' rows wait',
+    )
+  }
   if (command === 'export') {
     const out = required(values.out, 'out')
     await exportJob(api, { out, run })
@@ -4227,6 +4318,21 @@ async function main(
     if (rest[2]) process.stdout.write(await api.artifactBytes(run, attempt, rest[2]))
     else console.log(JSON.stringify(await api.attempt(run, attempt), null, 2))
   }
+}
+
+export function sandboxRows(shares: Spend.Shares | undefined): string {
+  const rows = Object.values(shares?.attempts ?? {})
+  if (!shares || !rows.length) return ''
+  return (
+    ', $' +
+    shares.tiedUsd.toFixed(4) +
+    ' of it in the sandboxes ' +
+    rows.length +
+    (rows.length === 1 ? ' row' : ' rows') +
+    ' ran in, $' +
+    (shares.tiedUsd / rows.length).toFixed(4) +
+    ' a row'
+  )
 }
 
 export function help(text: string, command: string | undefined): string | undefined {

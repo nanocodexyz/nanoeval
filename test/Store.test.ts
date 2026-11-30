@@ -288,3 +288,30 @@ test('an import holds its store until its version exists', async () => {
   await (await Store.lock(directory, 'exclusive')).release()
   Fs.rmSync(root, { force: true, recursive: true })
 })
+
+test('the store of the operator is served by digest from an offset, only with its secret', async () => {
+  const root = temporary()
+  const bytes = Crypto.randomBytes(4096)
+  const digest = sha256(bytes)
+  const source = Path.join(root, 'source')
+  Fs.writeFileSync(source, bytes)
+  await Store.directory(root).put(digest, source)
+  const served = await Store.serve(root)
+  try {
+    const url = served.vars.STORE_URL + '/blobs/' + digest
+    const headers = { [Store.secretHeader]: served.vars.STORE_SECRET }
+    assert.equal((await fetch(url)).status, 403)
+    const whole = await fetch(url, { headers })
+    assert.equal(whole.status, 200)
+    assert.deepEqual(Buffer.from(await whole.arrayBuffer()), bytes)
+    const rest = await fetch(url, { headers: { ...headers, range: 'bytes=1000-' } })
+    assert.equal(rest.status, 206)
+    assert.equal(rest.headers.get('content-range'), 'bytes 1000-4095/4096')
+    assert.deepEqual(Buffer.from(await rest.arrayBuffer()), bytes.subarray(1000))
+    const missing = await fetch(served.vars.STORE_URL + '/blobs/' + 'f'.repeat(64), { headers })
+    assert.equal(missing.status, 404)
+    await missing.body?.cancel()
+  } finally {
+    await served.close()
+  }
+})

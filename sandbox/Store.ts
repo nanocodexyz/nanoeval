@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process'
 import * as Crypto from 'node:crypto'
 import * as Fs from 'node:fs'
 import * as FsPromises from 'node:fs/promises'
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Readable } from 'node:stream'
@@ -154,6 +156,60 @@ export function directory(root: string): Store {
       if (await exists(name)) return
       await place(file, path(name))
       await FsPromises.chmod(path(name), 0o444)
+    },
+  }
+}
+
+export const secretHeader = 'x-nanoeval-store-secret'
+
+export type Served = { close(): Promise<void>; vars: { STORE_SECRET: string; STORE_URL: string } }
+
+export async function serve(root: string): Promise<Served> {
+  const secret = Crypto.randomBytes(32).toString('hex')
+  const expected = Crypto.createHash('sha256').update(secret).digest()
+  const server = Http.createServer((request, response) => {
+    const answer = (status: number, error: string) =>
+      void response
+        .writeHead(status, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ error }))
+    const presented = Crypto.createHash('sha256')
+      .update(String(request.headers[secretHeader] ?? ''))
+      .digest()
+    if (!Crypto.timingSafeEqual(presented, expected))
+      return answer(403, 'the store secret is missing or wrong')
+    const match = /^\/blobs\/([0-9a-f]{64})$/.exec(request.url ?? '')
+    if (!match || request.method !== 'GET') return answer(404, 'no route ' + request.url)
+    const file = Path.join(root, 'sha256', match[1]!.slice(0, 2), match[1]!)
+    const range = /^bytes=(\d+)-$/.exec(String(request.headers.range ?? ''))
+    if (request.headers.range !== undefined && !range)
+      return answer(416, 'a blob is read from one offset to its end')
+    FsPromises.stat(file).then(
+      (stat) => {
+        const from = range ? Number(range[1]) : 0
+        if (from > stat.size) return answer(416, 'the offset is past the end of the blob')
+        response.writeHead(from ? 206 : 200, {
+          'accept-ranges': 'bytes',
+          'content-length': String(stat.size - from),
+          'content-type': 'application/octet-stream',
+          ...(from
+            ? { 'content-range': 'bytes ' + from + '-' + (stat.size - 1) + '/' + stat.size }
+            : {}),
+        })
+        Fs.createReadStream(file, { start: from }).pipe(response)
+      },
+      () => answer(404, 'blob not found'),
+    )
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return {
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }),
+    vars: {
+      STORE_SECRET: secret,
+      STORE_URL: 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
     },
   }
 }

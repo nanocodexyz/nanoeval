@@ -73,7 +73,12 @@ const paid =
               store: Store.memory(),
             }),
           ],
-        }).session({ amount: '0.004', description: 'Create sandbox', unitType: 'request' }),
+        }).session({
+          amount: '0.004',
+          description: 'Create sandbox',
+          suggestedDeposit: '0.02',
+          unitType: 'request',
+        }),
       )
 const server = Http.createServer(async (request, response) => {
   const result = await paid(request, response)
@@ -99,7 +104,10 @@ for (let request = 1; ; request++) {
     async (response) => 'answered ' + response.status + ' ' + (await response.text()),
     (error: Error) => 'refused: ' + error.message,
   )
-  log('request', request, outcome)
+  const deposits = wallet.kv
+    .keys('channel:')
+    .map((name) => (JSON.parse(wallet.kv.get(name)!) as { deposit: string }).deposit)
+  log('request', request, outcome, 'deposit', deposits.join(' ') || 'none')
   if (outcome.startsWith('refused')) break
 }
 log('charges', JSON.stringify(charges))

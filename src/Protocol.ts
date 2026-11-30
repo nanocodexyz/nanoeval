@@ -66,6 +66,31 @@ export type ClaimResponse = {
 
 export type Attach = { backend?: 'krun' | 'ns'; leftSec?: number; runtime?: string; url?: string }
 
+export type Scale = {
+  backend?: 'krun' | 'ns'
+  budgetUsd: number
+  cpusPerThread?: number | null
+  leaseSec?: number
+  max: number
+  memoryMb?: number
+  memoryOvercommit?: true
+  provider: 'e2b' | 'gateway'
+  runtime?: string
+  slots?: number
+  template?: string
+  timeoutSec?: number
+  url?: string
+}
+
+export type Scaled = {
+  budgetUsd: number
+  max: number
+  provider: 'e2b' | 'gateway'
+  spentUsd: number
+  timeoutSec: number
+  waiting: number
+}
+
 export type Heartbeat = { held: readonly Held[]; report: Report; runner: number }
 
 export type HeartbeatResponse = { ahead?: Ahead[]; finished: boolean; lost: string[] }
