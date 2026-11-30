@@ -1775,10 +1775,13 @@ async function attend(
       item.errors++
       item.marks.push({ at: Date.now(), name: 'attempt.retry' })
       log('attempt ' + item.row.id + ' stumbled in ' + item.stage + ': ' + reason)
-      const final = error instanceof Store.MissingError || error instanceof Store.DigestError
+      const missing = error instanceof Store.MissingError
+      const final = missing || error instanceof Store.DigestError
       const full = item.stage === 'prepare' && (error as NodeJS.ErrnoException).code === 'ENOSPC'
       if (final || item.errors > config.limits.stepRetries)
-        await (full ? giveBack(item, reason) : fail(item, 'environment', reason)).catch(dropped)
+        await (full || missing ? giveBack(item, reason) : fail(item, 'environment', reason)).catch(
+          dropped,
+        )
       else item.next = Date.now() + config.pollMs
     } finally {
       item.busy = false
