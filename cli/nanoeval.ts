@@ -561,22 +561,33 @@ const usage = `nanoeval <command>
             deployment has one pool per region that a run or a standing runner names with
             --location, beside the one of its default: a run takes from the pool of its own.
   sandbox   --url URL --token T --run RUN --e2b FILE --sandbox-timeout-sec N [--opened-at TIME]
-            [--backend krun|ns] [--slots N] [--memory-mb N] [--free-disk-mb N] [--poll-ms N]
+            [--open TEMPLATE --sandbox-budget-usd N [--wallet FILE] [--chain C]]
+            [--runtime-blob SHA256] [--runner-url URL] [--backend krun|ns] [--slots N]
+            [--memory-mb N] [--memory-overcommit] [--free-disk-mb N] [--poll-ms N]
             Attach a runner in an E2B sandbox that someone else opened and paid for: FILE is
             the answer of POST https://mpp.e2b.dev/sandboxes, with its sandboxID and
             envdAccessToken. The run must have been created with --runtime, through an
             address the sandbox reaches or on a Worker started with --public-url.
+            With --open, this command opens the sandbox of TEMPLATE itself, paid with the
+            access key of nanoeval wallet login up to --sandbox-budget-usd, writes its answer
+            to FILE (mode 600, so the sandbox can be attached again) and closes the channel
+            it opened. --runtime-blob names the archive of nanoeval runtime --publish for a
+            run created without --runtime, and the run serves it to this runner. --runner-url
+            is the address at which the sandbox reaches the Worker, for a run created on
+            another one such as a loopback address: the run answers this runner, its hands
+            and its model endpoints there. --backend names the slots of this runner, also
+            ns for a run created with --backend krun, and the run records it per runner.
             --sandbox-timeout-sec is the timeout the sandbox was opened with, 3600 at most,
             counted from --opened-at or else from the time FILE was written: the runner is
             told when its sandbox ends, takes a row only while the timeouts of the row end
             before that, and leaves once no row that is left does. A row whose timeouts no
             sandbox of that length covers is taken in the first --setup-sec of a sandbox,
             and ends as an error, without another claim, if the sandbox ends first.
-  runtime   --out FILE [--cache DIR] [--publish --url URL --token T]
+  runtime   --out FILE [--cache DIR] [--hand FILE] [--publish --url URL --token T]
             Build the archive a remote sandbox starts its runner from: the bundled runner,
-            slot.sh, the static launcher, guest and relay, and the pinned hand. With
-            --publish, put it in the Worker's blob store and print the SHA-256 that
-            run --runtime-blob takes.
+            slot.sh, the static launcher, guest and relay, and the pinned hand, or the
+            hand FILE that --hand names. With --publish, put it in the Worker's blob store
+            and print the SHA-256 that run --runtime-blob and sandbox --runtime-blob take.
   version   --url URL --token T
             Print the protocol and the commit of the Worker and of this checkout. A runner
             and a Worker work together when their protocols are the same, and the command

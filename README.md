@@ -1264,6 +1264,13 @@ node cli/nanoeval.ts worker --token "$TOKEN" --public-url https://WORKER.example
 node cli/nanoeval.ts wallet push --secret-command 'npx wrangler secret put "$NANOEVAL_SECRET_NAME"'   # a deployed Worker instead
 node cli/nanoeval.ts run --eval terminal-bench-2.1 --oracle --provider e2b --template desktop --slots 3 \
   --sandbox-budget-usd 1 --wait
+
+# This command pays, with the same access key, and attaches the sandbox to any run: one made without
+# --runtime, on a Worker at a loopback address, or with --backend krun.
+node cli/nanoeval.ts runtime --out runtime.tgz --publish --url "$URL" --token "$TOKEN"   # prints SHA256
+node cli/nanoeval.ts sandbox --url "$URL" --token "$TOKEN" --run RUN --open desktop --e2b sandbox.json \
+  --sandbox-timeout-sec 3600 --sandbox-budget-usd 0.6 --runtime-blob SHA256 \
+  --runner-url https://TUNNEL.example --backend ns --slots 3
 ```
 
 **The access key.** `nanoeval wallet login` asks Tempo ID for an access key of this machine with the device grant: it prints a page and a code, the operator approves them in a browser on any device, and Tempo ID returns the key that the operator's account authorized, which may spend at most the `--spend` amounts in all until `--expires`. E2B is paid in USDC.e or OUSD on Tempo mainnet, so the key names one of them. The login then publishes the key on chain with a transfer of 0 of its first token from the account to itself, which takes its fee from the key's limit. The key and its Tempo ID session stay in `~/.config/nanoeval/tempo-id.json` (`--wallet`), readable by its owner only, and are never printed: `worker --e2b-wallet` hands the key to a local Worker in its private variables file, and `wallet push` pipes it to a command, such as `wrangler secret put`, only when it changed. `wallet status` reads the key's state, its expiry and what is left of each limit from the chain, and exits 1 unless the key is active. Two limits bound what a run spends: `--sandbox-budget-usd` of the run, checked before each payment is signed, and the limit of the key, which the chain enforces across every run that holds it. The payer takes only offers of the key's chain and of a token it may spend, and an MPP session before a charge: a session opens one channel, pays each request with a voucher and is closed when the run ends, so the sandboxes of a run take a transaction to open the channel, one for each top-up and one to close it, where charges take one for each request. `TEMPO_PRIVATE_KEY`, the private key of an account, still pays instead, with no limit but the run's budget.
@@ -1272,6 +1279,7 @@ node cli/nanoeval.ts run --eval terminal-bench-2.1 --oracle --provider e2b --tem
 | --- | --- |
 | The operator pays | Run for real: four runs in one `desktop` sandbox, 13 attempts, oracle and `gpt-6-luna`, three slots at once, no attempt errored |
 | The Worker pays | The provider and the payer ran against a local mock. The access key paid a charge and a session on Tempo's testnet to a local MPP server. No key was put in a Worker, and none paid E2B |
+| This command pays (`sandbox --open`) | Run for real on 2026-11-30: `desktop` sandboxes paid with an access key on Tempo mainnet ($0.50626 each), attached to a SWE-Atlas-QnA-AA run and a Terminal-Bench 4.1 run on a local Worker behind a quick tunnel, rows on ns slots with the sessions' model calls and judge verdicts as on the operator's krun slots |
 | envd: commands, files, the access token | Run for real |
 | `DELETE /sandboxes/ID` | Run for real |
 
