@@ -31,7 +31,9 @@ test('the relay listens on loopback and refuses a caller without its secret', as
 })
 
 test('an env file quotes its values', () => {
-  assert.equal(Plan.envFile({ A: 'one two', B: 'a"b' }), 'A="one two"\nB="a\\"b"\n')
+  assert.equal(Plan.envFile({ A: 'one two', B: 'a"b' }), "A='one two'\nB='a\"b'\n")
+  assert.equal(Plan.envFile({ C: "it's" }), "C=`it's`\n")
+  assert.equal(Plan.envFile({ D: '{"k":"v"}' }), 'D=\'{"k":"v"}\'\n')
 })
 
 test('the secret that seals a plan is made once, in a private file', async () => {

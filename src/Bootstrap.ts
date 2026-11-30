@@ -34,6 +34,12 @@ export function script(input: script.Input): string {
   const blob = input.url.replace(/\/+$/, '') + '/v1/runs/' + input.run + '/runner/blobs/'
   return [
     'set -eu',
+    'if [ "$(id -u)" != 0 ] && [ -z "${NANOEVAL_BOOTSTRAP_ROOT-}" ]; then',
+    '  if [ -n "${BASH_EXECUTION_STRING-}" ]; then',
+    '    exec sudo -n env NANOEVAL_BOOTSTRAP_ROOT=1 bash -c "$BASH_EXECUTION_STRING"',
+    '  fi',
+    '  exec sudo -n env NANOEVAL_BOOTSTRAP_ROOT=1 bash "$0"',
+    'fi',
     'umask 077',
     'if [ "$(id -u)" = 0 ]; then as=; else as="sudo -n"; fi',
     'home=' + quote(input.home),

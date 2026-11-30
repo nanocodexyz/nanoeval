@@ -96,8 +96,18 @@ export async function secret(path: string): Promise<string> {
   return (await Fs.readFile(path, 'utf8')).trim()
 }
 
+function quoted(value: string): string {
+  if (!value.includes("'")) return "'" + value + "'"
+  if (!value.includes('`')) return '`' + value + '`'
+  if (/["\\]/.test(value))
+    throw new Error(
+      'a variable of the Worker holds both quotes, a backtick and " or \\, which its env file cannot carry',
+    )
+  return JSON.stringify(value)
+}
+
 export function envFile(vars: Record<string, string>): string {
   return Object.entries(vars)
-    .map(([name, value]) => name + '=' + JSON.stringify(value) + '\n')
+    .map(([name, value]) => name + '=' + quoted(value) + '\n')
     .join('')
 }
