@@ -74,6 +74,7 @@ type RunnerRow = {
   report: string | null
   sandbox: number | null
   seen_at: number
+  runtime: string | null
   state: 'left' | 'lost' | 'ready' | 'refused' | 'starting'
   url: string | null
 }
@@ -300,6 +301,7 @@ export class Run extends DurableObject<Env> {
       ['model_requests', 'wait', 'INTEGER'],
       ['runners', 'drained', 'TEXT'],
       ['runners', 'ends_at', 'INTEGER'],
+      ['runners', 'runtime', 'TEXT'],
       ['runners', 'url', 'TEXT'],
     ]
     for (const [table, column, type] of added)
@@ -2297,9 +2299,13 @@ export class Run extends DurableObject<Env> {
         400,
         'url is the origin, http or https, at which the runner reaches the run',
       )
+    const runtime = body?.runtime
+    if (runtime !== undefined && !(typeof runtime === 'string' && /^[0-9a-f]{64}$/.test(runtime)))
+      throw new Refusal(400, 'runtime is the SHA-256 of the archive the runner starts from')
     const runner = this.register(null)
     if (left !== undefined)
       this.update('runners', runner, { ends_at: Date.now() + Math.floor(left * 1000) })
+    if (runtime !== undefined) this.update('runners', runner, { runtime })
     if (url !== undefined) this.update('runners', runner, { url })
     return this.runnerConfig(runner)
   }
@@ -2860,6 +2866,7 @@ export class Run extends DurableObject<Env> {
     if (request.method === 'GET' && resource === 'blobs' && id) {
       const known =
         this.config().sandbox.runtime?.digest === id ||
+        this.runners().some((runner) => runner.runtime === id) ||
         this.tasks().some((task) =>
           Eval.blobs(task, { solution: true }).some((blob) => blob.digest === id),
         )

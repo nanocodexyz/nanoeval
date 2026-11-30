@@ -3514,7 +3514,12 @@ async function main(
           ' s: --sandbox-timeout-sec is the timeout the sandbox was opened with',
       )
     const opened = values.open
-      ? await openE2b(values, { run, template: values.open, timeoutSec })
+      ? await openE2b(values, {
+          file: required(values.e2b, 'e2b'),
+          run,
+          template: values.open,
+          timeoutSec,
+        })
       : await readE2b(required(values.e2b, 'e2b'), values['opened-at'])
     const leftSec = Math.floor((opened.at + timeoutSec * 1000 - Date.now()) / 1000)
     if (leftSec <= 0)
@@ -3529,6 +3534,7 @@ async function main(
     const sandbox = E2b.connect(handle)
     const answered = await api.attach(run, {
       leftSec,
+      ...(values['runtime-blob'] ? { runtime: runtime.digest } : {}),
       ...(values['runner-url'] ? { url: values['runner-url'].replace(/\/+$/, '') } : {}),
     })
     const runner: Config.Runner = {
@@ -4239,7 +4245,7 @@ async function readE2b(
 
 async function openE2b(
   values: { chain?: string; 'sandbox-budget-usd'?: string; wallet?: string },
-  input: { run: string; template: string; timeoutSec: number },
+  input: { file: string; run: string; template: string; timeoutSec: number },
 ): Promise<{ at: number; handle: Sandbox.Handle }> {
   const budgetUsd = Number(values['sandbox-budget-usd'])
   if (!(Number.isFinite(budgetUsd) && budgetUsd > 0))
@@ -4271,6 +4277,19 @@ async function openE2b(
       template: input.template,
       timeoutSec: input.timeoutSec,
     })
+    const handle = created.handle as Sandbox.Handle & {
+      domain?: string
+      envdVersion?: string
+      token?: string
+    }
+    const answer: E2b.Created = {
+      sandboxID: handle.id,
+      ...(handle.domain ? { domain: handle.domain } : {}),
+      ...(handle.token ? { envdAccessToken: handle.token } : {}),
+      ...(handle.envdVersion ? { envdVersion: handle.envdVersion } : {}),
+    }
+    await Fs.writeFile(input.file, JSON.stringify(answer) + '\n', { flag: 'wx', mode: 0o600 })
+    await Fs.utimes(input.file, new Date(at), new Date(at))
     console.error(
       'sandbox ' +
         created.handle.id +
