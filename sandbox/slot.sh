@@ -10,6 +10,7 @@ disks=$cache/disks
 self=$(readlink -f "$0")
 agent_home=/var/lib/nanoeval-agent
 tools=/var/cache/nanoeval-verifier
+trusted='seen=" "; for path in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do [ -f "$path" ] || continue; real=$(readlink -f "$path") || exit 1; case $seen in *" $real "*) continue ;; esac; seen="$seen$real "; [ -z "$(tail -c 1 "$real")" ] || printf "\\n" >>"$real" || exit 1; cat /opt/nanoeval/ca.pem >>"$real" || exit 1; done'
 trust='CARGO_HTTP_CAINFO CURL_CA_BUNDLE GIT_SSL_CAINFO NODE_EXTRA_CA_CERTS PIP_CERT REQUESTS_CA_BUNDLE SSL_CERT_FILE'
 cgroups=/sys/fs/cgroup
 boot=/proc/sys/kernel/random/boot_id
@@ -661,6 +662,9 @@ cmd__up() {
     krun | ns)
       printf '%s\n' "$base" >"$dir/disk"
       boot "$dir" "$slot" "$backend" "$cpus" "$memory" "$network" "$storage" "$base"
+      if [ -f "$rt/trust" ] && [ ! -f "$dir/forked" ]; then
+        vm "$dir" exec --socket vm.sock --user 0 -- sh -c "$trusted" sh || die 'the slot cannot add the CA bundle of the machine to the system bundles of its image'
+      fi
       local forward
       if [ -f "$dir/archive" ] && [ "$network" = private ] && ! grep -qx verifier "$dir/offline" 2>/dev/null; then
         read -r forward _ <"$dir/archive"
