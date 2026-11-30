@@ -470,7 +470,7 @@ test('a task closes the network of its agent, of its verifier or of both', async
   await assert.rejects(Task.load(source(mode('apart'))), { name: 'Task.InvalidError' })
 })
 
-test('only krun slots on a private network run a task that closes its network', async () => {
+test('only krun and ns slots on a private network run a task that closes its network', async () => {
   const config = (backend: string, network: string) =>
     Config.parse({
       agents: [{ id: 'haiku', model: 'claude-haiku-4-5', provider: 'claude' }],
@@ -495,19 +495,16 @@ test('only krun slots on a private network run a task that closes its network', 
     manifest().replace('[verifier]\n', '[verifier]\nnetwork_mode = "no-network"\n'),
   )
   for (const task of [offline, judged]) {
-    Config.check(config('krun', 'private'), [Rows.row(task)])
-    assert.throws(() => Config.check(config('krun', 'host'), [Rows.row(task)]), {
-      message: /which only krun slots on a private network enforce/,
-      name: 'Config.UnsupportedError',
-    })
+    for (const backend of ['auto', 'krun', 'ns']) {
+      Config.check(config(backend, 'private'), [Rows.row(task)])
+      assert.throws(() => Config.check(config(backend, 'host'), [Rows.row(task)]), {
+        message: /which only krun and ns slots on a private network enforce/,
+        name: 'Config.UnsupportedError',
+      })
+    }
     assert.throws(() => Config.check(config('dir', 'host'), [Rows.row(task, 'dir')]), {
       name: 'Config.UnsupportedError',
     })
-    for (const backend of ['auto', 'ns'])
-      assert.throws(() => Config.check(config(backend, 'private'), [Rows.row(task)]), {
-        message: /which only krun slots on a private network enforce/,
-        name: 'Config.UnsupportedError',
-      })
   }
 })
 

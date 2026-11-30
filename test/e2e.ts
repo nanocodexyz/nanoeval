@@ -2302,10 +2302,10 @@ async function main(): Promise<void> {
     }
     const shortSec =
       Math.min(...imported.tasks.map((task) => Config.rowSec(config.limits, task))) - 1
-    if (closed && !(backend === 'krun' && network === 'private')) {
+    if (closed && (backend === 'dir' || network !== 'private')) {
       await assert.rejects(
         api.create(config),
-        /closes the network of its agent, which only krun slots on a private network enforce/,
+        /closes the network of its agent, which only krun and ns slots on a private network enforce/,
       )
       await pass()
       return

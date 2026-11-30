@@ -236,7 +236,7 @@ const usage = `nanoeval <command>
             With
             --backend auto, the default, each runner boots environment disks in microVMs
             (krun) where its machine has KVM and in namespaces (ns) where it has root. A task
-            that closes the network of its agent or verifier needs --backend krun. --task
+            that closes the network of its agent or verifier needs krun or ns slots. --task
             imports the directories into the eval named local first. --rerun makes a run of
             the attempts of RUN that did not pass, each pointing at the attempt it retries,
             on the same eval version and agents and with the same attempt numbers. --failed

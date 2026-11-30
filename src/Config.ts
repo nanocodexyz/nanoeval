@@ -986,13 +986,13 @@ export function check(config: Config, tasks: readonly Eval.Task[]): void {
     const offline = Eval.offline(task)
     if (
       offline.length &&
-      !(config.sandbox.backend === 'krun' && config.sandbox.network === 'private')
+      (config.sandbox.backend === 'dir' || config.sandbox.network !== 'private')
     )
       throw new UnsupportedError(
         task.name +
           ' closes the network of its ' +
           offline.join(' and its ') +
-          ', which only krun slots on a private network enforce',
+          ', which only krun and ns slots on a private network enforce',
       )
     if (task.environment.kind !== wanted)
       fail(

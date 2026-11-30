@@ -141,10 +141,11 @@ hosts() {
 }
 
 reach() {
-  local dir=$1 phase=$2
+  local dir=$1 phase=$2 state=up
   [ -f "$dir/forwards" ] || return 0
   printf '%s\n' "$phase" >"$dir/phase"
   if grep -qx "$phase" "$dir/offline" 2>/dev/null; then
+    state=down
     rm -f "$dir/net/open"
     : >"$dir/allow.tmp"
   else
@@ -152,6 +153,7 @@ reach() {
     cp "$dir/forwards" "$dir/allow.tmp"
   fi
   mv "$dir/allow.tmp" "$dir/allow"
+  if [ -s "$dir/link" ]; then ip link set "$(cat "$dir/link")" "$state"; fi
 }
 
 relay() {
@@ -625,7 +627,7 @@ halt() {
   stop_process "$dir" vm.pid
   stop_process "$dir" use.pid
   if [ -s "$dir/cgroup" ]; then empty "$(cat "$dir/cgroup")"; fi
-  rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
+  rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
 }
 
 cmd__up() {
@@ -647,7 +649,7 @@ cmd__up() {
     *) die "the $backend backend has no $network network" ;;
   esac
   if [ "$network" = private ] && [ "$(cat "$home/network" 2>/dev/null)" != private ]; then die 'the sandbox was not set up for the private network'; fi
-  if [ -s "$dir/offline" ] && [ "$backend-$network" != krun-private ]; then die "a $backend slot on the $network network cannot close its network"; fi
+  if [ -s "$dir/offline" ] && [ "$network" != private ]; then die "a $backend slot on the $network network cannot close its network"; fi
   printf '%s\n' "$network" >"$dir/network"
   case $backend in
     dir)
@@ -721,7 +723,8 @@ namespace() {
   third=$((index * 4 / 256))
   fourth=$((index * 4 % 256))
   ip address add "$subnet.$third.$((fourth + 1))/30" dev "nev$index"
-  ip link set "nev$index" up
+  printf 'nev%s\n' "$index" >"$dir/link"
+  if ! grep -qx "$(cat "$dir/phase" 2>/dev/null)" "$dir/offline" 2>/dev/null; then ip link set "nev$index" up; fi
   printf '%s %s\n' "$subnet.$third.$((fourth + 2))/30" "$subnet.$third.$((fourth + 1))" >"$dir/address.tmp"
   mv "$dir/address.tmp" "$dir/address"
 }

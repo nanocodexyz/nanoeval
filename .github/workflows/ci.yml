@@ -828,6 +828,11 @@ jobs:
         env:
           NANOEVAL_E2E_BACKEND: ns
           NANOEVAL_E2E_SCENARIO: network
+      - name: End to end, ns slots, closed networks, skipped where the test is not root and no guest can boot
+        run: npm run e2e
+        env:
+          NANOEVAL_E2E_BACKEND: ns
+          NANOEVAL_E2E_SCENARIO: closed
       - name: End to end, ns slots, an agent that branches into three sessions on forked slots, skipped where the test is not root and no guest can boot
         run: npm run e2e
         env:
