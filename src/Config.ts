@@ -994,6 +994,13 @@ export function check(config: Config, tasks: readonly Eval.Task[]): void {
           offline.join(' and its ') +
           ', which only krun and ns slots on a private network enforce',
       )
+    if (
+      task.compose &&
+      (!['auto', 'ns'].includes(config.sandbox.backend) || config.sandbox.network !== 'private')
+    )
+      throw new UnsupportedError(
+        task.name + ' has Compose services, which run on ns slots on a private network',
+      )
     if (task.environment.kind !== wanted)
       fail(
         task.name +

@@ -1821,6 +1821,7 @@ async function main(): Promise<void> {
     const cached = scenario === 'cache'
     const relayed = scenario === 'relayed'
     const closed = scenario === 'closed' || relayed
+    const composed = scenario === 'compose'
     const isolated = scenario === 'network'
     const judged = scenario === 'judge'
     const unsound = scenario === 'unsound'
@@ -1829,7 +1830,7 @@ async function main(): Promise<void> {
     if (
       scenario !== 'tasks' &&
       model !== 'scripted' &&
-      !((judged || underAgent || unsound || warm) && model === 'oracle') &&
+      !((composed || judged || underAgent || unsound || warm) && model === 'oracle') &&
       !(underAgent && installed) &&
       !(
         installed &&
@@ -1916,19 +1917,21 @@ async function main(): Promise<void> {
                     ? ['closed-agent', 'closed-network', 'closed-verifier'].map((name) =>
                         Path.join('test/fixtures', name),
                       )
-                    : cached
-                      ? [Path.join('test/fixtures', 'cached-verifier')]
-                      : slotGone
-                        ? [
-                            Path.join(
-                              'test/fixtures',
-                              underAgent ? 'slow-solution' : 'slow-verifier',
-                            ),
-                          ]
-                        : [
-                            ...taskNames.map((name) => Path.join('tasks', name)),
-                            ...(unsound ? [Path.join('test/fixtures', 'stale-solution')] : []),
-                          ]
+                    : composed
+                      ? [Path.join('test/fixtures', 'compose-services')]
+                      : cached
+                        ? [Path.join('test/fixtures', 'cached-verifier')]
+                        : slotGone
+                          ? [
+                              Path.join(
+                                'test/fixtures',
+                                underAgent ? 'slow-solution' : 'slow-verifier',
+                              ),
+                            ]
+                          : [
+                              ...taskNames.map((name) => Path.join('tasks', name)),
+                              ...(unsound ? [Path.join('test/fixtures', 'stale-solution')] : []),
+                            ]
     const agents: Config.Agent[] =
       model === 'oracle'
         ? [oracle]
@@ -2302,6 +2305,14 @@ async function main(): Promise<void> {
     }
     const shortSec =
       Math.min(...imported.tasks.map((task) => Config.rowSec(config.limits, task))) - 1
+    if (composed && backend !== 'ns') {
+      await assert.rejects(
+        api.create(config),
+        /has Compose services, which run on ns slots on a private network/,
+      )
+      await pass()
+      return
+    }
     if (closed && (backend === 'dir' || network !== 'private')) {
       await assert.rejects(
         api.create(config),

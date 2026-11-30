@@ -1,3 +1,4 @@
+import * as Compose from './Compose.ts'
 import * as Bytes from './internal/Bytes.ts'
 import type * as Sql from './Sql.ts'
 
@@ -28,15 +29,18 @@ export type Environment = Disk | { files: Blob; kind: 'dir' }
 export type Resources = { cpus: number; memoryMb: number; storageMb: number }
 
 export type Separate = {
-  artifacts: readonly { exclude: readonly string[]; source: string }[]
-  collect: readonly { command: string; timeoutSec: number }[]
+  artifacts: readonly { exclude: readonly string[]; service?: string; source: string }[]
+  collect: readonly { command: string; service?: string; timeoutSec: number }[]
   environment?: Disk
   resources: Resources
 }
 
+export type Service = Compose.Service<Disk>
+
 export type Task = {
   agent: { timeoutSec: number }
   checksum: string
+  compose?: Compose.Compose<Disk>
   description: string
   env: Record<string, string>
   environment: Environment
@@ -225,19 +229,110 @@ function separate(task: Task): Separate {
         throw new InvalidError(
           task.id + ' has an artifact that is not an absolute single-line path',
         )
-      return { exclude, source: artifact.source }
+      return { exclude, ...served(task, artifact.service), source: artifact.source }
     }),
     collect: value.collect.map((hook) => {
       if (typeof hook?.command !== 'string')
         throw new InvalidError(task.id + ' has a collect hook without a command')
       return {
         command: hook.command,
+        ...served(task, hook.service),
         timeoutSec: positive(hook.timeoutSec, 'verifier.separate.collect.timeoutSec'),
       }
     }),
     ...(own?.kind === 'disk' ? { environment: own } : {}),
     resources: limits,
   }
+}
+
+function served(task: Task, service: unknown): { service?: string } {
+  if (service === undefined) return {}
+  if (typeof service !== 'string' || !task.compose?.services.some((one) => one.name === service))
+    throw new InvalidError(
+      task.id + ' collects from a service that its Compose file does not declare',
+    )
+  return { service }
+}
+
+function compose(task: Task): Compose.Compose<Disk> {
+  const value = task.compose!
+  if (task.environment?.kind !== 'disk')
+    throw new InvalidError(task.id + ' has Compose services and no environment disk')
+  if (!Array.isArray(value.services) || !value.services.length || typeof value.main !== 'object')
+    throw new InvalidError(task.id + ' has a Compose file without services')
+  const conditions = ['completed', 'healthy', 'started']
+  const needs = (wanted: unknown, key: string): Record<string, Compose.Condition> => {
+    if (typeof wanted !== 'object' || wanted === null)
+      throw new InvalidError(task.id + ' has ' + key + ' that is not a table')
+    for (const condition of Object.values(wanted))
+      if (!conditions.includes(condition))
+        throw new InvalidError(task.id + ' has ' + key + ' with an unknown condition')
+    return { ...(wanted as Record<string, Compose.Condition>) }
+  }
+  const check = (value: Compose.Check | undefined, key: string) => {
+    if (value === undefined) return {}
+    if (
+      !Number.isSafeInteger(value.retries) ||
+      value.retries < 1 ||
+      ![value.intervalSec, value.startSec, value.timeoutSec].every(
+        (seconds) => Number.isFinite(seconds) && seconds >= 0,
+      )
+    )
+      throw new InvalidError(task.id + ' has ' + key + ' that is not a healthcheck')
+    return { check: { ...value, test: strings(value.test, key + '.test') } }
+  }
+  const optional = (words: unknown, key: string) =>
+    words === undefined ? undefined : strings(words, key)
+  const checked: Compose.Compose<Disk> = {
+    main: {
+      capabilities: strings(value.main.capabilities, 'compose.main.capabilities').map(
+        (capability) => {
+          if (capability !== 'SYS_PTRACE')
+            throw new InvalidError(task.id + ' adds a capability other than SYS_PTRACE')
+          return capability
+        },
+      ),
+      ...check(value.main.check, 'compose.main.check'),
+      needs: needs(value.main.needs, 'compose.main.needs'),
+    },
+    services: value.services.map((service) => {
+      if (
+        typeof service?.name !== 'string' ||
+        !/^[a-z0-9][a-z0-9_.-]*$/.test(service.name) ||
+        service.name === 'main'
+      )
+        throw new InvalidError(task.id + ' has a Compose service without a name')
+      const at = 'compose.' + service.name
+      const image = environment(service.image)
+      if (image.kind !== 'disk') throw new InvalidError(task.id + ' has a service without a disk')
+      const command = optional(service.command, at + '.command')
+      const entrypoint = optional(service.entrypoint, at + '.entrypoint')
+      if (
+        (service.user !== undefined && typeof service.user !== 'string') ||
+        (service.workdir !== undefined && typeof service.workdir !== 'string')
+      )
+        throw new InvalidError(
+          task.id + ' has ' + at + ' with a user or directory that is not text',
+        )
+      return {
+        ...check(service.check, at + '.check'),
+        ...(command ? { command } : {}),
+        ...(entrypoint ? { entrypoint } : {}),
+        env: variables(service.env ?? {}, at + '.env'),
+        image,
+        name: service.name,
+        needs: needs(service.needs, at + '.needs'),
+        ...(service.user === undefined ? {} : { user: service.user }),
+        ...(service.workdir === undefined ? {} : { workdir: service.workdir }),
+      }
+    }),
+  }
+  try {
+    Compose.order(checked)
+  } catch (error) {
+    throw new InvalidError(task.id + ': ' + (error as Error).message)
+  }
+  return checked
 }
 
 function environment(value: unknown): Environment {
@@ -298,6 +393,7 @@ export function parse(value: unknown): Task {
   return {
     agent: { timeoutSec: positive(task.agent?.timeoutSec, 'agent.timeoutSec') },
     checksum: task.checksum,
+    ...(task.compose ? { compose: compose(task) } : {}),
     description: typeof task.description === 'string' ? task.description : '',
     env: variables(task.env ?? {}, 'env'),
     environment: environment(task.environment),

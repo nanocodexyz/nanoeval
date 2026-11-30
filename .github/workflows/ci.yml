@@ -833,6 +833,13 @@ jobs:
         env:
           NANOEVAL_E2E_BACKEND: ns
           NANOEVAL_E2E_SCENARIO: closed
+      - name: End to end, ns slots, a task whose main waits for a healthy service and a seed, and whose separate verifier collects from the service, oracle, skipped where the test is not root and no guest can boot
+        run: npm run e2e
+        env:
+          NANOEVAL_E2E_BACKEND: ns
+          NANOEVAL_E2E_MODEL: oracle
+          NANOEVAL_E2E_SCENARIO: compose
+          NANOEVAL_E2E_ATTEMPTS: '1'
       - name: End to end, ns slots, an agent that branches into three sessions on forked slots, skipped where the test is not root and no guest can boot
         run: npm run e2e
         env:

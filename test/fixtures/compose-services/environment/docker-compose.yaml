@@ -1,0 +1,29 @@
+services:
+  main:
+    environment:
+      API_URL: http://api:8080
+    depends_on:
+      api:
+        condition: service_healthy
+      seed:
+        condition: service_completed_successfully
+  api:
+    image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+    command:
+      [
+        'sh',
+        '-c',
+        'mkdir -p /www /shared && echo pong > /www/ping && exec httpd -f -p 8080 -h /www',
+      ]
+    expose: ['8080']
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/ping']
+      interval: 1s
+      timeout: 5s
+      retries: 30
+  seed:
+    image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ['sh', '-c', 'test "$$(wget -q -O - http://api:8080/ping)" = pong']

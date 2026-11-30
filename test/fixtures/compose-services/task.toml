@@ -1,0 +1,28 @@
+schema_version = "1.2"
+artifacts = [{ source = "/shared/seen", service = "api" }, "/app/answer"]
+
+[task]
+name = "fixtures/compose-services"
+description = "A fixture whose main waits for a healthy service and a seed that completes, and whose verifier collects from the service."
+
+[agent]
+timeout_sec = 60.0
+
+[verifier]
+timeout_sec = 60.0
+environment_mode = "separate"
+
+[[verifier.collect]]
+service = "api"
+command = "wget -q -O /shared/seen http://127.0.0.1:8080/ping"
+timeout_sec = 10.0
+
+[verifier.environment]
+cpus = 1
+memory_mb = 256
+storage_mb = 128
+
+[environment]
+cpus = 1
+memory_mb = 256
+storage_mb = 128

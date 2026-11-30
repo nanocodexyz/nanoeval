@@ -5,6 +5,7 @@ import * as Path from 'node:path'
 import * as Admission from '../src/Admission.ts'
 import * as Bootstrap from '../src/Bootstrap.ts'
 import * as Branch from '../src/Branch.ts'
+import * as Compose from '../src/Compose.ts'
 import * as Config from '../src/Config.ts'
 import * as Eval from '../src/Eval.ts'
 import * as Installed from '../src/Installed.ts'
@@ -925,6 +926,68 @@ async function attend(
     return prefix
   }
 
+  const composed = async (
+    item: Work,
+    compose: Compose.Compose<Eval.Disk>,
+    main: Eval.Meta,
+  ): Promise<void> => {
+    const file = (name: string) => Path.join(home, 'slots', item.row.slot, 'compose', name)
+    const words = (argv: readonly string[]) => argv.map((word) => word + '\0').join('')
+    const describe = async (
+      name: string,
+      needs: Record<string, Compose.Condition>,
+      check: Compose.Check | undefined,
+    ) => {
+      await Fs.writeFile(
+        file(name + '.needs'),
+        Object.entries(needs)
+          .map(([other, condition]) => other + ' ' + condition + '\n')
+          .join(''),
+      )
+      if (!check) return
+      await Fs.writeFile(
+        file(name + '.check'),
+        [check.intervalSec, check.timeoutSec, check.retries, check.startSec].join(' ') + '\n',
+      )
+      await Fs.writeFile(file(name + '.test'), words(check.test))
+    }
+    await Fs.mkdir(file(''), { recursive: true })
+    const names = Compose.order(compose)
+    await Fs.writeFile(file('order'), names.join('\n') + '\n')
+    await Fs.writeFile(file('hosts'), names.map((name) => '127.0.0.1\t' + name + '\n').join(''))
+    await describe('main', compose.main.needs, compose.main.check)
+    if (compose.main.capabilities.length)
+      await Fs.writeFile(file('main.caps'), compose.main.capabilities.join('\n') + '\n')
+    if (main.entrypoint.length)
+      await Fs.writeFile(
+        file('main.argv'),
+        words([...main.entrypoint, 'sh', '-c', 'sleep infinity']),
+      )
+    for (const service of compose.services) {
+      const meta = service.image.meta
+      const argv = [
+        ...(service.entrypoint ?? meta.entrypoint),
+        ...(service.command ?? (service.entrypoint ? [] : meta.cmd)),
+      ]
+      if (!argv.length) throw new Error('the service ' + service.name + ' has no command to run')
+      const base = await timed(item, 'attempt.disk', () => ensureDisk(service.image, item.marks))
+      await describe(service.name, service.needs, service.check)
+      await Fs.writeFile(file(service.name + '.disk'), base + '\n')
+      await Fs.writeFile(file(service.name + '.argv'), words(argv))
+      await Fs.writeFile(
+        file(service.name + '.env'),
+        [...meta.env, ...Object.entries(service.env).map(([name, value]) => name + '=' + value)]
+          .map((line) => line + '\n')
+          .join(''),
+      )
+      await Fs.writeFile(file(service.name + '.user'), (service.user ?? meta.user) + '\n')
+      await Fs.writeFile(
+        file(service.name + '.workdir'),
+        (service.workdir ?? (meta.workdir || '/')) + '\n',
+      )
+    }
+  }
+
   const prefetch = (ahead: readonly Protocol.Ahead[] | undefined) => {
     if (ahead) serving.ahead = () => ahead.map((environment) => environment.disk.digest)
     if (config.disks !== 'keep' || config.freeDiskMb !== undefined) return
@@ -998,18 +1061,26 @@ async function attend(
       await Fs.writeFile(
         slots.separateFile(item.row.slot, 'artifacts'),
         separate.artifacts
-          .map((artifact) => [artifact.source, ...artifact.exclude].join('\t') + '\n')
+          .map(
+            (artifact) =>
+              [artifact.service ?? 'main', artifact.source, ...artifact.exclude].join('\t') + '\n',
+          )
           .join(''),
       )
       await Fs.writeFile(
         slots.separateFile(item.row.slot, 'hooks'),
         separate.collect
-          .map((hook, index) => Math.ceil(hook.timeoutSec) + ' hook.' + index + '\n')
+          .map(
+            (hook, index) =>
+              Math.ceil(hook.timeoutSec) + ' hook.' + index + ' ' + (hook.service ?? 'main') + '\n',
+          )
           .join(''),
       )
       for (const [index, hook] of separate.collect.entries())
         await Fs.writeFile(slots.separateFile(item.row.slot, 'hook.' + index), hook.command)
     }
+    if (task.compose && task.environment.kind === 'disk')
+      await composed(item, task.compose, task.environment.meta)
     if (config.verifierCache && task.environment.kind === 'disk' && !separate)
       await Fs.writeFile(
         slots.verifierCacheFile(item.row.slot),

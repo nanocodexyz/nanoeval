@@ -598,6 +598,7 @@ boot() {
     ln -sfn ctl "$dir/net"
     ln -sfn ctl/io "$dir/io"
     ln -sfn ctl/vm.sock "$dir/vm.sock"
+    if [ -f "$dir/compose/hosts" ]; then cp "$dir/compose/hosts" "$dir/ctl/hosts"; fi
     if [ "$network" = private ] && [ ! -f "$dir/relay.pid" ]; then relay "$dir" 8>&-; fi
     namespace "$dir" "$slot" "$base" "$network" "$vcpus" "$memory" 8>&-
   else
@@ -624,10 +625,140 @@ boot() {
 
 halt() {
   local dir=$1
+  compose_down "$dir"
   stop_process "$dir" vm.pid
   stop_process "$dir" use.pid
   if [ -s "$dir/cgroup" ]; then empty "$(cat "$dir/cgroup")"; fi
-  rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
+  rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/ns.pid" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
+}
+
+compose_down() {
+  local dir=$1 service
+  [ -d "$dir/compose" ] || return 0
+  reap "$dir/compose"
+  for service in "$dir"/services/*/; do
+    [ -d "$service" ] || continue
+    stop_process "$service" vm.pid
+    stop_process "$service" use.pid
+  done
+  rm -rf "$dir/services" "$dir"/compose/*.healthy "$dir"/compose/*.status
+}
+
+compose_at() {
+  if [ "$2" = main ]; then printf '%s\n' "$1"; else printf '%s\n' "$1/services/$2"; fi
+}
+
+compose_boot() {
+  local dir=$1 slot=$2 name=$3 storage=$4
+  local at=$dir/services/$name base cgroup='' options=(--mount --pid --ipc --uts --fork --kill-child)
+  base=$(cat "$dir/compose/$name.disk")
+  side=task
+  [ -f "$base.ext4" ] || die "the disk of the service $name is not in the cache"
+  side=machine
+  mkdir -p "$at/ctl/io"
+  chmod 700 "$at/ctl"
+  ln -sfn ctl/io "$at/io"
+  ln -sfn ctl/vm.sock "$at/vm.sock"
+  cp "$dir/compose/hosts" "$at/ctl/hosts"
+  cp "$dir/cpus.env" "$at/cpus.env"
+  cp "$dir/compose/$name.env" "$at/image.env"
+  cp "$dir/compose/$name.user" "$at/user"
+  cp "$dir/compose/$name.workdir" "$at/workdir"
+  format "$at/upper.ext4" "$storage"
+  (
+    flock 9
+    if ! mountpoint -q "$base.mnt"; then
+      mkdir -p "$base.mnt"
+      mount -o loop,ro,noload "$base.ext4" "$base.mnt"
+    fi
+  ) 9>"$disks/mounts.lock"
+  if [ -s "$dir/cgroup" ]; then
+    cgroup=$(cat "$dir/cgroup")
+    options+=(--cgroup)
+  fi
+  (
+    if [ -n "$cgroup" ]; then printf '%s\n' "$BASHPID" >"$cgroup/cgroup.procs"; fi
+    printf '1000\n' >/proc/self/oom_score_adj
+    cd "$at" && exec nsenter --target "$(cat "$dir/ns.pid")" --net -- unshare "${options[@]}" bash "$self" _ns "$slot/services/$name" "$base.mnt" joined
+  ) >"$at/vm.log" 2>&1 </dev/null 8>&- &
+  printf '%s\n' "$!" >"$at/vm.pid"
+  (cd "$at" && exec flock -s "$base.use" tail --pid="$(cat "$at/vm.pid")" -f /dev/null -s 0.01) >/dev/null 2>&1 </dev/null 8>&- &
+  printf '%s\n' "$!" >"$at/use.pid"
+  side=task
+  if ! vm "$at" ready --log vm.log --pid "$(cat "$at/vm.pid")" --socket vm.sock; then
+    printf 'the service %s did not come up\n' "$name" >&2
+    cat "$at/vm.log" >&2
+    exit 1
+  fi
+  if [ -f "$rt/trust" ]; then
+    vm "$at" exec --socket vm.sock --user 0 -- sh -c "$trusted" sh || die "the service $name cannot add the CA bundle of the machine to the system bundles of its image"
+  fi
+}
+
+compose_start() {
+  local dir=$1 name=$2 at argv=() options=()
+  at=$(compose_at "$dir" "$name")
+  mapfile -d '' -t argv <"$dir/compose/$name.argv"
+  mapfile -t options < <(guest_options "$at")
+  spawn "$dir/compose/$name.status" "$dir/compose/$name.log" bash -c 'cd "$1" && shift && exec "$@"' bash "$at" "$krun/nanoeval-krun" exec "${options[@]}" -- "${argv[@]}"
+}
+
+compose_ended() {
+  local dir=$1 name=$2 status
+  status=$(state "$dir/compose/$name.status")
+  [[ $status == exit:* ]] || return 1
+  printf 'the service %s ended with %s: %s\n' "$name" "$status" "$(tail -c 2000 "$dir/compose/$name.log")" >&2
+}
+
+compose_healthy() {
+  local dir=$1 name=$2 at began failures=0 interval retries start timeout test=() options=()
+  [ ! -f "$dir/compose/$name.healthy" ] || return 0
+  at=$(compose_at "$dir" "$name")
+  read -r interval timeout retries start <"$dir/compose/$name.check"
+  mapfile -d '' -t test <"$dir/compose/$name.test"
+  mapfile -t options < <(guest_options "$at")
+  began=$(date +%s.%N)
+  while :; do
+    if (cd "$at" && exec timeout -k 1 "$timeout" "$krun/nanoeval-krun" exec "${options[@]}" -- "${test[@]}") >"$dir/compose/$name.check.log" 2>&1 </dev/null; then
+      : >"$dir/compose/$name.healthy"
+      return 0
+    fi
+    if compose_ended "$dir" "$name"; then exit 1; fi
+    if awk -v began="$began" -v now="$(date +%s.%N)" -v start="$start" 'BEGIN { exit !(now - began >= start) }'; then failures=$((failures + 1)); fi
+    if [ "$failures" -ge "$retries" ]; then
+      printf 'the service %s is unhealthy after %s checks: %s\n' "$name" "$retries" "$(tail -c 2000 "$dir/compose/$name.check.log")" >&2
+      printf 'its output: %s\n' "$(tail -c 2000 "$dir/compose/$name.log" 2>/dev/null)" >&2
+      exit 1
+    fi
+    sleep "$interval"
+  done
+}
+
+compose_completed() {
+  local dir=$1 name=$2
+  until [[ $(state "$dir/compose/$name.status") == exit:* ]]; do sleep 0.1; done
+  [ "$(state "$dir/compose/$name.status")" = exit:0 ] && return 0
+  compose_ended "$dir" "$name"
+  exit 1
+}
+
+compose_up() {
+  local dir=$1 slot=$2 storage=$3 name need condition
+  [ -d "$dir/compose" ] || return 0
+  [ "$(cat "$dir/backend")" = ns ] && [ -s "$dir/ns.pid" ] || die 'the services of a Compose task run on ns slots on a private network'
+  while read -r -u 6 name; do
+    while read -r -u 7 need condition; do
+      case $condition in
+        healthy) compose_healthy "$dir" "$need" ;;
+        completed) compose_completed "$dir" "$need" ;;
+      esac
+    done 7<"$dir/compose/$name.needs"
+    if [ "$name" != main ]; then compose_boot "$dir" "$slot" "$name" "$storage"; fi
+    if [ -s "$dir/compose/$name.argv" ]; then compose_start "$dir" "$name"; fi
+  done 6<"$dir/compose/order"
+  while read -r -u 6 name; do
+    if [ -f "$dir/compose/$name.check" ]; then compose_healthy "$dir" "$name"; fi
+  done 6<"$dir/compose/order"
 }
 
 cmd__up() {
@@ -667,6 +798,7 @@ cmd__up() {
       if [ -f "$rt/trust" ] && [ ! -f "$dir/forked" ]; then
         vm "$dir" exec --socket vm.sock --user 0 -- sh -c "$trusted" sh || die 'the slot cannot add the CA bundle of the machine to the system bundles of its image'
       fi
+      compose_up "$dir" "$slot" "$storage"
       local forward
       if [ -f "$dir/archive" ] && [ "$network" = private ] && ! grep -qx verifier "$dir/offline" 2>/dev/null; then
         read -r forward _ <"$dir/archive"
@@ -720,6 +852,7 @@ namespace() {
     [ -e "/sys/class/net/nev$index" ] || die "the slot got no network link: $(cat "$dir/link.log")"
   done
   [ "$index" -lt "$links" ] || die "every one of the $links network links of ns slots is taken"
+  printf '%s\n' "$child" >"$dir/ns.pid"
   third=$((index * 4 / 256))
   fourth=$((index * 4 % 256))
   ip address add "$subnet.$third.$((fourth + 1))/30" dev "nev$index"
@@ -787,7 +920,9 @@ cmd__ns() {
   for forward; do arguments+=("forward=$forward"); done
   cd "$root"
   mount --move . /
-  exec env --default-signal setpriv --bounding-set "$capabilities" chroot . /opt/nanoeval/krun/boot/nanoeval-krun-guest ns "${arguments[@]}"
+  local bounding=$capabilities
+  if grep -qx SYS_PTRACE "$dir/compose/main.caps" 2>/dev/null; then bounding=$bounding,+sys_ptrace; fi
+  exec env --default-signal setpriv --bounding-set "$bounding" chroot . /opt/nanoeval/krun/boot/nanoeval-krun-guest ns "${arguments[@]}"
 }
 
 cmd_hand() {
@@ -955,11 +1090,11 @@ separate() {
       root=$dir/separate.root
       rm -rf "$root"
       mkdir -p "$root"
-      while read -r -u 7 each hook; do
+      while read -r -u 7 each hook _; do
         (cd "$workdir" && timeout -k 10 "$each" bash -c "$(cat "$dir/separate/$hook")") || true
       done 7<"$dir/separate/hooks"
       while IFS=$'\t' read -r -u 7 -a fields; do
-        carry "$workdir${fields[0]}" "$root${fields[0]}" "${fields[@]:1}"
+        carry "$workdir${fields[1]}" "$root${fields[1]}" "${fields[@]:2}"
       done 7<"$dir/separate/artifacts"
       chmod +x "$dir/task/tests/test.sh"
       if [ -f "$dir/verifier.env" ]; then
@@ -971,15 +1106,20 @@ separate() {
       local args=() base cpus memory storage
       mapfile -t args <"$dir/up.args"
       read -r cpus memory storage base <"$dir/separate/up"
-      mapfile -t options < <(guest_options "$dir")
-      while read -r -u 7 each hook; do
-        (cd "$dir" && timeout -k 10 "$each" "$krun/nanoeval-krun" exec "${options[@]}" -- bash -c "$(cat "$dir/separate/$hook")") || true
+      local at service shell
+      while read -r -u 7 each hook service; do
+        at=$(compose_at "$dir" "$service")
+        shell=bash
+        if [ "$service" != main ]; then shell=sh; fi
+        mapfile -t options < <(guest_options "$at")
+        (cd "$at" && timeout -k 10 "$each" "$krun/nanoeval-krun" exec "${options[@]}" -- "$shell" -c "$(cat "$dir/separate/$hook")") || true
       done 7<"$dir/separate/hooks"
       while IFS=$'\t' read -r -u 7 -a fields; do
         index=$((index + 1))
-        rm -rf "$dir/io/artifact" "$dir/io/artifact.$index"
-        if vm "$dir" copy-out --socket vm.sock "${fields[0]}" artifact; then carry "$dir/io/artifact" "$dir/io/artifact.$index" "${fields[@]:1}"; fi
-        rm -rf "$dir/io/artifact"
+        at=$(compose_at "$dir" "${fields[0]}")
+        rm -rf "$at/io/artifact" "$dir/io/artifact.$index"
+        if vm "$at" copy-out --socket vm.sock "${fields[1]}" artifact; then carry "$at/io/artifact" "$dir/io/artifact.$index" "${fields[@]:2}"; fi
+        rm -rf "$at/io/artifact"
       done 7<"$dir/separate/artifacts"
       halt "$dir"
       rm -f "$dir/env" "$dir/forked" "$dir/upper.ext4"
@@ -989,7 +1129,7 @@ separate() {
       index=0
       while IFS=$'\t' read -r -u 7 -a fields; do
         index=$((index + 1))
-        source=${fields[0]}
+        source=${fields[1]}
         if [ -d "$dir/io/artifact.$index" ]; then
           vm "$dir" exec "${options[@]}" --user 0 -- sh -c 'rm -rf "$1" && mkdir -p "$1"' sh "$source"
           vm "$dir" copy-in --socket vm.sock "artifact.$index" "$source"
@@ -1117,6 +1257,7 @@ cmd_down() {
   if [ -f "$dir/disk" ]; then disk=$(cat "$dir/disk"); fi
   stop_hand "$slot"
   reap "$dir"
+  compose_down "$dir"
   stop_process "$dir" vm.pid
   stop_process "$dir" use.pid
   stop_process "$dir" relay.pid

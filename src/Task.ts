@@ -1,4 +1,5 @@
 import * as Toml from 'smol-toml'
+import * as Compose from './Compose.ts'
 import * as Bytes from './internal/Bytes.ts'
 
 export class InvalidError extends Error {
@@ -12,6 +13,7 @@ export class UnsupportedError extends Error {
 export type Task = {
   agent: { timeoutSec: number }
   checksum: string
+  compose?: Compose.Compose<string>
   description: string
   environment: {
     allowInternet: boolean
@@ -39,8 +41,8 @@ export type Task = {
 }
 
 export type Separate = {
-  artifacts: readonly { exclude: readonly string[]; source: string }[]
-  collect: readonly { command: string; timeoutSec: number }[]
+  artifacts: readonly { exclude: readonly string[]; service?: string; source: string }[]
+  collect: readonly { command: string; service?: string; timeoutSec: number }[]
   cpus: number
   dockerImage?: string
   memoryMb: number
@@ -59,7 +61,6 @@ export const collectTimeoutSec = 60
 export const finalMessagePath = 'solution/final_message.txt'
 export const verifierInputs = 'tests/.nanoeval'
 
-const compose = ['environment/docker-compose.yaml', 'environment/docker-compose.yml']
 const packageDirectories = ['environment', 'solution', 'steps', 'tests']
 const packageFiles = ['instruction.md', 'README.md', 'task.toml']
 const shippedDirectories = ['environment/', 'tests/']
@@ -95,8 +96,8 @@ export async function load(source: Source, options: load.Options = {}): Promise<
   const finalMessage = flag(extension, 'final_message')
   const judge = flag(extension, 'judge')
 
-  if (compose.some((path) => path in source.files))
-    throw new UnsupportedError('tasks with a Compose file are not supported')
+  const composed = Compose.files.find((path) => path in source.files)
+  const compose = composed === undefined ? undefined : services(source, composed)
   if (number(environment, 'gpus', 0) > 0) throw new UnsupportedError('GPU tasks are not supported')
   const own = verifier['environment'] === undefined ? undefined : table(verifier, 'environment')
   const mode = verifier['environment_mode'] ?? (own ? 'separate' : 'shared')
@@ -106,7 +107,14 @@ export async function load(source: Source, options: load.Options = {}): Promise<
     throw new InvalidError('a shared verifier has no [verifier.environment]')
   const separate =
     mode === 'separate'
-      ? separateVerifier(source, { environment, finalMessage, judge, own: own ?? environment, raw })
+      ? separateVerifier(source, {
+          environment,
+          finalMessage,
+          judge,
+          own: own ?? environment,
+          raw,
+          services: (compose?.services ?? []).map((service) => service.name),
+        })
       : undefined
   const baseline = internet(environment, 'environment') ?? environment['allow_internet'] !== false
   const agentInternet = internet(agent, 'agent') ?? baseline
@@ -123,6 +131,13 @@ export async function load(source: Source, options: load.Options = {}): Promise<
   if (image === undefined && !source.files['environment/Dockerfile'])
     throw new InvalidError(
       'the task has neither environment.docker_image nor environment/Dockerfile',
+    )
+  if (compose?.image !== undefined && compose.image !== image)
+    throw new UnsupportedError(
+      'the main service of the Compose file names the image ' +
+        compose.image +
+        ', and environment.docker_image is ' +
+        String(image),
     )
 
   if (options.solution && !source.files['solution/solve.sh'])
@@ -142,6 +157,7 @@ export async function load(source: Source, options: load.Options = {}): Promise<
   return {
     agent: { timeoutSec: positive(agent, 'timeout_sec') },
     checksum: 'sha256:' + (await checksum(source.files)),
+    ...(compose ? { compose: { main: compose.main, services: compose.services } } : {}),
     description: typeof task['description'] === 'string' ? task['description'] : '',
     environment: {
       allowInternet: agentInternet,
@@ -150,7 +166,7 @@ export async function load(source: Source, options: load.Options = {}): Promise<
         : { buildTimeoutSec: positive(environment, 'build_timeout_sec') }),
       cpus: positive(environment, 'cpus'),
       ...(image === undefined ? {} : { dockerImage: image }),
-      env: strings(environment, 'env'),
+      env: { ...compose?.env, ...strings(environment, 'env') },
       memoryMb: positive(environment, 'memory_mb'),
       storageMb: positive(environment, 'storage_mb'),
     },
@@ -238,6 +254,7 @@ function separateVerifier(
     judge: true | undefined
     own: Record<string, unknown>
     raw: Record<string, unknown>
+    services: readonly string[]
   },
 ): Separate {
   const { environment, own, raw } = options
@@ -247,8 +264,8 @@ function separateVerifier(
       'a verifier in an environment of its own takes no final message and no judge',
     )
   if (verifier['user'] !== undefined) throw new UnsupportedError('verifier.user is not supported')
-  if (compose.some((path) => path.replace('environment/', 'tests/') in source.files))
-    throw new UnsupportedError('tasks with a Compose file are not supported')
+  if (Compose.files.some((path) => path.replace('environment/', 'tests/') in source.files))
+    throw new UnsupportedError('a verifier with a Compose file of its own is not supported')
   if (number(own, 'gpus', 0) > 0) throw new UnsupportedError('GPU tasks are not supported')
   const image = own['docker_image']
   if (image !== undefined && (typeof image !== 'string' || !image))
@@ -276,32 +293,27 @@ function separateVerifier(
       throw new InvalidError('an artifact source and its excludes are single-line strings')
     if (artifact.source.split('/').includes('..'))
       throw new InvalidError('an artifact source has no .. segment')
-    if (!['main', undefined].includes(artifact.service))
-      throw new UnsupportedError(
-        'an artifact of the service ' +
-          String(artifact.service) +
-          ' needs Compose, which is not supported',
-      )
+    const service = served(artifact.service, options.services, 'an artifact')
     if (!artifact.source.startsWith('/'))
       throw new UnsupportedError('an artifact source that is not an absolute path is not supported')
     const path = artifact.source.replace(/\/+$/, '') || '/'
-    if (path === artifactsPath) continue
-    artifacts.push({ exclude: exclude as string[], source: path })
+    if (path === artifactsPath && service === undefined) continue
+    artifacts.push({
+      exclude: exclude as string[],
+      ...(service === undefined ? {} : { service }),
+      source: path,
+    })
   }
   const collect = list(verifier['collect'], 'verifier.collect').map((entry) => {
     const hook = entry as Record<string, unknown>
     if (typeof hook !== 'object' || hook === null || typeof hook['command'] !== 'string')
       throw new InvalidError('a verifier.collect hook has a command')
-    if (!['main', undefined].includes(hook['service'] as string))
-      throw new UnsupportedError(
-        'a collect hook of the service ' +
-          String(hook['service']) +
-          ' needs Compose, which is not supported',
-      )
+    const service = served(hook['service'], options.services, 'a collect hook')
     if (hook['user'] !== undefined)
       throw new UnsupportedError('a collect hook with a user is not supported')
     return {
       command: hook['command'],
+      ...(service === undefined ? {} : { service }),
       timeoutSec:
         hook['timeout_sec'] === undefined ? collectTimeoutSec : positive(hook, 'timeout_sec'),
     }
@@ -317,6 +329,29 @@ function separateVerifier(
 }
 
 type Artifact = { exclude?: unknown; service?: string; source: string }
+
+function served(value: unknown, services: readonly string[], what: string): string | undefined {
+  if (value === undefined || value === 'main') return undefined
+  if (typeof value === 'string' && services.includes(value)) return value
+  throw new (services.length ? InvalidError : UnsupportedError)(
+    what +
+      ' of the service ' +
+      String(value) +
+      (services.length
+        ? ' names no service of the Compose file'
+        : ' needs a Compose file that declares it'),
+  )
+}
+
+function services(source: Source, file: string): Compose.Loaded {
+  try {
+    return Compose.load(Bytes.toText(source.files[file]!), file)
+  } catch (error) {
+    if (error instanceof Compose.UnsupportedError) throw new UnsupportedError(error.message)
+    if (error instanceof Compose.InvalidError) throw new InvalidError(error.message)
+    throw error
+  }
+}
 
 function plain(text: string): boolean {
   return text !== '' && !/[\t\r\n]/.test(text)

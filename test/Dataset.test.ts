@@ -572,7 +572,9 @@ test('a dataset is imported as eval rows with its files kept apart in a blob sto
   const compose: Dataset.Case = {
     files: {
       ...first!.files,
-      'environment/docker-compose.yaml': Bytes.fromText('services: {}\n'),
+      'environment/docker-compose.yaml': Bytes.fromText(
+        'services:\n  api:\n    image: suite/api@sha256:' + 'a'.repeat(64) + '\n',
+      ),
     },
     id: 'compose',
   }

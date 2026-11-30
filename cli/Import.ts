@@ -187,6 +187,11 @@ export async function normalize(
   }
   const separate = task.verifier.separate
   let own: Eval.Disk | undefined
+  let compose: Eval.Task['compose']
+  if (task.compose && options.format !== 'disk')
+    throw new Task.UnsupportedError(
+      'a task with Compose services runs on ns slots, and --backend dir keeps no disks',
+    )
   if (options.format === 'disk') {
     const converted = await convert(
       item,
@@ -217,6 +222,22 @@ export async function normalize(
       reused &&= verifier.reused
       uploadMs += verifier.uploadMs
     }
+    if (task.compose) {
+      const services: Eval.Service[] = []
+      for (const service of task.compose.services) {
+        const converted = await convert(
+          item,
+          { directory: 'environment', image: service.image, storageMb: task.environment.storageMb },
+          options,
+        )
+        services.push({ ...service, image: converted.environment })
+        convertMs += converted.convertMs
+        packMs += converted.packMs
+        reused &&= converted.reused
+        uploadMs += converted.uploadMs
+      }
+      compose = { main: task.compose.main, services }
+    }
   } else {
     environment = {
       files: await upload(archive(item, 'environment', ['environment/Dockerfile'])),
@@ -228,6 +249,7 @@ export async function normalize(
     task: {
       agent: task.agent,
       checksum: task.checksum,
+      ...(compose ? { compose } : {}),
       description: task.description,
       env: task.environment.env,
       environment,
@@ -286,7 +308,8 @@ export async function normalize(
       packMs,
       packedBytes:
         (environment.kind === 'disk' ? environment.disk.bytes : environment.files.bytes) +
-        (own?.disk.bytes ?? 0),
+        (own?.disk.bytes ?? 0) +
+        (compose?.services ?? []).reduce((sum, service) => sum + service.image.disk.bytes, 0),
       reused,
       uploadMs,
     },

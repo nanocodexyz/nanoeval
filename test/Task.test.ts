@@ -143,7 +143,7 @@ test('invalid and unsupported tasks are refused by name', async () => {
   await assert.rejects(Task.load(source(manifest('gpus = 1\n'))), Task.UnsupportedError)
   await assert.rejects(
     Task.load(source(manifest(), { 'environment/docker-compose.yaml': 'services: {}\n' })),
-    Task.UnsupportedError,
+    Task.InvalidError,
   )
   const converted = manifest().replace(
     '[agent]',
@@ -377,13 +377,13 @@ test('a task whose verifier runs in an environment of its own names what that en
       own('', 'artifacts = [{ source = "/shared/snapshot.json", service = "api" }]\n'),
       files,
       'Task.UnsupportedError',
-      /service api needs Compose/,
+      /service api needs a Compose file that declares it/,
     ],
     [
       own('[[verifier.collect]]\ncommand = "dump"\nservice = "db"\n'),
       files,
       'Task.UnsupportedError',
-      /service db needs Compose/,
+      /service db needs a Compose file that declares it/,
     ],
     [
       own(),
