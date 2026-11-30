@@ -19,8 +19,10 @@ export const binaries = ['nanoeval-krun', 'nanoeval-krun-guest', 'nanoeval-net']
 
 const repository = Path.resolve(import.meta.dirname, '..')
 const banner =
+  "import { createRequire as nanoevalRequire } from 'node:module'\n" +
   "import { dirname as nanoevalDirname } from 'node:path'\n" +
   "import { fileURLToPath as nanoevalPath } from 'node:url'\n" +
+  'const require = nanoevalRequire(import.meta.url)\n' +
   'const nanoevalDirectory = nanoevalDirname(nanoevalPath(import.meta.url))\n'
 
 function run(command: readonly [program: string, ...rest: string[]], cwd: string): Promise<string> {

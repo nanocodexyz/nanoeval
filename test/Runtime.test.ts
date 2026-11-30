@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import * as Fs from 'node:fs/promises'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
 import { test } from 'node:test'
 import * as Runtime from '../cli/Runtime.ts'
 
@@ -17,4 +21,17 @@ test('glibc versions are ordered by their numbers, not their text', () => {
   assert.ok(Runtime.newer('2.4', '2.35') < 0)
   assert.ok(Runtime.newer('2.2.5', '2.2') > 0)
   assert.equal(Runtime.newer('2.35', '2.35'), 0)
+})
+
+test('the bundled runner starts under Node with the CommonJS of its dependencies', async () => {
+  const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'nanoeval-bundle-'))
+  try {
+    const file = Path.join(directory, 'runner.mjs')
+    await Runtime.bundle(file)
+    const ran = spawnSync(process.execPath, [file], { encoding: 'utf8' })
+    assert.doesNotMatch(ran.stderr, /Dynamic require/)
+    assert.match(ran.stderr + ran.stdout, /usage: runner --config FILE/)
+  } finally {
+    await Fs.rm(directory, { force: true, recursive: true })
+  }
 })
