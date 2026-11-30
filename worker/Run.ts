@@ -75,6 +75,7 @@ type RunnerRow = {
   sandbox: number | null
   seen_at: number
   state: 'left' | 'lost' | 'ready' | 'refused' | 'starting'
+  url: string | null
 }
 
 type KeyRead = Gateway.KeyUsage & { at: number }
@@ -299,6 +300,7 @@ export class Run extends DurableObject<Env> {
       ['model_requests', 'wait', 'INTEGER'],
       ['runners', 'drained', 'TEXT'],
       ['runners', 'ends_at', 'INTEGER'],
+      ['runners', 'url', 'TEXT'],
     ]
     for (const [table, column, type] of added)
       if (!this.sql.all('PRAGMA table_info(' + table + ')').some((row) => row['name'] === column))
@@ -2254,7 +2256,7 @@ export class Run extends DurableObject<Env> {
       runner,
       ...(config.sandbox.slots === undefined ? {} : { slots: config.sandbox.slots }),
       token: meta.runnerToken,
-      url: meta.publicUrl,
+      url: this.address(runner),
       ...(config.sandbox.packageArchive ? { packageArchive: true as const } : {}),
       ...(config.sandbox.verifierCache ? { verifierCache: true as const } : {}),
     }
@@ -2266,6 +2268,11 @@ export class Run extends DurableObject<Env> {
       ? (JSON.parse(record.capabilities) as Sandbox.Capabilities).backend
       : undefined
     return chosen && chosen !== 'none' ? chosen : this.config().sandbox.backend
+  }
+
+  private address(runner: number | null): string {
+    const record = runner === null ? undefined : this.runners().find((row) => row.id === runner)
+    return record?.url ?? this.meta()!.publicUrl
   }
 
   private register(sandbox: number | null): number {
@@ -2284,9 +2291,16 @@ export class Run extends DurableObject<Env> {
     const left = body?.leftSec
     if (left !== undefined && !(typeof left === 'number' && Number.isFinite(left) && left > 0))
       throw new Refusal(400, 'leftSec is the seconds the machine of the runner still lives')
+    const url = body?.url
+    if (url !== undefined && !(typeof url === 'string' && /^https?:\/\/[^/]+$/.test(url)))
+      throw new Refusal(
+        400,
+        'url is the origin, http or https, at which the runner reaches the run',
+      )
     const runner = this.register(null)
     if (left !== undefined)
       this.update('runners', runner, { ends_at: Date.now() + Math.floor(left * 1000) })
+    if (url !== undefined) this.update('runners', runner, { url })
     return this.runnerConfig(runner)
   }
 
@@ -3215,7 +3229,7 @@ export class Run extends DurableObject<Env> {
     const meta = this.meta()!
     return {
       token: await this.modelToken(row),
-      url: meta.publicUrl + '/v1/runs/' + meta.id + '/model/' + row.id,
+      url: this.address(row.runner) + '/v1/runs/' + meta.id + '/model/' + row.id,
     }
   }
 
@@ -3240,7 +3254,7 @@ export class Run extends DurableObject<Env> {
       name: Protocol.handName,
       token,
       url:
-        this.meta()!.publicUrl.replace(/^http/, 'ws') +
+        this.address(row.runner).replace(/^http/, 'ws') +
         '/sessions/' +
         encodeURIComponent(session) +
         '/hands',

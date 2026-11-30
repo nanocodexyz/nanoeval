@@ -127,7 +127,13 @@ export async function build(options: build.Options): Promise<Eval.Blob & { file:
   } else await tools(Path.join(staging, Bootstrap.files.tools))
   await bundle(Path.join(staging, Bootstrap.files.runner))
   await Fs.copyFile(Path.join(repository, 'sandbox', 'slot.sh'), Path.join(staging, 'slot.sh'))
-  await hand(Path.join(staging, Bootstrap.files.hand), options.cache)
+  if (options.hand)
+    await Fs.copyFile(
+      options.hand,
+      Path.join(staging, Bootstrap.files.hand),
+      Fs.constants.COPYFILE_EXCL,
+    )
+  else await hand(Path.join(staging, Bootstrap.files.hand), options.cache)
   await run(
     [
       'bash',
@@ -146,6 +152,7 @@ export async function build(options: build.Options): Promise<Eval.Blob & { file:
 export declare namespace build {
   type Options = {
     cache: string
+    hand?: string
     out: string
     tools?: string
   }

@@ -64,7 +64,7 @@ export type ClaimResponse = {
   rows: Claimed[]
 }
 
-export type Attach = { leftSec?: number }
+export type Attach = { leftSec?: number; url?: string }
 
 export type Heartbeat = { held: readonly Held[]; report: Report; runner: number }
 

@@ -2469,6 +2469,7 @@ async function main(
       'fail-on': { multiple: true, type: 'string' },
       failed: { default: false, type: 'boolean' },
       'free-disk-mb': { type: 'string' },
+      hand: { type: 'string' },
       'hand-profile': { default: 'release', type: 'string' },
       home: { type: 'string' },
       host: { default: '127.0.0.1', type: 'string' },
@@ -2498,6 +2499,7 @@ async function main(
       'no-deadline': { default: false, type: 'boolean' },
       only: { multiple: true, type: 'string' },
       'only-file': { multiple: true, type: 'string' },
+      open: { type: 'string' },
       'opened-at': { type: 'string' },
       oracle: { default: false, type: 'boolean' },
       out: { type: 'string' },
@@ -2522,6 +2524,7 @@ async function main(
       root: { type: 'string' },
       run: { type: 'string' },
       runtime: { default: false, type: 'boolean' },
+      'runner-url': { type: 'string' },
       'runtime-blob': { type: 'string' },
       'sandbox-budget-usd': { default: '0', type: 'string' },
       'sandbox-lease-sec': { type: 'string' },
@@ -3113,11 +3116,15 @@ async function main(
               token: required(values.token, 'token'),
               url: required(values.url, 'url'),
             }),
-            { cache, out },
+            { cache, out, ...(values.hand ? { hand: Path.resolve(values.hand) } : {}) },
           )),
           file: out,
         }
-      : await Runtime.build({ cache, out })
+      : await Runtime.build({
+          cache,
+          out,
+          ...(values.hand ? { hand: Path.resolve(values.hand) } : {}),
+        })
     console.log(built.file + ': sha256 ' + built.digest + ', ' + built.bytes + ' bytes')
     return
   }
@@ -3489,15 +3496,13 @@ async function main(
 
   if (command === 'sandbox') {
     const run = required(values.run, 'run')
-    const created = JSON.parse(
-      await Fs.readFile(required(values.e2b, 'e2b'), 'utf8'),
-    ) as E2b.Created
-    const runtime = (await api.config(run)).sandbox.runtime
+    const runtime = values['runtime-blob']
+      ? await api.blob(values['runtime-blob'])
+      : (await api.config(run)).sandbox.runtime
     if (!runtime)
       throw new Error(
-        'the run was created without --runtime: a sandbox without this checkout cannot start its runner',
+        'the run was created without --runtime: name a runner archive with --runtime-blob, which nanoeval runtime --publish prints, or a sandbox without this checkout cannot start its runner',
       )
-    const file = required(values.e2b, 'e2b')
     const timeoutSec = seconds(
       required(values['sandbox-timeout-sec'], 'sandbox-timeout-sec'),
       'sandbox-timeout-sec',
@@ -3508,28 +3513,30 @@ async function main(
           E2b.maxTimeoutSec +
           ' s: --sandbox-timeout-sec is the timeout the sandbox was opened with',
       )
-    const openedAt = values['opened-at']
-      ? Date.parse(values['opened-at'])
-      : (await Fs.stat(file)).mtimeMs
-    if (!Number.isFinite(openedAt))
-      throw new Error('--opened-at is a time such as 2026-11-12T04:30:00Z')
-    const leftSec = Math.floor((openedAt + timeoutSec * 1000 - Date.now()) / 1000)
+    const opened = values.open
+      ? await openE2b(values, { run, template: values.open, timeoutSec })
+      : await readE2b(required(values.e2b, 'e2b'), values['opened-at'])
+    const leftSec = Math.floor((opened.at + timeoutSec * 1000 - Date.now()) / 1000)
     if (leftSec <= 0)
       throw new Error(
         'the sandbox was opened at ' +
-          new Date(openedAt).toISOString() +
+          new Date(opened.at).toISOString() +
           ' for ' +
           timeoutSec +
           ' s and has ended',
       )
-    const handle = E2b.handle(created)
+    const handle = opened.handle
     const sandbox = E2b.connect(handle)
-    const answered = await api.attach(run, { leftSec })
+    const answered = await api.attach(run, {
+      leftSec,
+      ...(values['runner-url'] ? { url: values['runner-url'].replace(/\/+$/, '') } : {}),
+    })
     const runner: Config.Runner = {
       ...answered,
       ...(values.backend ? { backend } : {}),
       ...(values['free-disk-mb'] ? { freeDiskMb: Number(values['free-disk-mb']) } : {}),
       ...(values['memory-mb'] ? { memoryMb: Number(values['memory-mb']) } : {}),
+      ...(values['memory-overcommit'] ? { memoryOvercommit: true as const } : {}),
       ...(values['poll-ms'] ? { pollMs: Number(values['poll-ms']) } : {}),
       ...(values.slots ? { slots: Number(values.slots) } : {}),
     }
@@ -4218,6 +4225,66 @@ export function commands(text: string): string[] {
 
 export class UnknownCommandError extends Error {
   override name = 'Cli.UnknownCommandError'
+}
+
+async function readE2b(
+  file: string,
+  openedAt: string | undefined,
+): Promise<{ at: number; handle: Sandbox.Handle }> {
+  const created = JSON.parse(await Fs.readFile(file, 'utf8')) as E2b.Created
+  const at = openedAt ? Date.parse(openedAt) : (await Fs.stat(file)).mtimeMs
+  if (!Number.isFinite(at)) throw new Error('--opened-at is a time such as 2026-11-12T04:30:00Z')
+  return { at, handle: E2b.handle(created) }
+}
+
+async function openE2b(
+  values: { chain?: string; 'sandbox-budget-usd'?: string; wallet?: string },
+  input: { run: string; template: string; timeoutSec: number },
+): Promise<{ at: number; handle: Sandbox.Handle }> {
+  const budgetUsd = Number(values['sandbox-budget-usd'])
+  if (!(Number.isFinite(budgetUsd) && budgetUsd > 0))
+    throw new Error('--open pays from the access key up to --sandbox-budget-usd, which is above 0')
+  const Wallet = await import('./Wallet.ts')
+  const Paying = await import('../src/Payment.ts')
+  const Budget = await import('../src/Budget.ts')
+  const key = await Wallet.current({
+    network: Wallet.network(values.chain),
+    store: Path.resolve(values.wallet ?? Wallet.defaultStore()),
+  })
+  const payer = Paying.signer({ TEMPO_ACCESS_KEY: JSON.stringify(key) })!
+  const wallet = Paying.wallet()
+  const charges: Payment.Charge[] = []
+  const provider = E2b.create({
+    pay: Paying.payer({
+      account: payer.account,
+      budget: Budget.create({ limitUsd: budgetUsd }),
+      key,
+      maxDepositUsd: budgetUsd,
+      onCharge: (charge) => void charges.push(charge),
+      wallet,
+    }),
+  })
+  const at = Date.now()
+  try {
+    const created = await provider.create({
+      metadata: { nanoeval_run: input.run },
+      template: input.template,
+      timeoutSec: input.timeoutSec,
+    })
+    console.error(
+      'sandbox ' +
+        created.handle.id +
+        ' opened for ' +
+        input.timeoutSec +
+        ' s, paid ' +
+        charges.map((charge) => charge.usd.toFixed(6) + ' ' + charge.intent).join(', '),
+    )
+    return { at, handle: created.handle }
+  } finally {
+    const closed = await Paying.close({ account: payer.account, wallet })
+    for (const unclosed of closed.unclosed)
+      console.error('channel ' + unclosed.channelId + ' not closed: ' + unclosed.error)
+  }
 }
 
 async function wallet(
