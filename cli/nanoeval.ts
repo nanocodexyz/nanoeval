@@ -394,9 +394,10 @@ const usage = `nanoeval <command>
             outside the built-in Codex models stops at N tokens) and :context_window=N (the
             session compacts its history at nine tenths of N tokens) (nanox-dsk=codex:
             deepseek-v4-pro:high:lenient_patches=on:min_wait_ms=2000:max_output_tokens=32000:
-            context_window=128000). A claude agent may end in :codesign=off (the session treats
-            its model as one nanocode has no model-specific prompts or defaults for)
-            (nano-high-nocd=claude:claude-opus-5-5:high:codesign=off). A codex, codex-code-mode
+            context_window=128000). A claude or codex agent of any of their harnesses may end in
+            :codesign=off (the session treats its model as one nanocode has no model-specific
+            prompts or defaults for) (nano-high-nocd=claude:claude-opus-5-5:high:codesign=off,
+            luna-nocd=codex:gpt-6-luna:high:codesign=off). A codex, codex-code-mode
             or codex-jobs agent that ends in :verification_requested=on has its sessions ask
             the model to run the task's checks and its own tests before it finishes, which the
             upstream Codex instructions forbid unless asked (nanox-v=codex:gpt-6-luna:high:

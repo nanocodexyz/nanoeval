@@ -38,6 +38,8 @@ const nocd = 'nano-high-nocd=claude:claude-opus-5-5:high:codesign=off'
 const direct =
   'nano-dn=claude-direct:claude-opus-5-5:high:finish_check=on:subagents=off:clearing_cache_floors=on:codesign=off'
 
+const luna = 'luna-nocd=codex:gpt-6-luna:high:codesign=off'
+
 test('an agent names codesign=off last in the order of the options, and its text reads back', () => {
   assert.deepEqual(parseAgent(nocd), {
     codesign: false,
@@ -64,6 +66,10 @@ test('an agent names codesign=off last in the order of the options, and its text
     'b=claude+preflight:claude-sonnet-5-5:low:finish_check=on:codesign=off',
     'c=claude:claude-opus-5-5:high:finish_check=on:codesign=off',
     'd=codex:gpt-6-luna:high:context_window=128000:codesign=off',
+    luna,
+    'e=codex:gpt-6-luna:high:subagents=on:codesign=off',
+    'f=codex-direct:gpt-6-luna:high:codesign=off',
+    'g=codex-jobs:gpt-6-luna:high:codesign=off:tool_profile=lean',
   ])
     assert.equal(agentText(parseAgent(text)), text)
   for (const text of [
@@ -82,7 +88,7 @@ test('an agent names codesign=off last in the order of the options, and its text
     assert.throws(() => parseAgent(text), usage)
 })
 
-test('the configuration takes codesign as false for a claude agent and refuses other values and other providers', () => {
+test('the configuration takes codesign as false for a claude or codex agent and refuses other values and other providers', () => {
   assert.deepEqual(
     Config.parse({
       ...config,
@@ -90,12 +96,22 @@ test('the configuration takes codesign as false for a claude agent and refuses o
         parseAgent('nano-high=claude:claude-opus-5-5:high:finish_check=on'),
         parseAgent(nocd),
         parseAgent(direct),
+        parseAgent('luna=codex:gpt-6-luna:high'),
+        parseAgent(luna),
+        parseAgent('luna-cm=codex-code-mode:gpt-6-luna:high:codesign=off'),
+        parseAgent('luna-d=codex-direct:gpt-6-luna:high:codesign=off'),
+        parseAgent('luna-j=codex-jobs:gpt-6-luna:high:codesign=off'),
       ],
-    }).agents.map((agent) => [agent.id, agent.codesign, 'codesign' in agent]),
+    }).agents.map((agent) => [agent.id, agent.provider, agent.codesign, 'codesign' in agent]),
     [
-      ['nano-high', undefined, false],
-      ['nano-high-nocd', false, true],
-      ['nano-dn', false, true],
+      ['nano-high', 'claude', undefined, false],
+      ['nano-high-nocd', 'claude', false, true],
+      ['nano-dn', 'claude', false, true],
+      ['luna', 'codex', undefined, false],
+      ['luna-nocd', 'codex', false, true],
+      ['luna-cm', 'codex', false, true],
+      ['luna-d', 'codex', false, true],
+      ['luna-j', 'codex', false, true],
     ],
   )
   assert.equal(Config.agentKeys.includes('codesign'), true)
@@ -108,30 +124,50 @@ test('the configuration takes codesign as false for a claude agent and refuses o
         }),
       /x has a codesign that is not false/,
     )
-  for (const provider of ['codex', 'codex-cli', 'claude-code', 'opencode', 'oracle'])
+  for (const codesign of [true, 'off'])
+    assert.throws(
+      () =>
+        Config.parse({
+          ...config,
+          agents: [{ codesign, id: 'x', model: 'm', provider: 'codex' }],
+        }),
+      /x has a codesign that is not false/,
+    )
+  for (const provider of ['codex-cli', 'claude-code', 'opencode', 'oracle'])
     assert.throws(
       () =>
         Config.parse({
           ...config,
           agents: [{ codesign: false, id: 'x', model: 'm', provider }],
         }),
-      /x has a codesign, which only a claude session takes/,
+      /x has a codesign, which only claude and codex sessions take/,
     )
   for (const text of [
-    'nanox=codex:gpt-6-luna:high:codesign=off',
-    'nanox=codex:gpt-6-luna:high:codesign=off',
+    'nanox=codex-cli:gpt-6-luna:high:codesign=off',
     'nanox=claude-code:claude-opus-5-5:high:codesign=off',
   ])
     assert.throws(
       () => Config.parse({ ...config, agents: [parseAgent(text)] }),
-      /nanox has a codesign, which only a claude session takes/,
+      /nanox has a codesign, which only claude and codex sessions take/,
     )
 })
 
 test('a turn sends codesign as false only for an agent that names it, and an agent without it sends the same bytes', () => {
   const input = { at: 1_800_000_000_000, session: 'run-a00001' }
-  for (const orchestration of [undefined, 'direct'] as const) {
-    const plain = { ...turn, ...(orchestration ? { orchestration } : {}) }
+  const codex: Turn.Turn = {
+    ...turn,
+    maxOutputTokens: 65536,
+    model: 'gpt-6-luna',
+    provider: 'codex',
+  }
+  for (const [base, orchestration] of [
+    [turn, undefined],
+    [turn, 'direct'],
+    [codex, undefined],
+    [codex, 'direct'],
+    [codex, 'jobs'],
+  ] as const) {
+    const plain = { ...base, ...(orchestration ? { orchestration } : {}) }
     const others = {
       ...plain,
       clearingCacheFloors: true,

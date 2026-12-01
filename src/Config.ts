@@ -666,8 +666,8 @@ export function parseAgents(value: unknown): Agent[] {
     }
     if (agent.codesign !== undefined) {
       if (agent.codesign !== false) fail(agent.id + ' has a codesign that is not false')
-      if (provider !== 'claude')
-        fail(agent.id + ' has a codesign, which only a claude session takes')
+      if (provider !== 'claude' && provider !== 'codex')
+        fail(agent.id + ' has a codesign, which only claude and codex sessions take')
     }
     if (agent.lateFinishCheckMs !== undefined) {
       integer(agent.lateFinishCheckMs, agent.id + ': lateFinishCheckMs', 1)
