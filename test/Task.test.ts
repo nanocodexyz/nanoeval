@@ -371,6 +371,14 @@ test('a task whose verifier runs in an environment of its own names what that en
   })
   assert.equal(copied.verifier.allowInternet, undefined)
 
+  const larger = await Task.load(
+    source(own().replace('cpus = 0.5', 'cpus = 2\nmemory_mb = 512'), files),
+  )
+  assert.equal(larger.verifier.separate?.cpus, 2)
+  assert.equal(larger.verifier.separate?.memoryMb, 512)
+  assert.equal(larger.environment.cpus, 1)
+  assert.equal(larger.environment.memoryMb, 256)
+
   const refused: [toml: string, files: Record<string, string>, name: string, said: RegExp][] = [
     [own(), {}, 'Task.UnsupportedError', /without tests\/Dockerfile/],
     [
@@ -392,7 +400,6 @@ test('a task whose verifier runs in an environment of its own names what that en
       /Compose file/,
     ],
     [own().replace('cpus = 0.5', 'cpus = 0.5\ngpus = 1'), files, 'Task.UnsupportedError', /GPU/],
-    [own().replace('cpus = 0.5', 'cpus = 2'), files, 'Task.UnsupportedError', /more cpus/],
     [own('', 'artifacts = ["out/result.json"]\n'), files, 'Task.UnsupportedError', /absolute/],
     [own('', 'artifacts = ["/app/../etc"]\n'), files, 'Task.InvalidError', /\.\./],
     [
