@@ -160,7 +160,6 @@ test('a task with a verifier in an environment of its own keeps the disk of that
 
   const refused: Eval.Separate[] = [
     { ...separate, environment: undefined as never },
-    { ...separate, resources: { ...separate.resources, memoryMb: row.resources.memoryMb + 1 } },
     { ...separate, artifacts: [{ exclude: [], source: 'relative' }] },
     { ...separate, collect: [{ command: 'true', timeoutSec: 0 }] },
   ]
@@ -169,4 +168,52 @@ test('a task with a verifier in an environment of its own keeps the disk of that
       () => Eval.parse({ ...row, verifier: { ...row.verifier, separate: changed } }),
       Eval.InvalidError,
     )
+})
+
+test('a row is admitted by the larger of what its task and its separate verifier declare, and graded by what its verifier declares', async () => {
+  const loaded = await Task.load({
+    files: {
+      ...source('own', '[verifier.environment]\ncpus = 1\n').files,
+      'tests/Dockerfile': Bytes.fromText('FROM alpine:3.21\nCOPY . /tests/\n'),
+    },
+  })
+  const row = Rows.row(loaded)
+  const separate = row.verifier.separate!
+  const larger = {
+    ...row,
+    verifier: {
+      ...row.verifier,
+      separate: {
+        ...separate,
+        resources: {
+          cpus: row.resources.cpus * 2,
+          memoryMb: row.resources.memoryMb * 2,
+          storageMb: separate.resources.storageMb,
+        },
+      },
+    },
+  }
+  assert.deepEqual(Eval.parse(structuredClone(larger)), larger)
+  assert.deepEqual(Eval.peak(larger), {
+    cpus: row.resources.cpus * 2,
+    memoryMb: row.resources.memoryMb * 2,
+  })
+  assert.deepEqual(Eval.verifierResources(larger), larger.verifier.separate.resources)
+  const smaller = {
+    ...row,
+    verifier: {
+      ...row.verifier,
+      separate: { ...separate, resources: { cpus: 0.5, memoryMb: 1, storageMb: 1 } },
+    },
+  }
+  assert.deepEqual(Eval.peak(smaller), {
+    cpus: row.resources.cpus,
+    memoryMb: row.resources.memoryMb,
+  })
+  const plain = Rows.row(loaded, 'dir')
+  assert.deepEqual(Eval.peak(plain), {
+    cpus: plain.resources.cpus,
+    memoryMb: plain.resources.memoryMb,
+  })
+  assert.deepEqual(Eval.verifierResources(plain), plain.resources)
 })
