@@ -58,6 +58,7 @@ The plan makes the scripted model solve `extract-todos` every time, `uppercase-m
 | Keep a Worker up and make runs against it: choose tasks by pattern, subset or file, rerun what did not pass, compare two runs, gate a script | [Run it locally](#run-it-locally) |
 | Set several arms against each other and a baseline in one command, with a scorecard | [The loop](#the-loop) |
 | Evaluate a commit or a checkout of nanocode against a baseline | [Evaluating a nanocode commit](#evaluating-a-nanocode-commit) |
+| Write an eval of your own: a prompt, files and checks in JavaScript, with a judge if you want one | [Custom evals](#custom-evals) |
 | Import a benchmark | [Datasets](#datasets) |
 | Run nanoeval as services, with microVM slots, from a bare machine | [Keep it running on a Linux machine](#keep-it-running-on-a-linux-machine) |
 | Evaluate every new commit of nanocode | [Following nanocode](#following-nanocode) |
@@ -872,6 +873,48 @@ node cli/nanoeval.ts overlay overlays/
 
 prints `--agent ID=HARNESS:MODEL:THINKING:...` for each runnable overlay of the files or directories named, in the option order of `--agent`, and lists each overlay that is not runnable on standard error with its pending keys. `src/Overlay.ts` exports `parse`, `compile` (to a run's agent) and `pendingKeys`.
 
+## Custom evals
+
+An eval of your own is a directory of tasks, and a task is a prompt and the checks that grade it. Nothing else is required: no Dockerfile, no `task.toml`, no shell verifier. The shape follows [Hurdle](https://github.com/togethercomputer/hurdle)'s tasks.
+
+```sh
+node cli/nanoeval.ts init evals/upper              # a starter: prompt, checks, a fixture, a solution
+node cli/nanoeval.ts init evals/summary --rubric   # the same with a rubric that the run's judge grades
+node cli/nanoeval.ts revision --task evals --agent haiku=claude:claude-haiku-5-5 --attempts 3
+node cli/nanoeval.ts revision --task evals --oracle   # check the checks with each task's own solution
+```
+
+```text
+evals/upper/
+├── prompt.md          what the agent is asked, unchanged
+├── checks.mjs         code checks
+├── rubric.md          optional: what a judge model grades
+├── fixtures/          optional: inputs, under fixtures/ in the working directory
+├── workspace/         optional: files at the root of the working directory
+├── solution/          optional: solve.sh and final_message.txt, for --oracle
+└── task.toml          optional: any Harbor field, over the defaults
+```
+
+```js
+export default (run) => {
+  run.expect.fileEquals('answer.txt', 'HELLO FROM NANOEVAL\n')
+  run.expect.replyIncludes('answer.txt')
+  run.check({
+    id: 'message-kept',
+    passed: run.file('fixtures/message.txt') === 'Hello from nanoeval\n',
+    summary: 'fixtures/message.txt is unchanged',
+  })
+  run.check({ advisory: true, id: 'tidy', passed: !run.exists('scratch.txt') })
+}
+```
+
+- **What a check reads.** `run.file(path)` is a file of the working directory as text, or `undefined`; `run.json(path)` the same parsed, `undefined` when it is not JSON; `run.exists(path)`; `run.reply`, the agent's final message; `run.prompt`. `run.check({ id, passed, summary, advisory })` records one check, and `run.expect.file`, `fileEquals`, `replyIncludes` and `replyMatches` are the common ones. A check reads the working directory after the agent ended, in the task's environment, with no network of its own.
+- **How it is scored.** Without `rubric.md`, the reward is 1 when every check that is not advisory passed and 0 otherwise. With it, those checks must pass first, and then the run's judge (`--judge PROVIDER:MODEL`) grades the task, the final message, every file the checks read and the rubric, and answers `{"passed", "explanation"}`. When a required check fails, the judge is not asked. A task with `rubric.md` and no `checks.mjs` is graded by the judge alone. The judge is the one of [Final messages and judges](DESIGN.md#final-messages-and-judges): its prompt is a file the verifier writes, and no credential enters the slot.
+- **What a failure is.** A check that throws, `checks.mjs` that records no required check, a path outside the working directory and a judge answer that is not that object end the verifier with no reward: a `verifier` error, never a score of 0. `verifier/checks.json` holds each check, the judge's answer and the reward, and `verifier/test-stdout.txt` one line a check.
+- **Converted once.** `import`, `run`, `revision` and `loop` take a directory of tasks or a task with `--task`, and the import turns each authored task into a Harbor task: `prompt.md` becomes `instruction.md`, `workspace/` and `fixtures/` the environment under `/app`, and the checks with a runner of them become `tests/`. `import --out` is not needed to read the result: the task directory of an imported row is a Harbor task like any other. A directory that holds both `prompt.md` and `instruction.md`, or anything else beside the files above, is refused by name.
+- **Defaults.** `node:24-alpine`, since the checks run on Node; 1 vCPU, 1024 MB of memory and of storage, an agent timeout of 600 s and a verifier timeout of 60 s, with the network open. `task.toml` overrides any of them, and `environment.docker_image` names another base image, which must have `node` 22 or later.
+- **Not ported from Hurdle.** Its request and tool assertions and its guards read the HTTP traffic of the agent through a proxy of its own. A slot's traffic goes through the run, and nothing hands it to a check yet. Its viewer: `nanoeval revision --serve`, `status` and `attempt` read a run.
+
 ## Datasets
 
 `nanoeval import` turns a dataset into an eval, so a benchmark needs no Harbor process, no adapter and no image pull at run time. Every source is pinned in this repository by a digest and refused when it does not match. The eval's version records the pinned source and the package checksum of every task, and a run names the version it ran.
@@ -1443,9 +1486,9 @@ CI is six jobs on GitHub-hosted runners: `check` (lint, types, unit tests, the d
 | `krun/` | The Rust workspace: the libkrun binding, the launcher and the guest binary of the krun backend, the image converter (`nanoeval-krun image`), and `nanoeval-net`, the relay of a private slot |
 | `cli/` | The `nanoeval` command, the import pipeline, `Runtime.ts`, which builds the archive a remote sandbox starts its runner from, `Doctor.ts`, the checks of `nanoeval doctor`, and `Wallet.ts`, the access key of `nanoeval wallet` |
 | `cli/systems/` | `nanoeval systems`: the target contract, suites, the runner, the report and the build-vs-build compare, and the `cli-local` and `fake` targets |
-| `datasets/` | The dataset adapters, and the graders they write into tasks |
+| `datasets/` | The dataset adapters, the graders they write into tasks, and `Authored.ts`, which converts an authored task, with `assets/authored/check.mjs`, the runner of its checks |
 | `scripts/` | `install-linux.sh`, the E2B price quote, `wallet-check.ts`, which pays a local MPP server on Tempo's testnet with an access key, `harbor-check.py`, which loads an exported job with Harbor's own models, `scripted-model.ts`, a model endpoint that needs no credential, and `mine-failures.ts`, which classes the failed attempts of runs against a passing competitor |
-| `tasks/` | Three small Harbor tasks from gakonst/nanoeval |
+| `tasks/` | Three small Harbor tasks from gakonst/nanoeval, and `count-words`, an authored task |
 | `test/` | Unit tests, the end-to-end test and its failure fixtures, and `Guest.ts`, the microVM guest that ns lanes run in on a machine without root, and `MockGateway.ts`, the scripted gateway of the gateway lanes, and `worker/Taken.ts`, the Worker of the lane `taken`, whose pool loses a call when the lane asks |
 
 ## License

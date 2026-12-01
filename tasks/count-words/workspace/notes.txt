@@ -1,0 +1,2 @@
+nanoeval imports a task once
+and runs it in a slot of its own

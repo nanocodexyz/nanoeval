@@ -1,7 +1,8 @@
 import * as Crypto from 'node:crypto'
 import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
-import type * as Dataset from '../datasets/Dataset.ts'
+import * as Authored from '../datasets/Authored.ts'
+import * as Dataset from '../datasets/Dataset.ts'
 import type * as Converter from '../sandbox/Converter.ts'
 import * as Store from '../sandbox/Store.ts'
 import type * as Eval from '../src/Eval.ts'
@@ -388,15 +389,41 @@ export async function readDirectory(root: string): Promise<Dataset.Case> {
   const entries = await walk(root)
   const files: Record<string, Uint8Array> = {}
   for (const entry of entries) files[entry.path] = await Fs.readFile(Path.join(root, entry.path))
-  return {
+  const item = {
     executable: entries.filter((entry) => entry.executable).map((entry) => entry.path),
     files,
     id: Path.basename(Path.resolve(root)),
   }
+  return Authored.is(files) ? Authored.task(item, await Dataset.assets('authored')) : item
+}
+
+const taskFiles = ['prompt.md', 'task.toml']
+
+export async function taskDirectories(root: string): Promise<string[]> {
+  const entries = await Fs.readdir(root, { withFileTypes: true })
+  if (entries.some((entry) => entry.isFile() && taskFiles.includes(entry.name))) return [root]
+  const found = entries
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map((entry) => Path.join(root, entry.name))
+    .sort()
+  for (const directory of found) {
+    const names = await Fs.readdir(directory)
+    if (!names.some((name) => taskFiles.includes(name)))
+      throw new Task.InvalidError(
+        directory +
+          ' holds neither task.toml nor prompt.md, so ' +
+          root +
+          ' is no directory of tasks',
+      )
+  }
+  if (!found.length)
+    throw new Task.InvalidError(root + ' is neither a task directory nor a directory of them')
+  return found
 }
 
 export async function* directories(roots: readonly string[]): AsyncIterable<Dataset.Case> {
-  for (const root of roots) yield await readDirectory(root)
+  for (const root of roots)
+    for (const directory of await taskDirectories(root)) yield await readDirectory(directory)
 }
 
 export const local = { dataset: 'local', name: 'local', source: {} as Record<string, string> }

@@ -1,8 +1,9 @@
-import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import * as Path from 'node:path'
 import { parseArgs } from 'node:util'
+import * as Import from '../cli/Import.ts'
+import * as Bytes from '../src/internal/Bytes.ts'
 
 export type Task = { instruction: string; name: string; solution: string }
 
@@ -12,6 +13,7 @@ export type Answer =
   | { command: string; kind: 'call'; planned: 'f' | 'p'; session: number; task: string }
   | { cell: string; kind: 'wait' }
   | { kind: 'done' }
+  | { kind: 'reply'; text: string }
 
 export class UnknownError extends Error {
   override name = 'Scripted.UnknownError'
@@ -25,15 +27,18 @@ that runs the task's own solution until its process has exited, waits on that ca
 it runs, and ends the turn after it. --plan names what the
 sessions of a task get, in the order they arrive: p for the solution and f for a command
 that does nothing, so extract-todos=pfp fails the second attempt. Sessions past the plan
-get the solution. Point a Worker at it with ANTHROPIC_API_KEY=scripted and
+get the solution. As a judge, it passes the rubric of every authored task. Point a Worker at it with ANTHROPIC_API_KEY=scripted and
 ANTHROPIC_BASE_URL=http://HOST:PORT, and name a claude model that nanocode knows, which
 nothing then reaches: --agent scripted=claude:claude-haiku-4-5.`
 
 export async function read(directory: string): Promise<Task> {
-  const [instruction, solution] = await Promise.all([
-    Fs.readFile(Path.join(directory, 'instruction.md'), 'utf8'),
-    Fs.readFile(Path.join(directory, 'solution', 'solve.sh'), 'utf8'),
-  ])
+  const { files } = await Import.readDirectory(directory)
+  const text = (path: string) => {
+    if (!files[path]) throw new UnknownError(directory + ' has no ' + path)
+    return Bytes.toText(files[path])
+  }
+  const instruction = text('instruction.md')
+  const solution = text('solution/solve.sh')
   return {
     instruction: instruction.trim(),
     name: Path.basename(Path.resolve(directory)),
@@ -66,6 +71,7 @@ export function plan(given: readonly string[], tasks: readonly Task[]): Plan {
 }
 
 const running = /Script running with cell ID (\d+)/
+const judged = "You are grading an AI agent's work on a task against a rubric."
 
 export function code(command: string): string {
   return (
@@ -86,6 +92,11 @@ export function create(options: { plan?: Plan; tasks: readonly Task[] }) {
         )?.[1]
         return cell === undefined ? { kind: 'done' } : { cell, kind: 'wait' }
       }
+      if (text.includes(judged))
+        return {
+          kind: 'reply',
+          text: JSON.stringify({ explanation: 'the scripted judge passes a rubric', passed: true }),
+        }
       const task = options.tasks.find((candidate) =>
         text.includes(JSON.stringify(candidate.instruction).slice(1, -1)),
       )
@@ -131,7 +142,10 @@ export function stream(answer: Answer, input: { id: number; model: string | unde
           ]
         : [
             { text: '', type: 'text' },
-            { text: 'The task is complete.', type: 'text_delta' },
+            {
+              text: answer.kind === 'reply' ? answer.text : 'The task is complete.',
+              type: 'text_delta',
+            },
           ]
   return sse([
     [
@@ -157,7 +171,7 @@ export function stream(answer: Answer, input: { id: number; model: string | unde
       'message_delta',
       {
         delta: {
-          stop_reason: answer.kind === 'done' ? 'end_turn' : 'tool_use',
+          stop_reason: answer.kind === 'call' || answer.kind === 'wait' ? 'tool_use' : 'end_turn',
           stop_sequence: null,
         },
         type: 'message_delta',
