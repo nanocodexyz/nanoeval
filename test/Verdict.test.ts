@@ -266,3 +266,18 @@ test('an agent that its time limit ended stays an agent timeout, whatever its sl
   assert.equal(Verdict.agent({ ...late, code: 124, sec: 1799.9 }), undefined)
   assert.equal(Verdict.agent({ ...late, code: 1, sec: 5 }), undefined)
 })
+
+test('a verifier that wrote reward.json without a number for reward is an error of the task and is not retried', () => {
+  const { failure, reward } = Verdict.verifier({
+    ...base,
+    facts: { code: 0, files: ['reward.json', 'test-stdout.txt'], reward: null },
+    log: 'Reward: 0.0',
+  })
+  assert.equal(reward, null)
+  assert.equal(failure?.kind, 'verifier')
+  assert.equal(
+    failure?.message,
+    'the verifier exited with 0 and wrote reward.json without a number for reward: Reward: 0.0',
+  )
+  assert.equal(Retry.infrastructure({ failure: failure!, statuses: [] }), undefined)
+})

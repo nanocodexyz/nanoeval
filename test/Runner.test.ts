@@ -126,3 +126,23 @@ test('a runner whose slot frees while the run holds its claim ends that claim an
     'the runner ended the held claim when its slot was down, before the hold ran out',
   )
 })
+
+test('a verifier reward is read from reward.txt, else from the reward of reward.json', async () => {
+  const root = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-reward-'))
+  const read = async (files: { [name: string]: string }) => {
+    const directory = Fs.mkdtempSync(Path.join(root, 'verifier-'))
+    for (const [name, body] of Object.entries(files))
+      Fs.writeFileSync(Path.join(directory, name), body)
+    return Runner.verifierReward(directory)
+  }
+  assert.equal(await read({ 'reward.json': '{\n  "reward": 0.0\n}\n' }), 0)
+  assert.equal(await read({ 'reward.json': '{"reward": 0.75}' }), 0.75)
+  assert.equal(await read({ 'reward.json': '{"reward": 1}', 'reward.txt': '0\n' }), 0)
+  assert.equal(await read({ 'reward.txt': '1\n' }), 1)
+  assert.equal(await read({ 'reward.json': '{"reward": 1}', 'reward.txt': '' }), null)
+  assert.equal(await read({ 'reward.json': '{"score": 1}' }), null)
+  assert.equal(await read({ 'reward.json': '{"reward": "1"}' }), null)
+  assert.equal(await read({ 'reward.json': '{"reward": 1' }), null)
+  assert.equal(await read({}), null)
+  Fs.rmSync(root, { recursive: true, force: true })
+})

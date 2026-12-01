@@ -2,6 +2,7 @@ import type * as Result from './Result.ts'
 
 export const report = 'ctrf.json'
 export const reward = 'reward.txt'
+export const rewardJson = 'reward.json'
 export const timeoutCodes: readonly number[] = [124, 137]
 export const killedCode = 137
 
@@ -14,6 +15,8 @@ export const withdrawnPrefix =
 
 export const full = /No\s+space\s+left\s+on\s+device/
 
+const decimal = /^-?[0-9]+(\.[0-9]+)?$/
+
 const unreachable: readonly RegExp[] = [
   /\bnetwork timeout\b/,
   /\bcurl: \((6|7|28|35|52|56)\)/,
@@ -24,6 +27,34 @@ const unreachable: readonly RegExp[] = [
   /\bRead timed out\b/,
   /\bFailed to fetch: `[^`]+`\n(\s+Caused by: .*\n)*\s+Caused by: operation timed out\b/,
 ]
+
+export function score(input: score.Input): number | null {
+  if (input.text !== undefined) {
+    const said = input.text.replace(/[ \n\r]/g, '')
+    return decimal.test(said) ? Number(said) : null
+  }
+  if (input.json === undefined) return null
+  const value = parsed(input.json)
+  return typeof value === 'object' &&
+    value !== null &&
+    'reward' in value &&
+    typeof value.reward === 'number' &&
+    Number.isFinite(value.reward)
+    ? value.reward
+    : null
+}
+
+export declare namespace score {
+  type Input = { json: string | undefined; text: string | undefined }
+}
+
+function parsed(json: string): unknown {
+  try {
+    return JSON.parse(json)
+  } catch {
+    return undefined
+  }
+}
 
 export function agent(input: agent.Input): agent.ReturnType {
   if (input.code !== killedCode || input.sec >= input.timeoutSec) return undefined
@@ -139,11 +170,20 @@ export function verifier(input: verifier.Input): {
                     message:
                       emptyRewardPrefix + ' after it exited with ' + facts.code + ': ' + tail,
                   }
-                : {
-                    kind: 'verifier',
-                    message:
-                      'the verifier exited with ' + facts.code + ' and wrote no reward: ' + tail,
-                  })),
+                : facts.files.includes(rewardJson)
+                  ? {
+                      kind: 'verifier',
+                      message:
+                        'the verifier exited with ' +
+                        facts.code +
+                        ' and wrote reward.json without a number for reward: ' +
+                        tail,
+                    }
+                  : {
+                      kind: 'verifier',
+                      message:
+                        'the verifier exited with ' + facts.code + ' and wrote no reward: ' + tail,
+                    })),
           }
         : facts.reward !== 1 && input.ctrf && !facts.files.includes(report)
           ? {

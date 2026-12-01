@@ -144,6 +144,13 @@ function output(command: string, env: NodeJS.ProcessEnv): Promise<Sandbox.Output
   })
 }
 
+export async function verifierReward(directory: string): Promise<number | null> {
+  return Verdict.score({
+    json: await text(Path.join(directory, Verdict.rewardJson)),
+    text: await text(Path.join(directory, Verdict.reward)),
+  })
+}
+
 async function text(file: string): Promise<string | undefined> {
   return Fs.readFile(file, 'utf8').catch(() => undefined)
 }
@@ -1358,13 +1365,9 @@ async function attend(
       [index: string]: { code: number | null; reward: number | null }
     } = {}
     for (const [at, { index, slot }] of others.entries()) {
-      const said = (await text(Path.join(home, 'slots', slot, 'verifier', 'reward.txt')))?.replace(
-        /[ \n\r]/g,
-        '',
-      )
       grades[index] = {
         code: codes[at] ?? null,
-        reward: said !== undefined && /^-?[0-9]+(\.[0-9]+)?$/.test(said) ? Number(said) : null,
+        reward: await verifierReward(Path.join(home, 'slots', slot, 'verifier')),
       }
       await output(slots.down(slot, 'keep'), env)
     }
@@ -1445,14 +1448,7 @@ async function attend(
       log(item.row.id + ': ' + line)
     }
 
-    const rewardText = (await text(Path.join(target, 'verifier', 'reward.txt')))?.replace(
-      /[ \n\r]/g,
-      '',
-    )
-    const reward =
-      rewardText !== undefined && /^-?[0-9]+(\.[0-9]+)?$/.test(rewardText)
-        ? Number(rewardText)
-        : null
+    const reward = await verifierReward(Path.join(target, 'verifier'))
     const oomText = (await text(Path.join(target, 'oom')))?.trim()
     const oom = oomText !== undefined && /^[0-9]+$/.test(oomText) ? Number(oomText) : 0
 
