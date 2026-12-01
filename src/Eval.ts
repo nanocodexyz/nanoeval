@@ -211,10 +211,6 @@ function separate(task: Task): Separate {
   if (!Array.isArray(value.artifacts) || !Array.isArray(value.collect))
     throw new InvalidError(task.id + ' has a separate verifier without artifacts and collect hooks')
   const limits = resources(value.resources ?? {}, 'verifier.separate.resources')
-  if (limits.cpus > task.resources.cpus || limits.memoryMb > task.resources.memoryMb)
-    throw new InvalidError(
-      task.id + ' has a separate verifier with more cpus or memory than its task',
-    )
   if (task.verifier.finalMessage || task.verifier.judge)
     throw new InvalidError(task.id + ' has a separate verifier with a final message or a judge')
   return {
@@ -484,6 +480,18 @@ export function disks(task: Task): { bytes: number; digest: string; storageMb: n
       ? [{ ...separate.environment.disk, storageMb: separate.resources.storageMb }]
       : []),
   ]
+}
+
+export function peak(task: Task): { cpus: number; memoryMb: number } {
+  const verifier = verifierResources(task)
+  return {
+    cpus: Math.max(task.resources.cpus, verifier.cpus),
+    memoryMb: Math.max(task.resources.memoryMb, verifier.memoryMb),
+  }
+}
+
+export function verifierResources(task: Task): Resources {
+  return task.verifier.separate?.environment ? task.verifier.separate.resources : task.resources
 }
 
 export function withoutSolution(task: Task): Task {

@@ -279,10 +279,6 @@ function separateVerifier(
   const resource = (key: string) => positive(own[key] === undefined ? environment : own, key)
   const cpus = resource('cpus')
   const memoryMb = resource('memory_mb')
-  if (cpus > positive(environment, 'cpus') || memoryMb > positive(environment, 'memory_mb'))
-    throw new UnsupportedError(
-      'a verifier with more cpus or memory than the environment of its task is not supported',
-    )
   const artifacts = [{ exclude: [] as string[], source: artifactsPath }]
   for (const entry of list(raw['artifacts'], 'artifacts')) {
     const artifact = typeof entry === 'string' ? { source: entry } : (entry as Artifact)

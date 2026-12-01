@@ -1411,16 +1411,22 @@ async function attend(
   const startVerifier = async (item: Work, solve?: { code: number }) => {
     const task = item.row.task
     const separate = task.verifier.separate
-    if (separate?.environment)
+    if (separate?.environment) {
+      item.memoryMb = Admission.alone({
+        availableMb: config.memoryMb === undefined ? await availableMb() : undefined,
+        capacityMb: capacity.memoryMb,
+        requestedMb: separate.resources.memoryMb,
+      })
       await Fs.writeFile(
         slots.separateFile(item.row.slot, 'up'),
         [
           separate.resources.cpus,
-          Math.min(separate.resources.memoryMb, item.memoryMb ?? separate.resources.memoryMb),
+          item.memoryMb,
           separate.resources.storageMb,
           await timed(item, 'attempt.disk', () => ensureDisk(separate.environment!, item.marks)),
         ].join(' ') + '\n',
       )
+    }
     await rowCall(item, 'verify', solve ? { solve } : {})
     if (task.verifier.finalMessage) await verifierInput(item, 'final_message.txt', item.message)
     await packages(item)
@@ -1479,13 +1485,14 @@ async function attend(
         return move(item, 'judge')
       }
     }
-    const memoryMb = item.memoryMb ?? Admission.clamp(task.resources.memoryMb, capacity)
+    const declaredMb = Eval.verifierResources(task).memoryMb
+    const memoryMb = item.memoryMb ?? Admission.clamp(declaredMb, capacity)
     await finish(item, {
       verifier: {
         code,
         ...(item.diskMb === undefined ? {} : { diskMb: item.diskMb }),
         files: written.map((file) => file.path),
-        ...(memoryMb < task.resources.memoryMb ? { memoryMb } : {}),
+        ...(memoryMb < declaredMb ? { memoryMb } : {}),
         ...(oom ? { oom } : {}),
         reward,
       },
@@ -2033,7 +2040,7 @@ async function attend(
       list.reduce(
         (total, item) =>
           total +
-          Math.min(Math.ceil(item.row.task.resources.cpus), whole ?? Infinity) *
+          Math.min(Math.ceil(Eval.peak(item.row.task).cpus), whole ?? Infinity) *
             Picker.slots(item.row.agent),
         0,
       )
@@ -2083,7 +2090,7 @@ async function attend(
       memoryMb: Admission.held(
         rows.map((item) => ({
           memoryMb:
-            Admission.clamp(item.row.task.resources.memoryMb, capacity) *
+            Admission.clamp(Eval.peak(item.row.task).memoryMb, capacity) *
             Picker.slots(item.row.agent),
           starting: item.stage === 'prepare' || item.stage === 'up',
         })),

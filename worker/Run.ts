@@ -1439,13 +1439,14 @@ export class Run extends DurableObject<Env> {
       if (row.phase === 'done') continue
       const task = this.task(row.task)
       const seconds = Config.rowSec(config.limits, task)
-      if (task.resources.memoryMb >= capacityMb) wholeSec += seconds
-      else otherSec += (seconds * task.resources.memoryMb) / capacityMb
+      const { memoryMb } = Eval.peak(task)
+      if (memoryMb >= capacityMb) wholeSec += seconds
+      else otherSec += (seconds * memoryMb) / capacityMb
       if (
         row.runner !== null &&
         row.runner !== runner &&
         Ledger.active(row) &&
-        task.resources.memoryMb >= (capacity.get(row.runner) ?? capacityMb)
+        memoryMb >= (capacity.get(row.runner) ?? capacityMb)
       )
         holders.add(row.runner)
     }
@@ -3035,12 +3036,12 @@ export class Run extends DurableObject<Env> {
     )
     return rows.map((row) => {
       const task = this.task(row.task)
+      const declared = Eval.peak(task)
       const measured = used.get(row.task)
       return {
-        cpus: opened?.cpuOvercommit && measured ? measured.cpus : task.resources.cpus,
+        cpus: opened?.cpuOvercommit && measured ? measured.cpus : declared.cpus,
         diskMb: diskOf(row.task),
-        memoryMb:
-          opened?.memoryOvercommit && measured ? measured.memoryMb : task.resources.memoryMb,
+        memoryMb: opened?.memoryOvercommit && measured ? measured.memoryMb : declared.memoryMb,
         sec: Config.rowSec(this.config().limits, task),
         slots: Picker.slots(this.agentOf(row)),
       }
@@ -3660,7 +3661,7 @@ export class Run extends DurableObject<Env> {
       unfit: boolean,
       taken: readonly Ledger.Attempt[] = [],
     ): Protocol.ClaimResponse => {
-      const resources = taken.map((row) => this.task(row.task).resources)
+      const resources = taken.map((row) => Eval.peak(this.task(row.task)))
       const { cpus } = body.offer
       const offer = {
         ...body.offer,
@@ -3703,10 +3704,10 @@ export class Run extends DurableObject<Env> {
     const pace = this.feeding(now)
     const claimed = Ledger.claim(this.sql, {
       accepts: (row) => fits(row.task) && pace.feeds(row) && covers(row.task),
-      cpusOf: (task) => Math.ceil(this.task(task).resources.cpus),
+      cpusOf: (task) => Math.ceil(Eval.peak(this.task(task)).cpus),
       ...(body.offer.disk ? { diskOf } : {}),
       leaseMs: config.limits.leaseSec * 1000,
-      memoryOf: (task) => this.task(task).resources.memoryMb,
+      memoryOf: (task) => Eval.peak(this.task(task)).memoryMb,
       now,
       offer: body.offer,
       run: meta.id,
@@ -4872,7 +4873,7 @@ export class Run extends DurableObject<Env> {
           ...(row.failure ? { earlier: JSON.parse(row.failure) as Result.Failure } : {}),
           facts: body.verifier,
           log: this.textArtifact(row.id, verifierLog) ?? '',
-          memoryMb: task.resources.memoryMb,
+          memoryMb: Eval.verifierResources(task).memoryMb,
           now,
           ...(ownSec === undefined ? {} : { ownSec }),
           timeoutSec: task.verifier.timeoutSec,
