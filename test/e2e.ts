@@ -147,6 +147,7 @@ let paceRefused = 0
 const fleet = scenario === 'fleet'
 const scaling = scenario === 'scale'
 const scaleAuto = process.env['NANOEVAL_E2E_SCALE_MAX'] === '1'
+const isolating = process.env['NANOEVAL_E2E_ISOLATE'] === '1'
 const scaleBootMs = 4000
 const scaleMax = 3
 const turnLost = scenario === 'forgotten'
@@ -2307,7 +2308,8 @@ async function main(): Promise<void> {
               }),
             }
           : {}),
-        ...(derived ? {} : { cpusPerThread: null, slots }),
+        ...(derived ? {} : { ...(isolating ? {} : { cpusPerThread: null }), slots }),
+        ...(isolating ? { isolate: true as const } : {}),
         timeoutSec: 3600,
         ...(cached ? { verifierCache: true as const } : {}),
         ...(warm ? { warm: { idleSec: 2 * noticeSec + 2, usd: 1 } } : {}),
@@ -5602,6 +5604,33 @@ async function main(): Promise<void> {
           ' of ' +
           total +
           ' rows at once',
+      )
+      await pass()
+      return
+    }
+
+    if (overcommitted && isolating) {
+      for (const detail of details) assert.equal(detail['attempt'].outcome, 'passed')
+      const declaredMb = Math.floor(admittedMb / 2) + 1
+      assert.ok(2 * declaredMb > admittedMb, 'by what they declare, one row runs at a time')
+      const said = Fs.readFileSync(Path.join(out, 'runner-a.log'), 'utf8')
+      assert.match(said, / isolates its rows: they run on the vCPUs and memory their tasks declare/)
+      assert.doesNotMatch(said, / MB counted as the machine uses it, not as rows declare it, /)
+      assert.equal(
+        peak,
+        1,
+        'a run that isolates its rows admits them by what they declare, though its runner overcommits',
+      )
+      console.log(
+        'overcommit, isolated: a runner with --memory-overcommit that admits ' +
+          admittedMb +
+          ' MB ran ' +
+          peak +
+          ' of ' +
+          total +
+          ' rows at once, each declaring ' +
+          declaredMb +
+          ' MB',
       )
       await pass()
       return

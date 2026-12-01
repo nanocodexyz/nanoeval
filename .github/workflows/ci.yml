@@ -294,6 +294,12 @@ jobs:
         env:
           NANOEVAL_E2E_BACKEND: dir
           NANOEVAL_E2E_SCENARIO: overcommit
+      - name: End to end, directory slots, a run that isolates its rows admits them by what they declare on a runner that overcommits
+        run: npm run e2e
+        env:
+          NANOEVAL_E2E_BACKEND: dir
+          NANOEVAL_E2E_SCENARIO: overcommit
+          NANOEVAL_E2E_ISOLATE: '1'
       - name: End to end, directory slots, a run that allows every agent and every verifier less time than its tasks do
         run: npm run e2e
         env:

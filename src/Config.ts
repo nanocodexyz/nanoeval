@@ -1,3 +1,4 @@
+import * as Admission from './Admission.ts'
 import * as Blocklist from './Blocklist.ts'
 import * as Branch from './Branch.ts'
 import * as Cascade from './Cascade.ts'
@@ -212,6 +213,7 @@ export type Config = {
     disks: 'keep' | 'remove'
     cpusPerThread?: number | null
     freeDiskMb?: number
+    isolate?: true
     leaseSec?: number
     max: number
     memoryMb?: number
@@ -254,6 +256,26 @@ export type Scaled = {
 
 export function templates(provider: 'e2b' | 'gateway'): readonly string[] {
   return provider === 'e2b' ? ['base', 'opencode', 'desktop'] : ['base', 'desktop']
+}
+
+export function shared(
+  given: Pick<Opened, 'cpuOvercommit' | 'cpusPerThread' | 'memoryOvercommit'>,
+  name: string,
+): void {
+  const refused = (what: string): never =>
+    fail(
+      name +
+        ' ' +
+        what +
+        ', which a run that isolates its rows does not take: they run on the vCPUs and memory their tasks declare, at most one vCPU a hardware thread. A run made with --no-isolate takes it',
+    )
+  if (given.memoryOvercommit)
+    refused('admits rows by the memory the machine uses (--memory-overcommit)')
+  if (given.cpuOvercommit)
+    refused('admits rows by the threads the machine keeps busy (--cpu-overcommit)')
+  if (given.cpusPerThread === null) refused('counts no vCPUs of rows (--slots-only)')
+  if (typeof given.cpusPerThread === 'number' && given.cpusPerThread > Admission.cpusPerThread)
+    refused('counts ' + given.cpusPerThread + ' vCPUs a hardware thread (--cpus-per-thread)')
 }
 
 export function opened(value: unknown, name: string): Opened {
@@ -311,7 +333,7 @@ export function scaled(config: Pick<Config, 'limits' | 'sandbox'>, value: unknow
     given['leaseSec'] === undefined ? undefined : integer(given['leaseSec'], 'leaseSec', 1)
   if (leaseSec !== undefined && leaseSec < config.limits.leaseSec)
     fail('leaseSec is at least limits.leaseSec, the notice a renewal is given')
-  return {
+  const scale: Scaled = {
     budgetUsd:
       typeof given['budgetUsd'] === 'number' &&
       Number.isFinite(given['budgetUsd']) &&
@@ -343,6 +365,8 @@ export function scaled(config: Pick<Config, 'limits' | 'sandbox'>, value: unknow
       ? {}
       : { timeoutSec: integer(given['timeoutSec'], 'timeoutSec', 1) }),
   }
+  if (config.sandbox.isolate) shared(scale.opened, 'the scale')
+  return scale
 }
 
 export type Runner = {
@@ -353,6 +377,7 @@ export type Runner = {
   disks: 'keep' | 'remove'
   endsAt?: number
   freeDiskMb?: number
+  isolate?: true
   leaseSec: number
   limits: { attachSec: number; setupSec: number; stepRetries: number }
   memoryMb?: number
@@ -938,6 +963,12 @@ export function parse(value: unknown): Config {
     fail('sandbox.verifierCache is true or false')
   if (sandbox.verifierCache && backend === 'dir')
     fail('sandbox.verifierCache needs the krun or the ns backend')
+  if (sandbox.isolate !== undefined && sandbox.isolate !== true)
+    fail('sandbox.isolate is true or absent')
+  if (sandbox.isolate) {
+    shared(sandbox, 'sandbox')
+    if (sandbox.opened) shared(sandbox.opened, 'sandbox.opened')
+  }
   if (
     config.key !== undefined &&
     (typeof config.key !== 'object' ||
@@ -1071,6 +1102,7 @@ export function parse(value: unknown): Config {
       ...(sandbox.freeDiskMb === undefined
         ? {}
         : { freeDiskMb: integer(sandbox.freeDiskMb, 'sandbox.freeDiskMb', 1) }),
+      ...(sandbox.isolate ? { isolate: true as const } : {}),
       ...(sandbox.leaseSec === undefined
         ? {}
         : { leaseSec: integer(sandbox.leaseSec, 'sandbox.leaseSec', 1) }),

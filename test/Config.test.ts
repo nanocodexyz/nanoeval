@@ -172,7 +172,7 @@ test('a run may bound the time of the verifier of every row, and says which task
 })
 
 test('a scale names its provider, its sandboxes and its budget, and the settings of the runners in them', () => {
-  const config = { limits: { leaseSec: 60 } } as Parameters<typeof Config.scaled>[0]
+  const config = { limits: { leaseSec: 60 }, sandbox: {} } as Parameters<typeof Config.scaled>[0]
   assert.deepEqual(
     Config.scaled(config, {
       backend: 'ns',

@@ -74,7 +74,13 @@ type Ready = {
   threads: number[] | undefined
 }
 
-type Serving = { ahead(): string[]; rows(): Work[]; wake(): void; yield(): void }
+type Serving = {
+  ahead(): string[]
+  isolate: boolean
+  rows(): Work[]
+  wake(): void
+  yield(): void
+}
 
 type Shared = {
   entering: { enter(): void; serving: Serving }[]
@@ -610,7 +616,13 @@ async function serve(options: Options & { config: Config.Runner }, shared: Share
         ': move both to one commit, the Worker first',
     )
   }
-  const serving: Serving = { ahead: () => [], rows: () => [], wake() {}, yield() {} }
+  const serving: Serving = {
+    ahead: () => [],
+    isolate: options.config.isolate === true,
+    rows: () => [],
+    wake() {},
+    yield() {},
+  }
   shared.serving.add(serving)
   try {
     await attend(options, { serving, shared })
@@ -656,6 +668,7 @@ async function attend(
   const unpacking = shared.unpacking
   const config = options.config
   const everything = () => [...shared.serving].flatMap((other) => other.rows())
+  const byUse = () => ![...shared.serving].some((other) => other.isolate)
   const holdMs = Math.floor((config.leaseSec * 1000) / 3)
   const reported: Mark[] = []
   let claimAt = 0
@@ -784,7 +797,7 @@ async function attend(
     await Fs.rename(file + '.tmp', file)
   }
   const move = async (item: Work, stage: Stage) => {
-    const started = config.memoryOvercommit && item.stage === 'up'
+    const started = config.memoryOvercommit && byUse() && item.stage === 'up'
     item.stage = stage
     item.at = Date.now()
     item.delay = firstPollMs
@@ -1894,7 +1907,9 @@ async function attend(
   const share = async () =>
     Peers.held(threads, await Peers.others({ alive: Peers.alive, cache, pid: process.pid }))
   const peers = await share()
-  const perThread = config.cpusPerThread === undefined ? Cpus.cpusPerThread : config.cpusPerThread
+  const named = config.cpusPerThread === undefined ? Cpus.cpusPerThread : config.cpusPerThread
+  const perThread =
+    config.isolate && (named === null || named > Cpus.cpusPerThread) ? Cpus.cpusPerThread : named
   const whole =
     perThread === null ? undefined : Cpus.vcpus(capabilities.cpus, { held: 0, perThread })
   const vcpus =
@@ -1933,7 +1948,7 @@ async function attend(
     }
     reported.push({ at: helloAt, ms: Date.now() - helloAt, name: 'runner.hello.call' })
   }
-  if (config.memoryOvercommit && (await availableMb()) === undefined)
+  if (config.memoryOvercommit && !config.isolate && (await availableMb()) === undefined)
     throw new MachineError(
       'this machine does not say what memory it has free, which --memory-overcommit admits by',
     )
@@ -1962,7 +1977,9 @@ async function attend(
       (config.memoryMb === undefined
         ? ' of the ' + capabilities.memory_mb + ' MB this runner may use'
         : '') +
-      (config.memoryOvercommit ? ' counted as the machine uses it, not as rows declare it' : '') +
+      (config.memoryOvercommit && !config.isolate
+        ? ' counted as the machine uses it, not as rows declare it'
+        : '') +
       ', ' +
       (vcpus === undefined
         ? 'the vCPUs rows declare not counted'
@@ -1997,10 +2014,17 @@ async function attend(
     vcpus,
   })
   if (overcommitting) log(overcommitting)
+  if (config.isolate && (config.memoryOvercommit || config.cpuOvercommit || perThread !== named))
+    log(
+      'run ' +
+        config.run +
+        ' isolates its rows: they run on the vCPUs and memory their tasks declare, at most one vCPU a hardware thread, not on what the machine uses',
+    )
 
   const load = async (): Promise<Admission.Load> => {
     const rows = everything()
-    const availableNow = config.memoryOvercommit && rows.length ? await availableMb() : undefined
+    const availableNow =
+      config.memoryOvercommit && byUse() && rows.length ? await availableMb() : undefined
     const others = await share()
     if (config.slots === undefined) capacity.slots = Cpus.slots(capabilities.cpus, others.slots)
     if (perThread !== null)
@@ -2013,7 +2037,7 @@ async function attend(
             Picker.slots(item.row.agent),
         0,
       )
-    const sample = config.cpuOvercommit ? await busy() : undefined
+    const sample = config.cpuOvercommit && byUse() ? await busy() : undefined
     const busyThreads =
       sample && sampled && sample.total > sampled.total
         ? ((sample.busy - sampled.busy) / (sample.total - sampled.total)) * capabilities.cpus

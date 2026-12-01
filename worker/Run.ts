@@ -2505,6 +2505,7 @@ export class Run extends DurableObject<Env> {
       ...(config.sandbox.cpusPerThread === undefined
         ? {}
         : { cpusPerThread: config.sandbox.cpusPerThread }),
+      ...(config.sandbox.isolate ? { isolate: true as const } : {}),
       leaseSec: config.limits.leaseSec,
       limits: {
         attachSec: config.limits.attachSec,

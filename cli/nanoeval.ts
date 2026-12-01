@@ -207,7 +207,7 @@ const usage = `nanoeval <command>
             [--fail-on regression|lost|any-failure]...
             (--agent ID=HARNESS:MODEL[:THINKING]... | --oracle) [--judge PROVIDER:MODEL[:THINKING]]
             [--attempts 1] [--provider local|e2b|gateway] [--backend auto|krun|ns|dir] [--slots N]
-            [--sandboxes 1] [--memory-mb N] [--cpus-per-thread N] [--slots-only]
+            [--sandboxes 1] [--memory-mb N] [--cpus-per-thread N] [--slots-only] [--no-isolate]
             [--network private|host] [--template NAME]
             [--sandbox-timeout-sec N] [--sandbox-lease-sec 300] [--runtime | --runtime-blob SHA256]
             [--sandbox-budget-usd 0] [--model-budget-usd N] [--setup-sec 600] [--attach-sec 60]
@@ -234,6 +234,15 @@ const usage = `nanoeval <command>
             --slots, a runner of the local provider has two slots for each hardware thread
             it may use, by its CPU affinity and the CPU quota of its control groups, less
             the slots of other runners on its machine, and a run on e2b or gateway takes 4.
+            A run isolates its rows: every runner and every sandbox of it admits a row only
+            while the vCPUs and memory its task declares are free beside what the rows in
+            flight declare, at most one vCPU a hardware thread, never by what the machine
+            uses, so a verifier that times the task runs on what the task asked for. Such a
+            run refuses --slots-only and --cpus-per-thread above 1, scale refuses
+            --memory-overcommit and --cpu-overcommit for it, and scale --max packs its
+            sandboxes by what rows declare; a runner attached with --memory-overcommit or
+            above one vCPU a thread admits its rows as if it had neither, and says so in its
+            log. --no-isolate makes a run without it, which takes all of those.
             With
             --backend auto, the default, each runner boots environment disks in microVMs
             (krun) where its machine has KVM and in namespaces (ns) where it has root. A task
@@ -535,7 +544,7 @@ const usage = `nanoeval <command>
             thread the runner says so in one line of its log. Without either, it takes
             what nanoeval run named for the run with the same two options.
             With --memory-overcommit it counts the memory its machine uses instead of the
-            memory its running rows declare: a row starts while the machine has free what
+            memory its running rows declare (not for a run that isolates its rows, see run): a row starts while the machine has free what
             the row declares beside what the runner leaves unused (the machine's memory
             less --memory-mb, a fifth of it by default). Rows that later fill what they
             declare can together ask for more than the machine has: the kernel then ends
@@ -837,8 +846,10 @@ const usage = `nanoeval <command>
             provider is not scaled on another. --max picks the cheapest template that fits
             each waiting row, opens as many sandboxes at once as the waiting rows fill while
             the budget and the access key's limit pay their first lease, admits rows in each
-            by what the machine uses (--memory-overcommit, --cpu-overcommit), and closes a
-            sandbox once no waiting row fits it. --all scales every run of the Worker that
+            by what the machine uses (--memory-overcommit, --cpu-overcommit) for a run made
+            with --no-isolate and by what rows declare for any other, and closes a sandbox
+            once no waiting row fits it. A run that isolates its rows refuses
+            --memory-overcommit, --cpu-overcommit and --cpus-per-thread above 1. --all scales every run of the Worker that
             has rows left, each with its share of --budget-usd by its rows left. On e2b a
             sandbox is bought by a lease and extended while its rows run, up to 24 hours,
             and a budget above what the access key may still spend is refused.
@@ -2331,6 +2342,7 @@ export function rerunConfig(
       ...(cpusPerThread === undefined ? {} : { cpusPerThread }),
       disks: from('disks', own.sandbox.disks, parent.sandbox.disks),
       ...(freeDiskMb === undefined ? {} : { freeDiskMb }),
+      ...(own.sandbox.isolate ? { isolate: true as const } : {}),
       ...(leaseSec === undefined ? {} : { leaseSec }),
       max: from('sandboxes', own.sandbox.max, parent.sandbox.max),
       ...(memoryMb === undefined ? {} : { memoryMb }),
@@ -2555,6 +2567,7 @@ async function main(
       'nanocode-ts-repository': { default: Revision.repositories.nanocodeTs, type: 'string' },
       network: { type: 'string' },
       'no-deadline': { default: false, type: 'boolean' },
+      'no-isolate': { default: false, type: 'boolean' },
       only: { multiple: true, type: 'string' },
       'only-file': { multiple: true, type: 'string' },
       open: { type: 'string' },
@@ -3949,6 +3962,7 @@ async function main(
         ...admission,
         disks: (values.disks ?? Config.disks(provider)) as 'keep' | 'remove',
         ...(values['free-disk-mb'] ? { freeDiskMb: Number(values['free-disk-mb']) } : {}),
+        ...(values['no-isolate'] ? {} : { isolate: true as const }),
         ...(values['sandbox-lease-sec'] ? { leaseSec: Number(values['sandbox-lease-sec']) } : {}),
         max: Number(values.sandboxes),
         ...(values['memory-mb'] ? { memoryMb: Number(values['memory-mb']) } : {}),
@@ -4075,6 +4089,14 @@ async function main(
             ', which a Worker of an earlier nanoeval does not know: the run was cancelled. Start the Worker of this checkout',
         )
       }
+    if (config.sandbox.isolate && (await api.config(created.id)).sandbox.isolate !== true) {
+      await api.cancel(created.id)
+      throw new Error(
+        'the Worker made run ' +
+          created.id +
+          ' without isolating its rows, which a Worker of an earlier nanoeval does not know: the run was cancelled. Start the Worker of this checkout, or make the run with --no-isolate',
+      )
+    }
     console.log(
       'run ' +
         created.id +
@@ -4187,7 +4209,10 @@ async function main(
     for (const [index, entry] of running.entries()) {
       const spent = Number((await api.status(entry.id))['spend']?.sandboxUsd ?? 0)
       const share = spent + (budgetUsd * left[index]!) / total
-      console.log(scaledLine(entry.id, await api.scale(entry.id, scaleBody(values, share))))
+      const isolated = (await api.config(entry.id)).sandbox.isolate === true
+      console.log(
+        scaledLine(entry.id, await api.scale(entry.id, scaleBody(values, share, isolated))),
+      )
     }
     return
   }
@@ -4301,7 +4326,11 @@ async function main(
   if (command === 'scale') {
     const scaled = await api.scale(
       run,
-      scaleBody(values, Number(required(values['budget-usd'], 'budget-usd'))),
+      scaleBody(
+        values,
+        Number(required(values['budget-usd'], 'budget-usd')),
+        (await api.config(run)).sandbox.isolate === true,
+      ),
     )
     console.log(scaledLine(run, scaled))
   }
@@ -4320,6 +4349,7 @@ async function main(
 export function scaleBody(
   values: Record<string, string | boolean | string[] | undefined>,
   budgetUsd: number,
+  isolated: boolean,
 ): Protocol.Scale {
   const text = (name: string) => (typeof values[name] === 'string' ? values[name] : undefined)
   const required = (value: string | undefined, name: string): string => {
@@ -4337,13 +4367,14 @@ export function scaleBody(
   if (provider !== 'e2b' && provider !== 'gateway')
     throw new Error('a run is scaled on the e2b or the gateway provider')
   const max = values['max'] === true
+  const byUse = max && !isolated
   if (max && text('template'))
     throw new Error('--max picks the template of each row: name --template or --max, not both')
   return {
     ...(max ? { auto: true as const } : {}),
     ...(text('backend') ? { backend: text('backend') as 'krun' | 'ns' } : {}),
     budgetUsd,
-    ...(max || values['cpu-overcommit'] ? { cpuOvercommit: true as const } : {}),
+    ...(byUse || values['cpu-overcommit'] ? { cpuOvercommit: true as const } : {}),
     ...(text('cpus-per-thread') ? { cpusPerThread: Number(text('cpus-per-thread')) } : {}),
     ...(text('sandbox-lease-sec')
       ? { leaseSec: seconds(text('sandbox-lease-sec'), 'sandbox-lease-sec') }
@@ -4352,7 +4383,7 @@ export function scaleBody(
       ? { max: Number(required(text('max-sandboxes'), 'max-sandboxes')) }
       : {}),
     ...(text('memory-mb') ? { memoryMb: Number(text('memory-mb')) } : {}),
-    ...(max || values['memory-overcommit'] ? { memoryOvercommit: true as const } : {}),
+    ...(byUse || values['memory-overcommit'] ? { memoryOvercommit: true as const } : {}),
     provider,
     ...(text('runtime-blob') ? { runtime: text('runtime-blob')! } : {}),
     ...(text('slots') ? { slots: Number(text('slots')) } : {}),
