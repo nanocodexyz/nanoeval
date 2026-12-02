@@ -182,6 +182,28 @@ export function unanswered(input: {
   }
 }
 
+export function unstarted(input: {
+  attachSec: number
+  now: number
+  report: { error?: string; kind?: string; status: string }
+  session: string
+  submittedAt: number
+}): string | undefined {
+  const { attachSec, now, report, submittedAt } = input
+  if (report.status !== 'queued' || now - submittedAt <= attachSec * 1000) return undefined
+  return (
+    queued +
+    ': the session ' +
+    input.session +
+    ' still had it queued ' +
+    (now - submittedAt) +
+    ' ms after the run submitted it, past the ' +
+    attachSec +
+    ' s a hand has to attach' +
+    (report.kind === undefined ? '' : ', ' + report.kind + ': ' + (report.error ?? ''))
+  )
+}
+
 export function infrastructure(input: {
   failure: Pick<Result.Failure, 'kind' | 'message'>
   statuses: readonly number[]
