@@ -227,3 +227,57 @@ test('a lease balances what a renewal pays twice against what a close leaves uns
   assert.equal(Config.leaseFor({ lifetimeSec: 30, maxSec: 3600, noticeSec: 60 }), 60)
   assert.equal(Config.leaseFor({ lifetimeSec: 600, maxSec: 3600, noticeSec: 60 }), 269)
 })
+
+test('an E2B scale or run takes no krun backend and no lease longer than E2B sells at a time', () => {
+  const krun = { limits: { leaseSec: 60 }, sandbox: { backend: 'krun' } } as Parameters<
+    typeof Config.scaled
+  >[0]
+  const body = { auto: true, budgetUsd: 5, provider: 'e2b' }
+  assert.throws(
+    () => Config.scaled(krun, body),
+    /the scale runs the krun backend, which needs \/dev\/kvm, and an E2B sandbox has none: name --backend ns/,
+  )
+  assert.deepEqual(Config.scaled(krun, { ...body, backend: 'ns' }).opened, { backend: 'ns' })
+  assert.deepEqual(Config.scaled(krun, { ...body, backend: 'krun', provider: 'gateway' }).opened, {
+    backend: 'krun',
+  })
+  assert.throws(
+    () => Config.scaled(krun, { ...body, backend: 'ns', leaseSec: 32_400 }),
+    /buys a lease of 32400 s, and E2B sells a sandbox for at most 3600 s at a time/,
+  )
+  assert.equal(Config.scaled(krun, { ...body, backend: 'ns', leaseSec: 3600 }).leaseSec, 3600)
+  const run = {
+    agents,
+    attempts: 1,
+    budget: { sandboxUsd: 5 },
+    eval: { name: 'samples' },
+    limits: { attachSec: 60, claims: 3, leaseSec: 60, setupSec: 600, stepRetries: 3 },
+    name: 'e2b',
+    sandbox: {
+      backend: 'krun',
+      max: 2,
+      network: 'private',
+      pollMs: 250,
+      provider: 'e2b',
+    },
+  }
+  assert.throws(() => Config.parse(run), /the run runs the krun backend/)
+  assert.equal(
+    Config.parse({ ...run, sandbox: { ...run.sandbox, opened: { backend: 'ns' } } }).sandbox
+      .provider,
+    'e2b',
+  )
+  assert.equal(
+    Config.parse({ ...run, sandbox: { ...run.sandbox, backend: 'auto' } }).sandbox.max,
+    2,
+  )
+  assert.equal(Config.parse({ ...run, sandbox: { ...run.sandbox, max: 0 } }).sandbox.max, 0)
+  assert.throws(
+    () =>
+      Config.parse({
+        ...run,
+        sandbox: { ...run.sandbox, leaseSec: 7200, opened: { backend: 'ns' } },
+      }),
+    /the run buys a lease of 7200 s/,
+  )
+})

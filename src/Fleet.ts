@@ -12,7 +12,48 @@ export type Shape = {
 export type Plan = {
   rows: Record<string, number>
   sandboxes: Record<string, number>
+  shortestSec: Record<string, number>
   unfit: number
+}
+
+export type Opened = {
+  backend: string
+  capable: boolean
+  inFlight: boolean
+  refused: string | null
+  template: string
+}
+
+export function refused(opened: readonly Opened[], backend: string): Map<string, string> {
+  const found = new Map<string, string>()
+  for (const sandbox of opened)
+    if (sandbox.backend === backend && sandbox.refused !== null)
+      found.set(sandbox.template, sandbox.refused)
+  for (const sandbox of opened)
+    if (sandbox.backend === backend && sandbox.capable) found.delete(sandbox.template)
+  return found
+}
+
+export function room(
+  opened: readonly Opened[],
+  input: { backend: string; template: string },
+): number {
+  const same = opened.filter(
+    (sandbox) => sandbox.backend === input.backend && sandbox.template === input.template,
+  )
+  if (same.some((sandbox) => sandbox.capable)) return Infinity
+  if (refused(same, input.backend).has(input.template)) return 0
+  return same.some((sandbox) => sandbox.inFlight) ? 0 : 1
+}
+
+export function lasting(
+  needs: readonly Need[],
+  reachSec: number,
+): { kept: Need[]; outlived: Need[] } {
+  return {
+    kept: needs.filter((need) => need.sec <= reachSec),
+    outlived: needs.filter((need) => need.sec > reachSec),
+  }
 }
 
 export function per(need: Need, shape: Shape): number {
@@ -55,13 +96,15 @@ export function plan(needs: readonly Need[], shapes: readonly Shape[], budgetUsd
   }
   const rows: Record<string, number> = {}
   const sandboxes: Record<string, number> = {}
+  const shortestSec: Record<string, number> = {}
   for (const shape of shapes) {
     const placed = chosen.get(shape.template)
     if (!placed) continue
     rows[shape.template] = placed.length
     sandboxes[shape.template] = pack(placed, shape)
+    shortestSec[shape.template] = Math.min(...placed.map((need) => need.sec))
   }
-  return { rows, sandboxes, unfit }
+  return { rows, sandboxes, shortestSec, unfit }
 }
 
 export function pack(needs: readonly Need[], shape: Shape): number {
