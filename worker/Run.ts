@@ -2285,12 +2285,16 @@ export class Run extends DurableObject<Env> {
       return await read
     } catch (error) {
       if (!(error instanceof Harness.LostError)) throw error
-      return this.forgotten(row, error.message)
+      return this.forgotten(row, { cause: 'no longer has its turn', said: error.message })
     }
   }
 
-  private async forgotten(row: Ledger.Attempt, said: string): Promise<never> {
+  private async forgotten(
+    row: Ledger.Attempt,
+    lost: { cause: string; said: string },
+  ): Promise<never> {
     const gone = Claim.gone
+    const { cause, said } = lost
     if (!Ledger.held(this.sql, { claim: row.claim!, id: row.id })) throw new Refusal(410, gone)
     Ledger.explain(this.sql, { claim: row.claim!, error: said })
     Timeline.add(this.sql, { at: Date.now(), attempt: row.id, name: 'attempt.forgotten' })
@@ -2301,7 +2305,9 @@ export class Run extends DurableObject<Env> {
         ? undefined
         : 'the attempt was claimed ' +
             row.claims +
-            ' times, the limit of the run, and the session of its last claim no longer has its turn: ' +
+            ' times, the limit of the run, and the session of its last claim ' +
+            cause +
+            ': ' +
             said,
     )
     throw new Refusal(410, gone + ': ' + said)
@@ -4319,6 +4325,15 @@ export class Run extends DurableObject<Env> {
         await Harness.cancel(this.env, session, requestId)
         return { error: refused.message, state: 'failed' }
       }
+      const unstarted = Retry.unstarted({
+        attachSec: this.config().limits.attachSec,
+        now,
+        report,
+        session,
+        submittedAt: current.phase_at!,
+      })
+      if (unstarted !== undefined && current.phase === 'run')
+        return this.forgotten(current, { cause: 'never started its turn', said: unstarted })
       if (now > current.deadline_at!) {
         await Harness.cancel(this.env, session, requestId)
         this.amend(row, {
