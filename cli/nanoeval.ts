@@ -6,6 +6,7 @@ import * as Path from 'node:path'
 import * as Readline from 'node:readline/promises'
 import * as Consumers from 'node:stream/consumers'
 import { parseArgs } from 'node:util'
+import * as Authored from '../datasets/Authored.ts'
 import * as Catalog from '../datasets/Catalog.ts'
 import * as Dataset from '../datasets/Dataset.ts'
 import * as Source from '../datasets/Source.ts'
@@ -157,6 +158,12 @@ const usage = `nanoeval <command>
             the terms of its provider.
   datasets  List the datasets that import knows, with the source each is pinned to and what
             was run end to end.
+  init      DIR [--rubric]
+            Write a starter authored task to DIR, which must not exist or be empty: prompt.md,
+            checks.mjs, a fixture and a solution, and with --rubric a rubric.md that the run's
+            judge grades. Run it with revision --task DIR or import --task DIR. An authored
+            task is converted into a Harbor task when it is imported: see Custom evals in the
+            README.
   overlay   (FILE | DIR)...
             Read nanoeval-overlay/1 candidates, each FILE or every .json file of each DIR,
             check their levers by the rules of run, and print --agent ID=HARNESS:MODEL:...
@@ -2605,6 +2612,7 @@ async function main(
       'sdk-fallback': { type: 'string' },
       serve: { default: false, type: 'boolean' },
       'sandbox-timeout-sec': { type: 'string' },
+      rubric: { default: false, type: 'boolean' },
       sandboxes: { default: '1', type: 'string' },
       'secret-command': { type: 'string' },
       seed: { type: 'string' },
@@ -3138,6 +3146,27 @@ async function main(
     return
   }
 
+  if (command === 'init') {
+    const directory = required(rest[0], 'DIR')
+    const present = await Fs.readdir(directory).catch(() => [])
+    if (present.length) throw new Error(directory + ' is not empty')
+    for (const [path, text] of Object.entries(Authored.starter({ rubric: values.rubric }))) {
+      const target = Path.join(directory, path)
+      await Fs.mkdir(Path.dirname(target), { recursive: true })
+      await Fs.writeFile(target, text, { mode: path.endsWith('.sh') ? 0o755 : 0o644 })
+    }
+    console.log(
+      'wrote ' +
+        directory +
+        ': edit prompt.md and checks.mjs' +
+        (values.rubric ? ' and rubric.md' : '') +
+        ', then nanoeval revision --task ' +
+        directory +
+        ' --agent NAME=PROVIDER:MODEL' +
+        (values.rubric ? ' --judge PROVIDER:MODEL' : ''),
+    )
+    return
+  }
   if (command === 'datasets') {
     for (const adapter of Catalog.adapters)
       console.log(
