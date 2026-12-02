@@ -91,6 +91,7 @@ type KeyRead = Gateway.KeyUsage & { at: number }
 type Meta = {
   cancelled: boolean
   createdAt: number
+  draining?: boolean
   budgetCapped?: { at: number; limitUsd: number; message: string }
   eval: { name: string; version: string }
   finishedAt: number | null
@@ -398,6 +399,21 @@ export class Run extends DurableObject<Env> {
         this.wake()
         this.ctx.waitUntil(this.tick())
         return json({ cancelled: true })
+      }
+      if (request.method === 'POST' && parts[0] === 'drain') {
+        const now = Date.now()
+        this.setMeta({ ...meta, draining: true })
+        for (const runner of this.runners()) {
+          if (
+            (runner.state === 'ready' || runner.state === 'starting') &&
+            runner.drained === null
+          ) {
+            this.update('runners', runner.id, { drained: 'drained by operator' })
+            Timeline.add(this.sql, { at: now, name: 'runner.drain', runner: runner.id })
+          }
+        }
+        this.holds.release((key) => key.startsWith('claim:'))
+        return json({ drained: true })
       }
       if (request.method === 'GET' && parts[0] === 'attempts' && parts[1]) {
         const row = Ledger.get(this.sql, decodeURIComponent(parts[1]))
@@ -4119,7 +4135,10 @@ export class Run extends DurableObject<Env> {
     const record = this.known(runner)
     if (this.sandboxes().some((row) => row.id === record.sandbox && row.state === 'ending'))
       return idle(true)
-    const drained = record.drained ?? this.drain(record, now)
+    const drained =
+      (meta.draining ? 'drained by operator' : undefined) ??
+      record.drained ??
+      this.drain(record, now)
     if (drained) return { ...idle(false), drained }
     this.measured(body.report)
     const diskOf = this.diskOf(this.sizes(), body.offer.disk?.cached)
@@ -5370,11 +5389,14 @@ export class Run extends DurableObject<Env> {
         .map((request) =>
           request['refusal'] === null ? {} : { refusal: request['refusal'] as Proxy.Refusal },
         )
+      const classified =
+        Retry.rejected({ failure, requests }) ?? Retry.unserved({ failure, requests }) ?? failure
+      const refusedByProvider =
+        classified.kind === 'agent' && Retry.safetyRefusal(classified.message)
       end = {
-        failure:
-          Retry.rejected({ failure, requests }) ?? Retry.unserved({ failure, requests }) ?? failure,
+        failure: refusedByProvider ? { ...classified, kind: 'agent_refusal' } : classified,
         ...(body.failure.oom ? { oomKills: body.failure.oom } : {}),
-        reward: null,
+        reward: refusedByProvider ? 0 : null,
       }
     } else throw new Refusal(400, 'finishing an attempt reports a verifier or a failure')
     const unowned = body.verifier ? await this.unowned(row) : undefined

@@ -802,3 +802,13 @@ test('a row that no runner took is unscheduled, under its kind and under the kin
   assert.equal(Result.unscheduled(row(undefined, 'failed')), false)
   assert.equal(Arms.classes.unscheduled, 'infrastructure')
 })
+
+test('outcome scores an agent_refusal with reward 0 as failed rather than errored', () => {
+  const refusal: Result.Failure = {
+    at: 1,
+    kind: 'agent_refusal',
+    message: 'Claude Messages: provider refused the request (stop_reason=refusal); turn stopped',
+  }
+  assert.equal(Result.outcome(0, refusal), 'failed')
+  assert.equal(Result.outcome(null, refusal), 'errored')
+})

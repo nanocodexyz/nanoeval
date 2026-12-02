@@ -369,3 +369,24 @@ test('an attempt that ends on limited answers is an error of the model provider 
   for (const kind of ['budget', 'cancelled', 'environment', 'verifier'] as const)
     assert.equal(Retry.throttled({ failure: { ...gaveUp, kind }, requests }), undefined)
 })
+
+test('safetyRefusal detects stop_reason=refusal and infrastructure never retries agent_refusal', () => {
+  assert.equal(
+    Retry.safetyRefusal(
+      'invalid task request: Claude Messages: provider refused the request (stop_reason=refusal); turn stopped',
+    ),
+    true,
+  )
+  assert.equal(Retry.safetyRefusal('the agent timed out'), false)
+  assert.equal(
+    Retry.infrastructure({
+      failure: {
+        kind: 'agent_refusal',
+        message:
+          'Claude Messages: provider refused the request (stop_reason=refusal); turn stopped',
+      },
+      statuses: [200],
+    }),
+    undefined,
+  )
+})

@@ -5,6 +5,7 @@ import * as Route from './Route.ts'
 export type FailureKind =
   | 'agent'
   | 'agent_out_of_memory'
+  | 'agent_refusal'
   | 'agent_timeout'
   | 'budget'
   | 'cancelled'
@@ -104,7 +105,8 @@ export type AgentSummary = {
 
 export function outcome(reward: number | null, failure: Failure | undefined): Attempt['outcome'] {
   if (reward === null) return 'errored'
-  if (failure && failure.kind !== 'agent_timeout') return 'errored'
+  if (failure && failure.kind !== 'agent_timeout' && failure.kind !== 'agent_refusal')
+    return 'errored'
   return reward === 1 ? 'passed' : 'failed'
 }
 

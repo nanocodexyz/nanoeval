@@ -203,7 +203,10 @@ export function verifier(input: verifier.Input): {
   const failure = found && bounded(found, input.ownSec)
   return {
     ...(failure ? { failure } : {}),
-    reward: failure && failure.kind !== 'agent_timeout' ? null : facts.reward,
+    reward:
+      failure && failure.kind !== 'agent_timeout' && failure.kind !== 'agent_refusal'
+        ? null
+        : facts.reward,
   }
 }
 

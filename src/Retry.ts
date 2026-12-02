@@ -142,6 +142,10 @@ export function modelRefused(failure: Pick<Result.Failure, 'kind' | 'message'>):
     : failure.kind === 'agent' && Fallback.refused(failure.message)
 }
 
+export function safetyRefusal(message: string): boolean {
+  return /\bstop_reason=refusal\b/i.test(message) || /provider refused the request/i.test(message)
+}
+
 export function stalled(input: {
   failure: Result.Failure
   oomKills?: number
@@ -209,7 +213,12 @@ export function infrastructure(input: {
   statuses: readonly number[]
 }): string | undefined {
   const { failure } = input
-  if (failure.kind === 'budget' || failure.kind === 'agent_timeout' || failure.kind === 'cancelled')
+  if (
+    failure.kind === 'budget' ||
+    failure.kind === 'agent_refusal' ||
+    failure.kind === 'agent_timeout' ||
+    failure.kind === 'cancelled'
+  )
     return undefined
   if (
     Verdict.full.test(failure.message) ||
