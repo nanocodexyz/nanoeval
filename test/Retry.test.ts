@@ -106,24 +106,21 @@ test('an agent that never started counts as an error of its slot and is retried'
   )
 })
 
-test('a turn its session still has queued past the time a hand has to attach never started, a turn that started is never judged so', () => {
+test('a turn its session still has queued past the time a slot has to come up never started, a turn that started is never judged so', () => {
   const session = 'run-a00008-2'
   const queued = { error: 'the run answered 503', kind: 'runtime', status: 'queued' }
   const at = (ms: number, report: Parameters<typeof Retry.unstarted>[0]['report']) =>
-    Retry.unstarted({ attachSec: 60, now: 1_000 + ms, report, session, submittedAt: 1_000 })
+    Retry.unstarted({ now: 1_000 + ms, report, session, setupSec: 1800, submittedAt: 1_000 })
   assert.equal(at(0, queued), undefined)
-  assert.equal(at(60_000, queued), undefined)
+  assert.equal(at(60_001, queued), undefined)
+  assert.equal(at(1_800_000, queued), undefined)
   assert.equal(
-    at(60_001, queued),
-    'the turn never started: the session run-a00008-2 still had it queued 60001 ms after the run submitted it, past the 60 s a hand has to attach, runtime: the run answered 503',
+    at(1_800_001, queued),
+    'the turn never started: the session run-a00008-2 still had it queued 1800001 ms after the run submitted it, past the 1800 s a slot has to come up, runtime: the run answered 503',
   )
   assert.equal(
-    at(2_700_000, { status: 'queued' }),
-    'the turn never started: the session run-a00008-2 still had it queued 2700000 ms after the run submitted it, past the 60 s a hand has to attach',
-  )
-  assert.equal(
-    at(60_001, { error: 'hand slot is not attached', kind: 'detached', status: 'queued' }),
-    'the turn never started: the session run-a00008-2 still had it queued 60001 ms after the run submitted it, past the 60 s a hand has to attach, detached: hand slot is not attached',
+    at(2_700_000, { error: 'hand slot is not attached', kind: 'detached', status: 'queued' }),
+    'the turn never started: the session run-a00008-2 still had it queued 2700000 ms after the run submitted it, past the 1800 s a slot has to come up, detached: hand slot is not attached',
   )
   for (const status of ['running', 'completed', 'failed', 'cancelled'])
     assert.equal(at(2_700_000, { status }), undefined, status)

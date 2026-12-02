@@ -4326,10 +4326,10 @@ export class Run extends DurableObject<Env> {
         return { error: refused.message, state: 'failed' }
       }
       const unstarted = Retry.unstarted({
-        attachSec: this.config().limits.attachSec,
         now,
         report,
         session,
+        setupSec: this.config().limits.setupSec,
         submittedAt: current.phase_at!,
       })
       if (unstarted !== undefined && current.phase === 'run')
