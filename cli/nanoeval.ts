@@ -3638,9 +3638,10 @@ async function main(
 
   if (command === 'sandbox') {
     const run = required(values.run, 'run')
+    const runConfig = await api.config(run)
     const runtime = values['runtime-blob']
       ? await api.blob(values['runtime-blob'])
-      : (await api.config(run)).sandbox.runtime
+      : runConfig.sandbox.runtime
     if (!runtime)
       throw new Error(
         'the run was created without --runtime: name a runner archive with --runtime-blob, which nanoeval runtime --publish prints, or a sandbox without this checkout cannot start its runner',
@@ -3655,6 +3656,10 @@ async function main(
           E2b.maxTimeoutSec +
           ' s: --sandbox-timeout-sec is the timeout the sandbox was opened with',
       )
+    if (values.open) {
+      const target = (values['runner-url'] ?? required(values.url, 'url')).replace(/\/+$/, '')
+      await Bootstrap.reachable(target, { timeoutMs: runConfig.limits.attachSec * 1000 })
+    }
     const opened = values.open
       ? await openE2b(values, {
           file: required(values.e2b, 'e2b'),
@@ -4561,6 +4566,10 @@ async function openE2b(
     pay: Paying.payer({
       account: payer.account,
       budget: Budget.create({ limitUsd: budgetUsd }),
+      depositUsd: Math.min(
+        budgetUsd,
+        E2b.usdPerSec(input.template) * input.timeoutSec + E2b.requestUsd,
+      ),
       key,
       maxDepositUsd: budgetUsd,
       onCharge: (charge) => void charges.push(charge),

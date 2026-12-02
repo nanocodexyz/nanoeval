@@ -91,6 +91,7 @@ type KeyRead = Gateway.KeyUsage & { at: number }
 type Meta = {
   cancelled: boolean
   createdAt: number
+  budgetCapped?: { at: number; limitUsd: number; message: string }
   eval: { name: string; version: string }
   finishedAt: number | null
   harness?: string
@@ -273,10 +274,12 @@ function room(runner: RunnerRow): boolean {
 
 export class Run extends DurableObject<Env> {
   private attended = false
+  private budget: Budget.Budget | undefined
   private readonly creating = new Set<number>()
   private readonly cursors = new Map<string, number>()
   private readonly driving = new Map<string, Promise<void>>()
   private readonly evidenced = new Map<string, Branch.Evidence | null>()
+  private readonly renewalRetries = new Map<number, Opening.RenewalRetry>()
   private readonly warmed = new Map<
     string,
     { at: number; deadline: NonNullable<Turn.Turn['deadline']> }
@@ -1271,7 +1274,7 @@ export class Run extends DurableObject<Env> {
   }
 
   private sandboxEnd(
-    sandbox: Pick<SandboxRow, 'created_at' | 'expires_at' | 'paid_until'>,
+    sandbox: Pick<SandboxRow, 'created_at' | 'expires_at' | 'paid_until' | 'state'>,
   ): number | null {
     return Admission.sandboxEnd(
       {
@@ -1281,7 +1284,7 @@ export class Run extends DurableObject<Env> {
       },
       {
         ...(this.config().sandbox.provider === 'e2b' ? { longestSec: E2b.maxLifetimeSec } : {}),
-        renews: this.renews(),
+        renews: this.renews() && sandbox.state !== 'ending',
       },
     )
   }
@@ -1547,7 +1550,27 @@ export class Run extends DurableObject<Env> {
     return { holders: holders.size, otherSec, runners: runners.length, wholeSec }
   }
 
-  private provider(): Sandbox.Provider {
+  private sandboxBudget(): Budget.Budget {
+    this.budget ??= Budget.create({
+      limit: () => this.config().budget.sandboxUsd,
+      limitUsd: this.config().budget.sandboxUsd,
+      spentUsd: this.spent(),
+    })
+    return this.budget
+  }
+
+  private openEstimateUsd(template?: string): number {
+    const config = this.config()
+    if (config.sandbox.provider !== 'e2b') return 0
+    const chosen = template ?? config.sandbox.template ?? E2b.defaultTemplate
+    const leaseSec = Math.min(
+      config.sandbox.leaseSec ?? config.sandbox.timeoutSec ?? E2b.maxTimeoutSec,
+      config.sandbox.timeoutSec ?? E2b.maxTimeoutSec,
+    )
+    return E2b.usdPerSec(chosen) * leaseSec + E2b.requestUsd
+  }
+
+  private provider(options?: { budget?: Budget.Budget; template?: string }): Sandbox.Provider {
     const config = this.config()
     if (config.sandbox.provider === 'local')
       return Local.create({
@@ -1555,7 +1578,7 @@ export class Run extends DurableObject<Env> {
         url: this.env.LOCAL_SANDBOX_URL!,
       })
 
-    const budget = Budget.create({ limitUsd: config.budget.sandboxUsd, spentUsd: this.spent() })
+    const budget = options?.budget ?? this.sandboxBudget()
     const onCharge = (charge: Payment.Charge, paid?: Payment.Paid) => {
       this.sql.run(
         'INSERT INTO payments (at, usd, detail, sandbox) VALUES (?, ?, ?, ?)',
@@ -1579,15 +1602,26 @@ export class Run extends DurableObject<Env> {
         ...(this.env.TEMPO_GATEWAY_URL ? { url: this.env.TEMPO_GATEWAY_URL } : {}),
       })
     const payer = Payment.signer(this.env)!
+    const leaseSec = Math.min(
+      config.sandbox.leaseSec ?? config.sandbox.timeoutSec ?? E2b.maxTimeoutSec,
+      config.sandbox.timeoutSec ?? E2b.maxTimeoutSec,
+    )
+    const template = options?.template ?? config.sandbox.template ?? E2b.defaultTemplate
+    const depositUsd = Math.min(
+      config.budget.sandboxUsd,
+      options?.template
+        ? E2b.usdPerSec(options.template) * leaseSec + E2b.requestUsd
+        : config.sandbox.templates
+          ? Math.max(...config.sandbox.templates.map((entry) => E2b.usdPerSec(entry))) * leaseSec +
+            E2b.requestUsd
+          : E2b.usdPerSec(template) * leaseSec + E2b.requestUsd,
+    )
     return E2b.create({
       pay: Payment.payer({
         account: payer.account,
         budget,
         ...(payer.kind === 'access' ? { key: payer.key } : {}),
-        depositUsd: config.sandbox.templates
-          ? Math.max(...config.sandbox.templates.map((template) => E2b.usdPerSec(template))) *
-            (config.sandbox.leaseSec ?? config.sandbox.timeoutSec ?? E2b.maxTimeoutSec)
-          : config.budget.sandboxUsd / Math.max(1, config.sandbox.max),
+        depositUsd,
         maxDepositUsd: config.budget.sandboxUsd,
         onCharge,
         wallet: this.wallet,
@@ -2673,7 +2707,7 @@ export class Run extends DurableObject<Env> {
     provider: Sandbox.Provider,
     row: SandboxRow,
     error: string,
-    unopened?: { passing: boolean; retryAfterSec?: number },
+    unopened?: { fatal?: boolean; passing: boolean; retryAfterSec?: number },
   ): Promise<void> {
     this.fail(row, error, unopened)
     await this.discard(provider, { ...row, error })
@@ -2682,7 +2716,7 @@ export class Run extends DurableObject<Env> {
   private fail(
     row: SandboxRow,
     error: string,
-    unopened?: { passing: boolean; retryAfterSec?: number },
+    unopened?: { fatal?: boolean; passing: boolean; retryAfterSec?: number },
   ): void {
     this.update('sandboxes', row.id, { error, state: 'failed' })
     if (row.runner !== null) {
@@ -2862,6 +2896,13 @@ export class Run extends DurableObject<Env> {
           origin.origin +
           ': name the address it reaches the Worker at with --runner-url',
       )
+    if (scaled.provider === 'e2b') {
+      try {
+        await Bootstrap.reachable(origin.origin, { timeoutMs: config.limits.attachSec * 1000 })
+      } catch (error) {
+        throw new Refusal(400, message(error))
+      }
+    }
     const longest = scaled.provider === 'e2b' ? E2b.maxLifetimeSec : Gateway.maxTimeoutSec
     if (scaled.timeoutSec !== undefined && scaled.timeoutSec > longest)
       throw new Refusal(
@@ -2911,7 +2952,13 @@ export class Run extends DurableObject<Env> {
       'config',
       JSON.stringify(next),
     )
-    const { restranded: _, strandedAt: __, ...rest } = this.meta()!
+    const {
+      budgetCapped: _capped,
+      opening: _opening,
+      restranded: _,
+      strandedAt: __,
+      ...rest
+    } = this.meta()!
     this.setMeta(rest)
     Timeline.add(this.sql, { at: Date.now(), name: 'run.scaled' })
     return {
@@ -2950,17 +2997,63 @@ export class Run extends DurableObject<Env> {
     return this.runnerConfig(runner)
   }
 
+  private recordBudgetCap(reason: string): void {
+    const limitUsd = this.config().budget.sandboxUsd
+    const meta = this.meta()!
+    if (meta.budgetCapped?.limitUsd !== limitUsd || meta.budgetCapped.message !== reason)
+      this.setMeta({ ...meta, budgetCapped: { at: Date.now(), limitUsd, message: reason } })
+    this.unplanned([reason])
+  }
+
+  private async preflightE2b(): Promise<boolean> {
+    const config = this.config()
+    if (config.sandbox.provider !== 'e2b') return true
+    const origin = new URL(config.sandbox.opened?.url ?? this.meta()!.publicUrl)
+    if (['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)) return true
+    try {
+      await Bootstrap.reachable(origin.origin, { timeoutMs: config.limits.attachSec * 1000 })
+      return true
+    } catch (error) {
+      const text = message(error)
+      this.setOpening(
+        Opening.failed(this.meta()!.opening, {
+          at: Date.now(),
+          fatal: Opening.fatal(error),
+          message: text,
+          passing: false,
+        }),
+      )
+      this.unplanned([text])
+      return false
+    }
+  }
+
   private async open(provider: Sandbox.Provider, template?: string): Promise<void> {
     const meta = this.meta()!
     const config = this.config()
+    const chosen =
+      template ??
+      config.sandbox.template ??
+      (config.sandbox.provider === 'e2b' ? E2b.defaultTemplate : undefined)
+    const estimate = this.openEstimateUsd(chosen)
+    let hold: Budget.Reservation | undefined
+    if (estimate > 0) {
+      try {
+        hold = this.sandboxBudget().reserve(estimate, 'sandbox.create')
+      } catch (error) {
+        if (Budget.isExceeded(error)) {
+          this.recordBudgetCap(message(error))
+          return
+        }
+        throw error
+      }
+    }
     const asked = Date.now()
     this.sql.run(
       'INSERT INTO sandboxes (state, created_at, template) VALUES (?, ?, ?)',
       'creating',
       asked,
-      template ??
-        config.sandbox.template ??
-        (config.sandbox.provider === 'e2b' ? E2b.defaultTemplate : null),
+      chosen ?? null,
     )
     const id = this.sql.all('SELECT MAX(id) AS id FROM sandboxes')[0]!['id'] as number
     this.creating.add(id)
@@ -2973,14 +3066,23 @@ export class Run extends DurableObject<Env> {
       }
     }
     try {
-      const created = await timed('sandbox.create', () =>
-        provider.create({
-          ...(config.sandbox.leaseSec === undefined ? {} : { leaseSec: config.sandbox.leaseSec }),
-          metadata: { nanoeval_run: meta.id, nanoeval_sandbox: String(id) },
-          template: template ?? config.sandbox.template,
-          timeoutSec: config.sandbox.timeoutSec!,
-        }),
-      )
+      const opener = hold
+        ? this.provider({ budget: hold.budget, ...(chosen ? { template: chosen } : {}) })
+        : provider
+      let created: Sandbox.Created
+      try {
+        created = await timed('sandbox.create', () =>
+          opener.create({
+            ...(config.sandbox.leaseSec === undefined ? {} : { leaseSec: config.sandbox.leaseSec }),
+            metadata: { nanoeval_run: meta.id, nanoeval_sandbox: String(id) },
+            template: template ?? config.sandbox.template,
+            timeoutSec: config.sandbox.timeoutSec!,
+          }),
+        )
+      } finally {
+        hold?.release()
+        hold = undefined
+      }
       const handle = created.handle
       const expiresAt =
         created.expiresAt === null
@@ -3053,13 +3155,22 @@ export class Run extends DurableObject<Env> {
           }),
         )
       } else if (row.state !== 'failed') {
-        const retryAfterSec = Opening.retryAfterSec(error)
-        await this.failSandbox(provider, row, message(error), {
-          passing: row.handle === null && Opening.passing(error),
-          ...(row.handle === null && retryAfterSec !== undefined ? { retryAfterSec } : {}),
-        })
+        if (row.handle === null && Budget.isExceeded(error)) {
+          const text = message(error)
+          this.fail(row, text)
+          this.recordBudgetCap(text)
+        } else {
+          const retryAfterSec = Opening.retryAfterSec(error)
+          const fatal = Opening.fatal(error)
+          await this.failSandbox(provider, row, message(error), {
+            ...(fatal ? { fatal: true } : {}),
+            passing: !fatal && row.handle === null && Opening.passing(error),
+            ...(row.handle === null && retryAfterSec !== undefined ? { retryAfterSec } : {}),
+          })
+        }
       }
     } finally {
+      hold?.release()
       this.creating.delete(id)
     }
   }
@@ -3204,7 +3315,19 @@ export class Run extends DurableObject<Env> {
     const ready = this.runners().filter(
       (runner) => runner.state === 'ready' && !ending.has(runner.id) && !drained.has(runner.id),
     )
-    const serving = ready.length > 0 || live.some((sandbox) => sandbox.state === 'ready')
+    const serving =
+      ready.length > 0 ||
+      live.some(
+        (sandbox) =>
+          sandbox.state === 'ready' ||
+          sandbox.state === 'starting' ||
+          (sandbox.state === 'creating' && sandbox.handle !== null),
+      )
+    const capped = this.meta()!.budgetCapped
+    if (capped && capped.limitUsd === config.budget.sandboxUsd) {
+      this.unplanned([capped.message])
+      return
+    }
     const known = this.meta()!.opening
     const opening = Opening.seen(known, { now, stranded: unclaimed.length > 0 && !serving })
     if (opening !== known) this.setOpening(opening)
@@ -3217,11 +3340,15 @@ export class Run extends DurableObject<Env> {
       return action === 'end' ? undefined : this.fleet(provider, { live, ready, rows: unclaimed })
     if (action === 'end') {
       const last = Opening.ended(opening!, { limits: config.limits, now })
+      if (last.startsWith('Budget.ExceededError')) {
+        this.recordBudgetCap(last)
+        return
+      }
       for (const row of unclaimed)
         await this.complete(row, {
           failure: {
             at: Date.now(),
-            kind: last.startsWith('Budget.ExceededError') ? 'budget' : 'environment',
+            kind: 'environment',
             message: last,
           },
           reward: null,
@@ -3264,8 +3391,25 @@ export class Run extends DurableObject<Env> {
       config.sandbox.provider === 'local' ? Infinity : Fleet.room(opened, { backend, template }),
     )
     if (wanted < 1) return
+    const estimate = this.openEstimateUsd(template)
+    const affordable =
+      estimate > 0 ? Math.floor(Math.max(0, this.uncommitted()) / estimate) : Infinity
+    if (estimate > 0 && affordable < 1) {
+      this.recordBudgetCap(
+        'sandbox budget left ($' +
+          Math.max(0, this.uncommitted()).toFixed(4) +
+          ') is less than one ' +
+          template +
+          ' sandbox ($' +
+          estimate.toFixed(4) +
+          ')',
+      )
+      return
+    }
+    const openings = Math.min(wanted, affordable)
     if (await this.adopt(true)) return
-    await Promise.all(Array.from({ length: wanted }, () => this.open(provider)))
+    if (!(await this.preflightE2b())) return
+    await Promise.all(Array.from({ length: openings }, () => this.open(provider)))
   }
 
   private shapes(): Fleet.Shape[] {
@@ -3361,6 +3505,7 @@ export class Run extends DurableObject<Env> {
       config.sandbox.timeoutSec!,
     )
     const wave: string[] = []
+    let budgetShort = false
     for (const shape of [...shapes].sort((left, right) => left.usdPerSec - right.usdPerSec)) {
       const wanted = Math.min(
         (planned.sandboxes[shape.template] ?? 0) - busy(shape.template),
@@ -3369,31 +3514,40 @@ export class Run extends DurableObject<Env> {
       const rowSec = Math.min(planned.shortestSec[shape.template] ?? 0, config.sandbox.timeoutSec!)
       for (let n = 0; n < wanted && left > 0; n++) {
         const first = shape.usdPerSec * Math.max(leaseSec, rowSec) + E2b.requestUsd
-        if (first > usd) break
+        if (first > usd) {
+          budgetShort = true
+          break
+        }
         usd -= first
         left--
         wave.push(shape.template)
       }
     }
-    if (!wave.length) return
+    if (!wave.length) {
+      if (budgetShort)
+        this.unplanned([
+          ...[...refused].map(([template, error]) => this.refusedReason(template, error)),
+          ...(outlived.length
+            ? [this.outlivedReason(outlived.length, Math.max(...outlived.map((need) => need.sec)))]
+            : []),
+          'sandbox budget left ($' +
+            Math.max(0, this.uncommitted()).toFixed(4) +
+            ') cannot open another sandbox',
+        ])
+      return
+    }
+    if (!(await this.preflightE2b())) return
     Timeline.add(this.sql, { at: Date.now(), name: 'fleet.wave' })
     this.ctx.waitUntil(Promise.all(wave.map((template) => this.open(provider, template))))
   }
 
   private uncommitted(): number {
-    const config = this.config()
-    const creating = this.sandboxes().filter((sandbox) => sandbox.state === 'creating')
-    const leaseSec = Math.min(
-      config.sandbox.leaseSec ?? config.sandbox.timeoutSec ?? E2b.maxTimeoutSec,
-      config.sandbox.timeoutSec ?? E2b.maxTimeoutSec,
-    )
-    const pending = creating.reduce(
-      (total, sandbox) => total + E2b.usdPerSec(this.templateOf(sandbox)) * leaseSec,
-      0,
-    )
+    const budget = this.sandboxBudget()
     const key = this.meta()!.wallet
-    const budget = config.budget.sandboxUsd - this.spent() - this.owed() - pending
-    return key?.remainingUsd === undefined ? budget : Math.min(budget, key.remainingUsd - pending)
+    const left = budget.remaining() - this.owed()
+    return key?.remainingUsd === undefined
+      ? left
+      : Math.min(left, key.remainingUsd - budget.reservedUsd - this.owed())
   }
 
   private wanting(): boolean {
@@ -3580,9 +3734,7 @@ export class Run extends DurableObject<Env> {
     const failed: SandboxRow[] = []
     const leased = (id: number) => {
       const row = this.sandboxes().find((candidate) => candidate.id === id)
-      return row && ['creating', 'ending', 'ready', 'starting'].includes(row.state)
-        ? row
-        : undefined
+      return row && ['creating', 'ready', 'starting'].includes(row.state) ? row : undefined
     }
     const idle = (record: SandboxRow) =>
       config.sandbox.templates !== undefined &&
@@ -3594,6 +3746,8 @@ export class Run extends DurableObject<Env> {
       const record = leased(id)
       if (!record) continue
       if (record.paid_until === null || record.expires_at === null || idle(record)) continue
+      const waiting = this.renewalRetries.get(id)
+      if (waiting && Date.now() < waiting.nextAt) continue
       const left = record.paid_until - Date.now()
       if (left <= 0 || left > config.limits.leaseSec * 1000) continue
       const seconds = Math.min(
@@ -3601,11 +3755,11 @@ export class Run extends DurableObject<Env> {
         Math.floor((record.expires_at - record.paid_until) / 1000),
       )
       if (seconds < 1) {
-        if (record.state !== 'ending')
-          this.update('sandboxes', record.id, {
-            error: 'its lease runs to the end of the lifetime it was created with',
-            state: 'ending',
-          })
+        this.renewalRetries.delete(id)
+        this.update('sandboxes', record.id, {
+          error: 'its lease runs to the end of the lifetime it was created with',
+          state: 'ending',
+        })
         continue
       }
       try {
@@ -3613,50 +3767,52 @@ export class Run extends DurableObject<Env> {
           { ...(JSON.parse(record.handle!) as Sandbox.Handle), paidUntil: record.paid_until },
           seconds,
         )
+        this.renewalRetries.delete(id)
         const current = leased(id)
         if (!current) continue
-        const runner = this.runners().find((candidate) => candidate.id === current.runner)
         this.update('sandboxes', id, {
           error: null,
           paid_until: renewed.paidUntil,
-          ...(current.state === 'ending'
-            ? { state: runner?.state === 'ready' ? 'ready' : 'starting' }
-            : {}),
         })
       } catch (error) {
         const current = leased(id)
         if (!current) continue
-        const ends = Gateway.endsAt(error)
-        if (ends !== undefined && ends < current.expires_at! && ends > current.created_at) {
-          this.update('sandboxes', id, { expires_at: ends })
+        const outcome = Opening.renewal(error, {
+          createdAt: current.created_at,
+          expiresAt: current.expires_at!,
+          now: Date.now(),
+          pollMs: config.sandbox.pollMs,
+          previous: this.renewalRetries.get(id),
+          stepRetries: config.limits.stepRetries,
+        })
+        if (outcome.action === 'shorten') {
+          this.renewalRetries.delete(id)
+          this.update('sandboxes', id, { expires_at: outcome.endsAt })
           continue
         }
-        const refused =
-          error instanceof Gateway.RefusedError || error instanceof E2b.RefusedError
-            ? error.status
-            : undefined
-        const unsold =
-          error instanceof Budget.ExceededError ||
-          (refused !== undefined && refused !== 404) ||
-          error instanceof Gateway.UnpricedError
-        const passing = refused !== undefined && (refused === 429 || refused >= 500)
-        if (refused !== undefined && refused !== 404 && !passing && !this.meta()!.unrenewed)
-          this.setMeta({ ...this.meta()!, unrenewed: { at: Date.now(), message: message(error) } })
-        if (unsold)
-          this.update('sandboxes', id, {
-            error: message(error),
-            ...(passing ? {} : { state: 'ending' }),
-          })
-        else {
-          this.fail(
-            current,
-            message(error),
-            current.state === 'creating' || current.state === 'starting'
-              ? { passing: false }
-              : undefined,
-          )
-          failed.push({ ...current, error: message(error) })
+        if (outcome.action === 'back_off') {
+          this.renewalRetries.set(id, outcome.retry)
+          this.update('sandboxes', id, { error: message(error) })
+          continue
         }
+        this.renewalRetries.delete(id)
+        if (outcome.action === 'ending') {
+          if (outcome.unrenewed && !this.meta()!.unrenewed)
+            this.setMeta({
+              ...this.meta()!,
+              unrenewed: { at: Date.now(), message: message(error) },
+            })
+          this.update('sandboxes', id, { error: message(error), state: 'ending' })
+          continue
+        }
+        this.fail(
+          current,
+          message(error),
+          current.state === 'creating' || current.state === 'starting'
+            ? { passing: false }
+            : undefined,
+        )
+        failed.push({ ...current, error: message(error) })
       }
     }
     return failed

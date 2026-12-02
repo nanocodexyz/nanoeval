@@ -156,3 +156,81 @@ test('requests that cost more than any before them pass the budget by what they 
     'a first response slower than the wait lets the first request of each row go',
   )
 })
+
+test('atomic reservations prevent concurrent sandbox waves from overshooting the budget cap', async () => {
+  const budget = Budget.create({ limitUsd: 24 })
+  const each = 0.50635
+  let opened = 0
+  let refused = 0
+  await Promise.all(
+    Array.from({ length: 60 }, async () => {
+      let hold: Budget.Reservation
+      try {
+        hold = budget.reserve(each, 'sandbox.create')
+      } catch (error) {
+        assert.equal(Budget.isExceeded(error), true)
+        refused++
+        return
+      }
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+        hold.budget.charge(each, 'Create sandbox')
+        opened++
+      } finally {
+        hold.release()
+      }
+    }),
+  )
+  assert.equal(opened, 47)
+  assert.equal(refused, 13)
+  assert.equal(budget.reservedUsd, 0)
+  assert.ok(budget.spentUsd <= 24)
+  assert.ok(Math.abs(budget.spentUsd - 47 * each) < 1e-6)
+})
+
+test('a reservation reconciles actual cost, releases unused funds and respects dynamic limits', () => {
+  let cap = 1
+  const budget = Budget.create({ limit: () => cap, limitUsd: cap })
+  const first = budget.reserve(0.6, 'sandbox.create')
+  assert.equal(budget.reservedUsd, 0.6)
+  assert.equal(budget.remaining(), 0.4)
+  assert.throws(() => budget.reserve(0.5, 'sandbox.create'), Budget.ExceededError)
+
+  first.budget.charge(0.45, 'Create sandbox')
+  assert.equal(budget.spentUsd, 0.45)
+  assert.equal(budget.reservedUsd, 0.15)
+  first.release()
+  first.release()
+  assert.equal(budget.reservedUsd, 0)
+  assert.equal(budget.remaining(), 0.55)
+
+  const failed = budget.reserve(0.5, 'sandbox.create')
+  assert.equal(budget.remaining(), 0.05)
+  failed.release()
+  assert.equal(budget.reservedUsd, 0)
+  assert.equal(budget.remaining(), 0.55)
+
+  const tighter = budget.reserve(0.3, 'sandbox.create')
+  tighter.budget.charge(0.5, 'Create sandbox')
+  assert.equal(budget.spentUsd, 0.95)
+  assert.equal(budget.reservedUsd, 0)
+  tighter.release()
+  assert.equal(budget.remaining(), 0.05)
+
+  cap = 2
+  assert.equal(budget.limitUsd, 2)
+  assert.equal(budget.remaining(), 1.05)
+})
+
+test('Budget.isExceeded finds ExceededError directly or wrapped in cause chains', () => {
+  const inner = new Budget.ExceededError('over budget')
+  const wrapped = new Error('payment failed', { cause: inner })
+  const deep = new Error('outer', { cause: wrapped })
+  assert.equal(Budget.isExceeded(inner), true)
+  assert.equal(Budget.isExceeded(wrapped), true)
+  assert.equal(Budget.isExceeded(deep), true)
+  assert.equal(Budget.isExceeded(new Error('other')), false)
+  const cycle = new Error('loop')
+  cycle.cause = cycle
+  assert.equal(Budget.isExceeded(cycle), false)
+})

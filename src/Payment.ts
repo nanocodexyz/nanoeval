@@ -5,7 +5,7 @@ import { createClient, http } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { tempo as mainnet, tempoModerato } from 'viem/chains'
 import { Actions, Account as TempoAccount } from 'viem/tempo'
-import type * as Budget from './Budget.ts'
+import * as Budget from './Budget.ts'
 import type * as Sql from './Sql.ts'
 
 export type Charge = {
@@ -105,6 +105,21 @@ export function usd(amount: string): number {
   if (!/^\d+$/.test(amount))
     throw new Error('a charge amount is a base-unit integer, not ' + amount)
   return Number(BigInt(amount)) / 10 ** decimals
+}
+
+export function depositRaw(input: {
+  amount: bigint
+  depositUsd?: number
+  maxDepositUsd?: number
+}): string | undefined {
+  const step = BigInt(Math.round((input.depositUsd ?? 0) * 10 ** decimals))
+  const cap =
+    input.maxDepositUsd === undefined
+      ? undefined
+      : BigInt(Math.round(input.maxDepositUsd * 10 ** decimals))
+  const bounded = cap === undefined ? step : step > cap ? cap : step
+  if (bounded <= 0n) return undefined
+  return String(input.amount > bounded ? input.amount : bounded)
 }
 
 export function memory(): Kv {
@@ -279,30 +294,75 @@ export function expiry(held: Key): number | undefined {
 }
 
 export function payable(held: Key | undefined) {
-  const tokens = held ? limits(held)?.map((entry) => entry.token) : undefined
+  const heldLimits = held ? limits(held) : undefined
   return <const T extends { challenge: { request?: unknown } }>(candidate: T): boolean => {
     if (!held) return true
     const request = candidate.challenge.request as {
+      amount?: unknown
       currency?: unknown
       methodDetails?: { chainId?: unknown }
     }
-    if (request.methodDetails?.chainId !== held.chainId) return false
-    return (
-      tokens === undefined ||
-      (typeof request.currency === 'string' && tokens.includes(request.currency.toLowerCase()))
-    )
+    const chainId = request.methodDetails?.chainId ?? mainnet.id
+    if (Number(chainId) !== held.chainId) return false
+    if (heldLimits === undefined) return true
+    const currency = request.currency
+    if (typeof currency !== 'string') return false
+    const entry = heldLimits.find((item) => item.token === currency.toLowerCase())
+    if (!entry || entry.limit <= 0n) return false
+    if (typeof request.amount === 'string' && /^\d+$/.test(request.amount))
+      return entry.limit >= BigInt(request.amount)
+    return true
   }
 }
 
 export function prefer<const T extends { challenge: { intent: string; request?: unknown } }>(
   candidates: readonly T[],
-  held?: Key,
+  held?: Key | prefer.Options,
 ): T[] {
-  const able = candidates.filter(payable(held))
-  return [
-    ...able.filter((candidate) => candidate.challenge.intent === 'session'),
-    ...able.filter((candidate) => candidate.challenge.intent !== 'session'),
-  ]
+  const options: prefer.Options = held && 'keyAuthorization' in held ? { key: held } : (held ?? {})
+  const preferredCurrencies =
+    options.currencies?.map((currency) => currency.toLowerCase()) ??
+    (options.key ? limits(options.key)?.map((entry) => entry.token) : undefined)
+  const rankCurrency = (currency: unknown): number => {
+    if (!preferredCurrencies?.length || typeof currency !== 'string') return 0
+    const index = preferredCurrencies.indexOf(currency.toLowerCase())
+    return index === -1 ? preferredCurrencies.length : index
+  }
+  const able = candidates.filter(
+    (candidate) =>
+      payable(options.key)(candidate) && !options.skip?.has(offerKey(candidate.challenge)),
+  )
+  return [...able].sort((left, right) => {
+    const leftOpen =
+      options.wallet && options.origin && left.challenge.intent === 'session'
+        ? Number(!hasOpenChannel(options.wallet, options.origin, left.challenge.request))
+        : 1
+    const rightOpen =
+      options.wallet && options.origin && right.challenge.intent === 'session'
+        ? Number(!hasOpenChannel(options.wallet, options.origin, right.challenge.request))
+        : 1
+    if (leftOpen !== rightOpen) return leftOpen - rightOpen
+    const leftIntent = left.challenge.intent === 'session' ? 0 : 1
+    const rightIntent = right.challenge.intent === 'session' ? 0 : 1
+    if (leftIntent !== rightIntent) return leftIntent - rightIntent
+    const leftCurrency = rankCurrency(
+      (left.challenge.request as { currency?: unknown } | undefined)?.currency,
+    )
+    const rightCurrency = rankCurrency(
+      (right.challenge.request as { currency?: unknown } | undefined)?.currency,
+    )
+    return leftCurrency - rightCurrency
+  })
+}
+
+export declare namespace prefer {
+  type Options = {
+    currencies?: readonly string[]
+    key?: Key
+    origin?: string
+    skip?: ReadonlySet<string>
+    wallet?: Wallet
+  }
 }
 
 export function short(held: Wallet, paid: Paid) {
@@ -354,6 +414,11 @@ export function payer(
     return response
   }
   const step = BigInt(Math.round((options.depositUsd ?? 0) * 10 ** decimals))
+  const cap =
+    options.maxDepositUsd === undefined
+      ? undefined
+      : BigInt(Math.round(options.maxDepositUsd * 10 ** decimals))
+  const bounded = cap === undefined ? step : step > cap ? cap : step
   const methods = [
     tempo.session({
       account: options.account,
@@ -361,60 +426,108 @@ export function payer(
       ...(options.maxDepositUsd === undefined
         ? {}
         : { maxDeposit: options.maxDepositUsd.toFixed(decimals) }),
-      topUpAmount: (Number(step > 0n ? step : 1n) / 10 ** decimals).toFixed(decimals),
+      topUpAmount: (Number(bounded > 0n ? bounded : 1n) / 10 ** decimals).toFixed(decimals),
     }),
     tempo.charge({
       account: options.account,
       ...(options.key ? { resolveAccount: proofSigner(options.key) } : {}),
     }),
   ]
-  const pay = (input: string, init?: RequestInit): Promise<Response> => {
+  const pay = async (input: string, init?: RequestInit): Promise<Response> => {
     const paid: Paid = {
       ...(typeof init?.body === 'string' ? { body: init.body } : {}),
       method: (init?.method ?? 'GET').toUpperCase(),
       url: input,
     }
-    return Mppx.create({
-      fetch: recording,
-      methods,
-      onChallenge: async (challenge, helpers) => {
-        const request = challenge.request as { amount?: unknown; currency?: unknown }
-        const charge: Charge = {
-          amount: String(request.amount),
-          currency: String(request.currency),
-          description: challenge.description ?? '',
-          intent: challenge.intent,
-          method: challenge.method,
-          realm: challenge.realm,
-          usd: usd(String(request.amount)),
+    const origin = new URL(input).origin
+    const skipped = new Set<string>()
+    for (;;) {
+      let attempted: string | undefined
+      let credentialSent = false
+      let remainingOffers = 0
+      try {
+        return await Mppx.create({
+          fetch: recording,
+          methods,
+          onChallenge: async (challenge, helpers) => {
+            const request = challenge.request as { amount?: unknown; currency?: unknown }
+            const charge: Charge = {
+              amount: String(request.amount),
+              currency: String(request.currency),
+              description: challenge.description ?? '',
+              intent: challenge.intent,
+              method: challenge.method,
+              realm: challenge.realm,
+              usd: usd(String(request.amount)),
+            }
+            if (short(held, paid)({ challenge })) {
+              attempted = offerKey(challenge)
+              throw new ShortError(
+                'the channel holds less than a voucher of ' +
+                  charge.amount +
+                  ' for ' +
+                  paid.method +
+                  ' ' +
+                  paid.url +
+                  ' needs, and mppx posts its top-up to that URL, which takes only ' +
+                  paid.method,
+              )
+            }
+            options.budget.charge(charge.usd, charge.description || challenge.realm)
+            const amount = BigInt(charge.amount)
+            const needsOpen =
+              challenge.intent === 'session' && !hasOpenChannel(held, origin, challenge.request)
+            const openingDeposit = needsOpen
+              ? depositRaw({
+                  amount,
+                  ...(options.depositUsd === undefined ? {} : { depositUsd: options.depositUsd }),
+                  ...(options.maxDepositUsd === undefined
+                    ? {}
+                    : { maxDepositUsd: options.maxDepositUsd }),
+                })
+              : undefined
+            let credential: string
+            try {
+              credential = await (
+                helpers.createCredential as (context?: unknown) => Promise<string>
+              )(openingDeposit === undefined ? undefined : { depositRaw: openingDeposit })
+            } catch (error) {
+              options.budget.refund(charge.usd, charge.description || challenge.realm)
+              attempted = offerKey(challenge)
+              throw error
+            }
+            credentialSent = true
+            await options.onCharge(charge, paid)
+            return credential
+          },
+          orderChallenges: (candidates) => {
+            const ordered = prefer(candidates, {
+              ...(options.currencies ? { currencies: options.currencies } : {}),
+              ...(options.key ? { key: options.key } : {}),
+              origin,
+              skip: skipped,
+              wallet: held,
+            })
+            remainingOffers = Math.max(0, ordered.length - 1)
+            return ordered
+          },
+          polyfill: false,
+          ...(options.trustedRealms ? { trustedTempoProofRealms: options.trustedRealms } : {}),
+        }).fetch(input, init)
+      } catch (error) {
+        if (
+          !credentialSent &&
+          attempted !== undefined &&
+          remainingOffers > 0 &&
+          !Budget.isExceeded(error) &&
+          !skipped.has(attempted)
+        ) {
+          skipped.add(attempted)
+          continue
         }
-        if (short(held, paid)({ challenge }))
-          throw new ShortError(
-            'the channel holds less than a voucher of ' +
-              charge.amount +
-              ' for ' +
-              paid.method +
-              ' ' +
-              paid.url +
-              ' needs, and mppx posts its top-up to that URL, which takes only ' +
-              paid.method,
-          )
-        options.budget.charge(charge.usd, charge.description || challenge.realm)
-        const amount = BigInt(charge.amount)
-        const credential = await (
-          helpers.createCredential as (context?: unknown) => Promise<string>
-        )(
-          challenge.intent === 'session' && !held.kv.keys(channelPrefix).length
-            ? { depositRaw: String(amount > step ? amount : step) }
-            : undefined,
-        )
-        await options.onCharge(charge, paid)
-        return credential
-      },
-      orderChallenges: (candidates) => prefer(candidates, options.key),
-      polyfill: false,
-      ...(options.trustedRealms ? { trustedTempoProofRealms: options.trustedRealms } : {}),
-    }).fetch(input, init)
+        throw error
+      }
+    }
   }
   return (input, init) => {
     const urgent = (init?.method ?? 'GET').toUpperCase() !== 'POST' || input.endsWith('/timeout')
@@ -426,6 +539,7 @@ export declare namespace payer {
   type Options = {
     account: Account
     budget: Budget.Budget
+    currencies?: readonly string[]
     depositUsd?: number
     fetch?: typeof fetch
     key?: Key
@@ -441,38 +555,48 @@ export function open(held: Wallet): number {
 }
 
 export async function close(options: close.Options): Promise<close.ReturnType> {
-  const send =
-    options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init))
-  const method = (origin: string | undefined) =>
-    tempo.session({
-      account: options.account,
-      channelStore: options.wallet.channels,
-      ...(origin === undefined ? {} : { origin }),
-    })
-  const probes = options.wallet.kv
-    .keys(probePrefix)
-    .map((key) => JSON.parse(options.wallet.kv.get(key)!) as Probe)
-  const closed: Closed[] = []
-  const unclosed: Unclosed[] = []
-  for (const key of options.wallet.kv.keys(channelPrefix)) {
-    const value = options.wallet.kv.get(key)
-    const entry = value === undefined ? undefined : restored(JSON.parse(value) as StoredEntry)
-    if (!entry?.opened) {
-      options.wallet.kv.delete(key)
-      continue
-    }
-    try {
-      closed.push(await closeOne({ entry, method, probes, send }))
-      options.wallet.kv.delete(key)
-    } catch (error) {
-      options.wallet.kv.set(key, value!)
-      unclosed.push({
-        channelId: entry.channelId,
-        error: error instanceof Error ? error.message : String(error),
+  return options.wallet.lock.run(async () => {
+    const send =
+      options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init))
+    const method = (origin: string | undefined) =>
+      tempo.session({
+        account: options.account,
+        channelStore: options.wallet.channels,
+        ...(origin === undefined ? {} : { origin }),
       })
+    const probes = options.wallet.kv
+      .keys(probePrefix)
+      .map((key) => JSON.parse(options.wallet.kv.get(key)!) as Probe)
+      .sort((left, right) => {
+        const leftPath = new URL(left.url).pathname
+        const rightPath = new URL(right.url).pathname
+        return (
+          leftPath.split('/').filter(Boolean).length -
+            rightPath.split('/').filter(Boolean).length || leftPath.length - rightPath.length
+        )
+      })
+    const closed: Closed[] = []
+    const unclosed: Unclosed[] = []
+    for (const key of options.wallet.kv.keys(channelPrefix)) {
+      const value = options.wallet.kv.get(key)
+      const entry = value === undefined ? undefined : restored(JSON.parse(value) as StoredEntry)
+      if (!entry?.opened) {
+        options.wallet.kv.delete(key)
+        continue
+      }
+      try {
+        closed.push(await closeOne({ entry, method, probes, send }))
+        options.wallet.kv.delete(key)
+      } catch (error) {
+        options.wallet.kv.set(key, value!)
+        unclosed.push({
+          channelId: entry.channelId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
     }
-  }
-  return { closed, unclosed }
+    return { closed, unclosed }
+  }, true)
 }
 
 export declare namespace close {
@@ -493,73 +617,131 @@ async function closeOne(input: {
   const entry = input.entry
   const same = (left: unknown, right: string) =>
     typeof left === 'string' && left.toLowerCase() === right.toLowerCase()
+  let lastError: Error | undefined
   for (const probe of input.probes) {
     if (entry.origin !== undefined && new URL(probe.url).origin !== entry.origin) continue
-    const asked = await input.send(probe.url, {
-      ...(probe.body === undefined ? {} : { body: probe.body }),
-      headers: { ...probe.headers, 'payment-session': entry.channelId },
-      method: probe.method,
-    })
-    await asked.body?.cancel()
-    if (asked.status !== 402) continue
-    const challenge = Challenge.fromResponseList(asked).find((offer) => {
-      const request = offer.request as {
+    try {
+      const asked = await input.send(probe.url, {
+        ...(probe.body === undefined ? {} : { body: probe.body }),
+        headers: { ...probe.headers, 'payment-session': entry.channelId },
+        method: probe.method,
+      })
+      await asked.body?.cancel()
+      if (asked.status !== 402) continue
+      const challenge = Challenge.fromResponseList(asked).find((offer) => {
+        const request = offer.request as {
+          currency?: unknown
+          methodDetails?: { chainId?: unknown; escrowContract?: unknown }
+          recipient?: unknown
+        }
+        return (
+          offer.method === 'tempo' &&
+          offer.intent === 'session' &&
+          same(request.recipient, entry.descriptor.payee) &&
+          same(request.currency, entry.descriptor.token) &&
+          (request.methodDetails?.escrowContract === undefined ||
+            same(request.methodDetails.escrowContract, entry.escrow)) &&
+          request.methodDetails?.chainId === entry.chainId
+        )
+      })
+      if (!challenge) continue
+      const snapshot = (
+        challenge.request as {
+          methodDetails?: {
+            sessionSnapshot?: { acceptedCumulative?: unknown; channelId?: unknown }
+          }
+        }
+      ).methodDetails?.sessionSnapshot
+      const accepted =
+        same(snapshot?.channelId, entry.channelId) &&
+        typeof snapshot?.acceptedCumulative === 'string' &&
+        /^\d+$/.test(snapshot.acceptedCumulative) &&
+        BigInt(snapshot.acceptedCumulative) <= entry.cumulativeAmount
+          ? snapshot.acceptedCumulative
+          : String(entry.cumulativeAmount)
+      const credential = await input.method(entry.origin).createCredential({
+        challenge: challenge as Parameters<Session['createCredential']>[0]['challenge'],
+        context: {
+          action: 'close',
+          channelId: entry.channelId,
+          cumulativeAmountRaw: accepted,
+          descriptor: entry.descriptor,
+        },
+      })
+      const answer = await input.send(probe.url, {
+        ...(probe.body === undefined ? {} : { body: probe.body }),
+        headers: { ...probe.headers, authorization: credential },
+        method: probe.method,
+      })
+      const text = await answer.text()
+      if (!answer.ok) {
+        lastError = new Error(
+          'the close of channel ' +
+            entry.channelId +
+            ' was refused with ' +
+            answer.status +
+            ': ' +
+            text.slice(0, 300),
+        )
+        continue
+      }
+      return { amount: accepted, channelId: entry.channelId, url: probe.url }
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error))
+    }
+  }
+  if (lastError) throw lastError
+  throw new Error(
+    'no recorded request offered a session for channel ' + entry.channelId + ' to close it on',
+  )
+}
+
+function offerKey(challenge: { id?: unknown; intent: string; request?: unknown }): string {
+  const request = challenge.request as
+    | { currency?: unknown; methodDetails?: { chainId?: unknown }; recipient?: unknown }
+    | undefined
+  const currency = typeof request?.currency === 'string' ? request.currency.toLowerCase() : ''
+  return [
+    challenge.intent,
+    typeof request?.methodDetails?.chainId === 'number'
+      ? String(request.methodDetails.chainId)
+      : '',
+    currency,
+    typeof request?.recipient === 'string' ? request.recipient.toLowerCase() : '',
+    currency ? '' : typeof challenge.id === 'string' ? challenge.id : '',
+  ].join('|')
+}
+
+function hasOpenChannel(held: Wallet, origin: string, raw: unknown): boolean {
+  const request = raw as
+    | {
         currency?: unknown
         methodDetails?: { chainId?: unknown; escrowContract?: unknown }
         recipient?: unknown
       }
-      return (
-        offer.method === 'tempo' &&
-        offer.intent === 'session' &&
-        same(request.recipient, entry.descriptor.payee) &&
-        same(request.currency, entry.descriptor.token) &&
-        (request.methodDetails?.escrowContract === undefined ||
-          same(request.methodDetails.escrowContract, entry.escrow)) &&
-        request.methodDetails?.chainId === entry.chainId
-      )
-    })
-    if (!challenge) continue
-    const snapshot = (
-      challenge.request as {
-        methodDetails?: { sessionSnapshot?: { acceptedCumulative?: unknown; channelId?: unknown } }
-      }
-    ).methodDetails?.sessionSnapshot
-    const accepted =
-      same(snapshot?.channelId, entry.channelId) &&
-      typeof snapshot?.acceptedCumulative === 'string' &&
-      /^\d+$/.test(snapshot.acceptedCumulative) &&
-      BigInt(snapshot.acceptedCumulative) <= entry.cumulativeAmount
-        ? snapshot.acceptedCumulative
-        : String(entry.cumulativeAmount)
-    const credential = await input.method(entry.origin).createCredential({
-      challenge: challenge as Parameters<Session['createCredential']>[0]['challenge'],
-      context: {
-        action: 'close',
-        channelId: entry.channelId,
-        cumulativeAmountRaw: accepted,
-        descriptor: entry.descriptor,
-      },
-    })
-    const answer = await input.send(probe.url, {
-      ...(probe.body === undefined ? {} : { body: probe.body }),
-      headers: { ...probe.headers, authorization: credential },
-      method: probe.method,
-    })
-    const text = await answer.text()
-    if (!answer.ok)
-      throw new Error(
-        'the close of channel ' +
-          entry.channelId +
-          ' was refused with ' +
-          answer.status +
-          ': ' +
-          text.slice(0, 300),
-      )
-    return { amount: accepted, channelId: entry.channelId, url: probe.url }
+    | undefined
+  const same = (left: unknown, right: unknown) =>
+    typeof left === 'string' &&
+    typeof right === 'string' &&
+    left.toLowerCase() === right.toLowerCase()
+  for (const key of held.kv.keys(channelPrefix)) {
+    const entry = JSON.parse(held.kv.get(key)!) as StoredEntry
+    if (!entry.opened || (entry.origin !== undefined && entry.origin !== origin)) continue
+    if (
+      request?.methodDetails?.chainId !== undefined &&
+      Number(entry.chainId) !== Number(request.methodDetails.chainId)
+    )
+      continue
+    if (!same(entry.descriptor.payee, request?.recipient)) continue
+    if (!same(entry.descriptor.token, request?.currency)) continue
+    if (
+      request?.methodDetails?.escrowContract !== undefined &&
+      !same(entry.escrow, request.methodDetails.escrowContract)
+    )
+      continue
+    return true
   }
-  throw new Error(
-    'no recorded request offered a session for channel ' + entry.channelId + ' to close it on',
-  )
+  return false
 }
 
 type StoredEntry = Omit<Entry, 'cumulativeAmount' | 'deposit'> & {

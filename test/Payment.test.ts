@@ -371,3 +371,319 @@ test('the paid requests of one wallet go one at a time, and an urgent one goes b
   )
   assert.equal(await held.run(async () => 'next', false), 'next')
 })
+
+test('close prefers /sandboxes, falls back across probes on refusal, and clamps acceptedCumulative', async () => {
+  const wallet = Payment.wallet()
+  await opened(wallet)
+  const hits: { authorization?: string; url: string }[] = []
+  let refuseFirst = true
+  const closeServer = Http.createServer(async (request, response) => {
+    for await (const _ of request) {
+    }
+    const authorization = request.headers.authorization
+    const url = request.url ?? ''
+    hits.push({ ...(authorization ? { authorization } : {}), url })
+    if (!authorization?.startsWith('Payment ')) {
+      response.writeHead(402, {
+        'www-authenticate': offer('session-close', 'session', {
+          methodDetails: {
+            chainId: 4217,
+            escrowContract: escrow,
+            feePayer: true,
+            sessionProtocol: 'v2',
+            sessionSnapshot: { acceptedCumulative: '4000', channelId },
+          },
+        }),
+      })
+      response.end('{}')
+      return
+    }
+    if (url === '/sandboxes' && refuseFirst) {
+      refuseFirst = false
+      response.writeHead(409).end('try other probe')
+      return
+    }
+    response.writeHead(204).end()
+  })
+  await new Promise<void>((resolve) => closeServer.listen(0, '127.0.0.1', resolve))
+  const closeBase = 'http://127.0.0.1:' + (closeServer.address() as AddressInfo).port
+  try {
+    wallet.kv.set(
+      'probe:POST ' + closeBase + '/sandboxes/dead/timeout',
+      JSON.stringify({
+        body: '{"timeout":60}',
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+        url: closeBase + '/sandboxes/dead/timeout',
+      } satisfies Payment.Probe),
+    )
+    wallet.kv.set(
+      'probe:POST ' + closeBase + '/sandboxes',
+      JSON.stringify({
+        body: '{"templateID":"base"}',
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+        url: closeBase + '/sandboxes',
+      } satisfies Payment.Probe),
+    )
+    const result = await Payment.close({ account, wallet })
+    assert.deepEqual(result.unclosed, [])
+    assert.equal(result.closed.length, 1)
+    assert.equal(result.closed[0]!.amount, '4000')
+    assert.equal(result.closed[0]!.url, closeBase + '/sandboxes/dead/timeout')
+    assert.equal(hits[0]!.url, '/sandboxes')
+    assert.equal(hits[2]!.url, '/sandboxes/dead/timeout')
+    assert.equal(Payment.open(wallet), 0)
+  } finally {
+    await new Promise<void>((resolve) => closeServer.close(() => resolve()))
+  }
+})
+
+test('close serializes on wallet.lock behind an active payment', async () => {
+  const wallet = Payment.wallet()
+  const order: string[] = []
+  let finish!: () => void
+  const inFlight = wallet.lock.run(async () => {
+    order.push('pay-start')
+    await new Promise<void>((resolve) => (finish = resolve))
+    order.push('pay-end')
+  }, false)
+  const closing = Payment.close({ account, wallet }).then((result) => {
+    order.push('close-done')
+    return result
+  })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(order, ['pay-start'])
+  finish()
+  await Promise.all([inFlight, closing])
+  assert.deepEqual(order, ['pay-start', 'pay-end', 'close-done'])
+})
+
+test('prefer prioritizes an open channel, respects key token order and skips zero-limit tokens', async () => {
+  const mach = '0x20c000000000000000000000f37de3740adec032'
+  const root = TempoAccount.fromSecp256k1(generatePrivateKey())
+  const privateKey = generatePrivateKey()
+  const authorization = await root.signKeyAuthorization(
+    { address: privateKeyToAccount(privateKey).address, type: 'secp256k1' },
+    {
+      chainId: 4217n,
+      expiry: 4_000_000_000,
+      limits: [
+        { limit: 5_000_000n, token: currency as `0x${string}` },
+        { limit: 0n, token: mach as `0x${string}` },
+      ],
+    },
+  )
+  const key = Payment.key(
+    JSON.stringify({
+      account: root.address,
+      chainId: 4217,
+      keyAuthorization: KeyAuthorization.toRpc(authorization),
+      privateKey,
+    }),
+  )
+  const make = (id: string, intent: string, token: string, amount = '1000', chainId?: number) => ({
+    challenge: {
+      id,
+      intent,
+      request: {
+        amount,
+        currency: token,
+        methodDetails: chainId === undefined ? {} : { chainId },
+        recipient,
+      },
+    },
+  })
+  assert.deepEqual(
+    Payment.prefer([make('s-mach', 'session', mach), make('s-usdc', 'session', currency)], key).map(
+      (item) => item.challenge.id,
+    ),
+    ['s-usdc'],
+  )
+  assert.deepEqual(Payment.prefer([make('s-over', 'session', currency, '6000000')], key), [])
+
+  const wallet = Payment.wallet()
+  await opened(wallet)
+  assert.deepEqual(
+    Payment.prefer(
+      [
+        make('s-mach', 'session', mach, '1000', 4217),
+        make('s-usdc', 'session', currency, '1000', 4217),
+      ],
+      { origin: base, wallet },
+    ).map((item) => item.challenge.id),
+    ['s-usdc', 's-mach'],
+  )
+  assert.deepEqual(
+    Payment.prefer(
+      [
+        make('s-mach', 'session', mach, '1000', 4217),
+        make('s-usdc', 'session', currency, '1000', 4217),
+      ],
+      { currencies: [currency, mach] },
+    ).map((item) => item.challenge.id),
+    ['s-usdc', 's-mach'],
+  )
+})
+
+test('payer falls back from a short session offer to an alternate offer and refunds budget on credential error', async () => {
+  const wallet = Payment.wallet()
+  await opened(wallet)
+  let round = 0
+  const fallbackServer = Http.createServer((request, response) => {
+    if (request.headers.authorization?.startsWith('Payment ')) {
+      response.writeHead(204).end()
+      return
+    }
+    round++
+    response.writeHead(402, {
+      'www-authenticate': [
+        offer('session-' + round, 'session', { amount: '2000000' }).replace(
+          'realm="mpp.example"',
+          'realm="127.0.0.1"',
+        ),
+        'Payment id="proof-' +
+          round +
+          '", realm="127.0.0.1", method="tempo", intent="charge", request="' +
+          Buffer.from(
+            JSON.stringify({ amount: '0', currency, methodDetails: { chainId: 4217 }, recipient }),
+          ).toString('base64url') +
+          '", description="Fallback proof", expires="2099-01-01T00:00:00.000Z"',
+      ].join(', '),
+    })
+    response.end('{}')
+  })
+  await new Promise<void>((resolve) => fallbackServer.listen(0, '127.0.0.1', resolve))
+  const fallbackBase = 'http://127.0.0.1:' + (fallbackServer.address() as AddressInfo).port
+  try {
+    const budget = Budget.create({ limitUsd: 5 })
+    const charges: Payment.Charge[] = []
+    const pay = Payment.payer({
+      account,
+      budget,
+      onCharge: (charge) => void charges.push(charge),
+      trustedRealms: { [fallbackBase]: '127.0.0.1' },
+      wallet,
+    })
+    const response = await pay(fallbackBase + '/sandboxes/s', { method: 'DELETE' })
+    assert.equal(response.status, 204)
+    assert.equal(charges.length, 1)
+    assert.equal(charges[0]!.intent, 'charge')
+    assert.equal(budget.spentUsd, 0)
+  } finally {
+    await new Promise<void>((resolve) => fallbackServer.close(() => resolve()))
+  }
+})
+
+test('payer refunds budget when credential creation throws before sending', async () => {
+  const budget = Budget.create({ limitUsd: 1 })
+  const charges: Payment.Charge[] = []
+  const badServer = Http.createServer((_request, response) => {
+    response.writeHead(402, {
+      'www-authenticate':
+        'Payment id="bad", realm="127.0.0.1", method="tempo", intent="charge", request="' +
+        Buffer.from(
+          JSON.stringify({
+            amount: '500000',
+            currency,
+            methodDetails: { chainId: 999_999 },
+            recipient,
+          }),
+        ).toString('base64url') +
+        '", description="Unsupported chain", expires="2099-01-01T00:00:00.000Z"',
+    })
+    response.end('{}')
+  })
+  await new Promise<void>((resolve) => badServer.listen(0, '127.0.0.1', resolve))
+  const badBase = 'http://127.0.0.1:' + (badServer.address() as AddressInfo).port
+  try {
+    const pay = Payment.payer({
+      account,
+      budget,
+      onCharge: (charge) => void charges.push(charge),
+    })
+    await assert.rejects(pay(badBase + '/sandboxes', { body: '{}', method: 'POST' }))
+    assert.equal(charges.length, 0)
+    assert.equal(budget.spentUsd, 0)
+    assert.equal(budget.remaining(), 1)
+  } finally {
+    await new Promise<void>((resolve) => badServer.close(() => resolve()))
+  }
+})
+
+test('depositRaw sizes channel deposits to the lease cost and clamps to maxDepositUsd', () => {
+  assert.equal(
+    Payment.depositRaw({ amount: 506_350n, depositUsd: 0.50635, maxDepositUsd: 24 }),
+    '506350',
+  )
+  assert.equal(
+    Payment.depositRaw({ amount: 100_000n, depositUsd: 5, maxDepositUsd: 0.50635 }),
+    '506350',
+  )
+  assert.equal(
+    Payment.depositRaw({ amount: 506_350n, depositUsd: 0.1, maxDepositUsd: 24 }),
+    '506350',
+  )
+  assert.equal(Payment.depositRaw({ amount: 100_000n, maxDepositUsd: 24 }), undefined)
+})
+
+test('payer falls back across offered currencies with fresh challenge IDs when the first fails before sending', async () => {
+  const mach = '0x20c000000000000000000000f37de3740adec032'
+  let round = 0
+  const multiServer = Http.createServer((request, response) => {
+    if (request.headers.authorization?.startsWith('Payment ')) {
+      response.writeHead(204).end()
+      return
+    }
+    round++
+    response.writeHead(402, {
+      'www-authenticate': [
+        'Payment id="mach-' +
+          round +
+          '", realm="127.0.0.1", method="tempo", intent="charge", request="' +
+          Buffer.from(
+            JSON.stringify({
+              amount: '500000',
+              currency: mach,
+              methodDetails: { chainId: 999_999 },
+              recipient,
+            }),
+          ).toString('base64url') +
+          '", description="MACH offer", expires="2099-01-01T00:00:00.000Z"',
+        'Payment id="usdc-' +
+          round +
+          '", realm="127.0.0.1", method="tempo", intent="charge", request="' +
+          Buffer.from(
+            JSON.stringify({
+              amount: '0',
+              currency,
+              methodDetails: { chainId: 4217 },
+              recipient,
+            }),
+          ).toString('base64url') +
+          '", description="USDC.e offer", expires="2099-01-01T00:00:00.000Z"',
+      ].join(', '),
+    })
+    response.end('{}')
+  })
+  await new Promise<void>((resolve) => multiServer.listen(0, '127.0.0.1', resolve))
+  const multiBase = 'http://127.0.0.1:' + (multiServer.address() as AddressInfo).port
+  try {
+    const budget = Budget.create({ limitUsd: 1 })
+    const charges: Payment.Charge[] = []
+    const pay = Payment.payer({
+      account,
+      budget,
+      onCharge: (charge) => void charges.push(charge),
+      trustedRealms: { [multiBase]: '127.0.0.1' },
+    })
+    const response = await pay(multiBase + '/sandboxes', { body: '{}', method: 'POST' })
+    assert.equal(response.status, 204)
+    assert.equal(round, 2)
+    assert.equal(charges.length, 1)
+    assert.equal(charges[0]!.currency.toLowerCase(), currency.toLowerCase())
+    assert.equal(budget.spentUsd, 0)
+  } finally {
+    await new Promise<void>((resolve) => multiServer.close(() => resolve()))
+  }
+})

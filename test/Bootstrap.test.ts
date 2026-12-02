@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import * as Fs from 'node:fs/promises'
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { test } from 'node:test'
@@ -61,4 +63,70 @@ test('one command of a sandbox writes the configuration of its runner and starts
   } finally {
     await Fs.rm(root, { force: true, recursive: true })
   }
+})
+
+test('Bootstrap.reachable verifies /health and classifies 403, 530, redirects and invalid bodies', async () => {
+  let status = 200
+  let headers: Record<string, string> = { 'content-type': 'application/json' }
+  let body = JSON.stringify({ ok: true })
+  const server = Http.createServer((request, response) => {
+    assert.equal(request.url, '/health')
+    response.writeHead(status, headers)
+    response.end(body)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
+  try {
+    await Bootstrap.reachable(base + '/v1/runs/abc', { timeoutMs: 2000 })
+
+    status = 403
+    headers = { 'content-type': 'text/plain' }
+    body = 'Access denied'
+    await assert.rejects(
+      Bootstrap.reachable(base, { timeoutMs: 2000 }),
+      (error: Bootstrap.UnreachableError) =>
+        error instanceof Bootstrap.UnreachableError &&
+        error.status === 403 &&
+        /access-gated/.test(error.message),
+    )
+
+    status = 530
+    body = 'Origin DNS error'
+    await assert.rejects(
+      Bootstrap.reachable(base, { timeoutMs: 2000 }),
+      (error: Bootstrap.UnreachableError) =>
+        error instanceof Bootstrap.UnreachableError &&
+        error.status === 530 &&
+        /tunnel or origin/.test(error.message),
+    )
+
+    status = 302
+    headers = { location: 'https://login.example.com' }
+    body = ''
+    await assert.rejects(
+      Bootstrap.reachable(base, { timeoutMs: 2000 }),
+      (error: Bootstrap.UnreachableError) =>
+        error instanceof Bootstrap.UnreachableError &&
+        error.status === 302 &&
+        /redirected/.test(error.message),
+    )
+
+    status = 200
+    headers = { 'content-type': 'text/html' }
+    body = '<html>sign in</html>'
+    await assert.rejects(
+      Bootstrap.reachable(base, { timeoutMs: 2000 }),
+      (error: Bootstrap.UnreachableError) =>
+        error instanceof Bootstrap.UnreachableError &&
+        error.status === 200 &&
+        /did not answer/.test(error.message),
+    )
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+  await assert.rejects(
+    Bootstrap.reachable(base, { timeoutMs: 2000 }),
+    (error: Bootstrap.UnreachableError) =>
+      error instanceof Bootstrap.UnreachableError && error.status === undefined,
+  )
 })
