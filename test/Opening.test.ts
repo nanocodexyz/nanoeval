@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import * as Bootstrap from '../src/Bootstrap.ts'
 import * as Budget from '../src/Budget.ts'
+import * as E2b from '../src/E2b.ts'
 import * as Gateway from '../src/Gateway.ts'
 import * as Opening from '../src/Opening.ts'
 
@@ -180,4 +182,84 @@ test('the creates of one wave that fail together count as one strike', () => {
   state = Opening.failed(state, { askedAt: 1_300, at: 2_000, message: 'no runner', passing: false })
   assert.equal(state.strikes, 2, 'a create asked after the wave failed is a strike of its own')
   assert.equal(Opening.next(state, { limits, now: 2_100 }), 'wait')
+})
+
+test('fatal bootstrap 403 and 530 errors close opening on the first strike without retrying', () => {
+  assert.equal(Opening.fatal(new Error('curl: (22) The requested URL returned error: 403')), true)
+  assert.equal(Opening.fatal(new Error('curl: (22) The requested URL returned error: 530')), true)
+  assert.equal(Opening.fatal(new Bootstrap.UnreachableError('gated', 403)), true)
+  assert.equal(Opening.fatal(new Bootstrap.UnreachableError('dead tunnel', 530)), true)
+  assert.equal(Opening.fatal(new Bootstrap.UnreachableError('redirect', 302)), true)
+  assert.equal(Opening.fatal(new Error('the sandbox command exited with 1')), false)
+  assert.equal(Opening.fatal(new Gateway.RefusedError(502, 'bad gateway')), false)
+
+  const state = Opening.failed(undefined, {
+    at: 1_000,
+    fatal: true,
+    message: 'curl: (22) The requested URL returned error: 403',
+    passing: false,
+  })
+  assert.equal(state.strikes, Opening.strikes)
+  assert.equal(Opening.closed(state, { limits, now: 1_500 }), true)
+  assert.equal(Opening.next(state, { limits, now: 1_500 }), 'wait')
+  assert.equal(
+    Opening.next(Opening.seen(state, { now: 1_500, stranded: true }), { limits, now: 1_500 }),
+    'end',
+  )
+})
+
+test('passing detects wrapped Budget.ExceededError and E2b.RefusedError statuses', () => {
+  assert.equal(
+    Opening.passing(new Error('wrapped', { cause: new Budget.ExceededError('spent') })),
+    false,
+  )
+  assert.equal(Opening.passing(new E2b.RefusedError('bad gateway', 502)), true)
+  assert.equal(Opening.passing(new E2b.RefusedError('rate limit', 429)), true)
+  assert.equal(Opening.passing(new E2b.RefusedError('gone', 404)), false)
+})
+
+test('renewal backs off on HTTP 502 and transitions to ending instead of looping', () => {
+  const base = { createdAt: 1_000, expiresAt: 100_000, now: 10_000, pollMs: 500, stepRetries: 3 }
+  const first = Opening.renewal(new Gateway.RefusedError(502, 'bad gateway'), base)
+  assert.deepEqual(first, { action: 'back_off', retry: { nextAt: 10_500, tries: 1 } })
+
+  const second = Opening.renewal(new E2b.RefusedError('bad gateway', 502), {
+    ...base,
+    now: 10_500,
+    previous: first.retry,
+  })
+  assert.deepEqual(second, { action: 'back_off', retry: { nextAt: 11_500, tries: 2 } })
+
+  const third = Opening.renewal(new Gateway.RefusedError(502, 'bad gateway'), {
+    ...base,
+    now: 11_500,
+    previous: second.retry,
+  })
+  assert.deepEqual(third, { action: 'ending', unrenewed: false })
+
+  const honored = Opening.renewal(new Gateway.RefusedError(429, 'slow down', 10), base)
+  assert.deepEqual(honored, { action: 'back_off', retry: { nextAt: 20_000, tries: 1 } })
+
+  assert.deepEqual(
+    Opening.renewal(new Gateway.RequestError('proxy 502 without problem json'), base),
+    { action: 'ending', unrenewed: false },
+  )
+  assert.deepEqual(Opening.renewal(new Gateway.UnpricedError(502, 'unpriced 502'), base), {
+    action: 'ending',
+    unrenewed: false,
+  })
+  assert.deepEqual(
+    Opening.renewal(new Error('wrapped', { cause: new Budget.ExceededError('cap') }), base),
+    { action: 'ending', unrenewed: false },
+  )
+  assert.deepEqual(Opening.renewal(new Gateway.RefusedError(403, 'forbidden'), base), {
+    action: 'ending',
+    unrenewed: true,
+  })
+  assert.deepEqual(Opening.renewal(new Gateway.RefusedError(404, 'gone'), base), { action: 'fail' })
+  assert.deepEqual(Opening.renewal(new E2b.RefusedError('gone', 404), base), { action: 'fail' })
+  assert.deepEqual(
+    Opening.renewal(new Gateway.RefusedError(409, 'past lifetime', undefined, 50_000), base),
+    { action: 'shorten', endsAt: 50_000 },
+  )
 })

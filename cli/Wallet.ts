@@ -2,6 +2,7 @@ import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Accounts, Store, type Permissions, type Session } from 'accounts'
 import { device } from 'accounts/plugins'
+import { machineTokenDeployments } from 'mppx/tempo'
 import { createClient, http, zeroAddress, type Chain } from 'viem'
 import { tempo, tempoModerato } from 'viem/chains'
 import { Actions } from 'viem/tempo'
@@ -136,11 +137,16 @@ export async function status(key: Payment.Key, reader: ReturnType<typeof client>
   })
   const expiresAt = Payment.expiry(key)
   const limits = (Payment.limits(key) ?? []).map((entry) => {
-    const symbol = tokens.tempo.find(
-      (token) =>
-        (token.addresses as Record<number, string | undefined>)[key.chainId]?.toLowerCase() ===
-        entry.token,
-    )?.symbol
+    const mach = machineTokenDeployments[key.chainId as keyof typeof machineTokenDeployments]?.token
+    const symbol =
+      mach?.toLowerCase() === entry.token
+        ? 'MACH'
+        : tokens.tempo.find(
+            (token) =>
+              (token.addresses as Record<number, string | undefined>)[
+                key.chainId
+              ]?.toLowerCase() === entry.token,
+          )?.symbol
     return { ...entry, ...(symbol ? { symbol } : {}) }
   })
   if (metadata.isRevoked) return { limits, state: 'revoked' }

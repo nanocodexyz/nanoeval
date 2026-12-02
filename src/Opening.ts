@@ -1,4 +1,6 @@
+import * as Bootstrap from './Bootstrap.ts'
 import * as Budget from './Budget.ts'
+import * as E2b from './E2b.ts'
 import * as Gateway from './Gateway.ts'
 
 export const strikes = 2
@@ -31,10 +33,73 @@ export type View = {
 const passingStatuses: readonly number[] = [402, 408, 429]
 
 export function passing(error: unknown): boolean {
-  if (error instanceof Budget.ExceededError) return false
-  if (!(error instanceof Gateway.RefusedError || error instanceof Gateway.UnpricedError))
+  if (Budget.isExceeded(error)) return false
+  if (
+    !(
+      error instanceof E2b.RefusedError ||
+      error instanceof Gateway.RefusedError ||
+      error instanceof Gateway.UnpricedError
+    )
+  )
     return false
   return passingStatuses.includes(error.status) || error.status >= 500
+}
+
+export function fatal(error: unknown): boolean {
+  if (error instanceof Bootstrap.UnreachableError)
+    return (
+      error.status === 403 ||
+      error.status === 530 ||
+      (error.status !== undefined && error.status >= 300 && error.status < 400)
+    )
+  const text =
+    typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
+  return /\b(?:returned error|answered|HTTP)\s*:?\s*(403|530)\b/i.test(text)
+}
+
+export type RenewalRetry = { nextAt: number; tries: number }
+
+export type RenewalOutcome =
+  | { action: 'back_off'; retry: RenewalRetry }
+  | { action: 'ending'; unrenewed: boolean }
+  | { action: 'fail' }
+  | { action: 'shorten'; endsAt: number }
+
+export function renewal(
+  error: unknown,
+  input: {
+    createdAt: number
+    expiresAt: number
+    now: number
+    pollMs: number
+    previous?: RenewalRetry
+    stepRetries: number
+  },
+): RenewalOutcome {
+  const ends = Gateway.endsAt(error)
+  if (ends !== undefined && ends < input.expiresAt && ends > input.createdAt)
+    return { action: 'shorten', endsAt: ends }
+  const refused =
+    error instanceof Gateway.RefusedError || error instanceof E2b.RefusedError
+      ? error.status
+      : undefined
+  const isPassing = refused !== undefined && (refused === 429 || refused >= 500)
+  if (isPassing) {
+    const tries = (input.previous?.tries ?? 0) + 1
+    if (tries >= input.stepRetries) return { action: 'ending', unrenewed: false }
+    const waitMs = Math.max(input.pollMs * 2 ** (tries - 1), (retryAfterSec(error) ?? 0) * 1000)
+    return {
+      action: 'back_off',
+      retry: { nextAt: input.now + waitMs, tries },
+    }
+  }
+  const unsold =
+    Budget.isExceeded(error) ||
+    (refused !== undefined && refused !== 404) ||
+    error instanceof Gateway.UnpricedError ||
+    (error instanceof Gateway.RequestError && !(error instanceof Gateway.RefusedError))
+  if (unsold) return { action: 'ending', unrenewed: refused !== undefined && refused !== 404 }
+  return { action: 'fail' }
 }
 
 export function retryAfterSec(error: unknown): number | undefined {
@@ -48,6 +113,7 @@ export function failed(
   input: {
     askedAt?: number
     at: number
+    fatal?: boolean
     message: string
     passing: boolean
     retryAfterSec?: number
@@ -64,7 +130,11 @@ export function failed(
       ? {}
       : { retryAt: input.at + input.retryAfterSec * 1000 }),
     since: state?.since ?? input.at,
-    strikes: input.passing ? 0 : (state?.strikes ?? 0) + (fresh ? 1 : 0),
+    strikes: input.fatal
+      ? Math.max((state?.strikes ?? 0) + (fresh ? 1 : 0), strikes)
+      : input.passing
+        ? 0
+        : (state?.strikes ?? 0) + (fresh ? 1 : 0),
   }
 }
 

@@ -3,11 +3,12 @@ import { test } from 'node:test'
 import * as Wallet from '../cli/Wallet.ts'
 
 test('a login names how long its access key lives and what it may spend of each token', () => {
-  assert.deepEqual(Wallet.policy({ expires: '7d', spend: ['USDC.e=5', 'ousd=0.25'] }), {
+  assert.deepEqual(Wallet.policy({ expires: '7d', spend: ['USDC.e=5', 'ousd=0.25', 'mach=2'] }), {
     expiry: '7d',
     limits: [
       { limit: '5', token: 'usdc.e' },
       { limit: '0.25', token: 'ousd' },
+      { limit: '2', token: 'mach' },
     ],
     network: 'mainnet',
   })

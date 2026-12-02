@@ -1,6 +1,88 @@
 import type * as Eval from './Eval.ts'
 import * as Sandbox from './Sandbox.ts'
 
+export class UnreachableError extends Error {
+  override name = 'Bootstrap.UnreachableError'
+  readonly status: number | undefined
+  constructor(message: string, status?: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+export async function reachable(url: string, options: reachable.Options = {}): Promise<void> {
+  const origin = new URL(url).origin
+  const send =
+    options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init))
+  let response: Response
+  try {
+    response = await send(origin + '/health', {
+      method: 'GET',
+      redirect: 'manual',
+      ...(options.timeoutMs === undefined
+        ? {}
+        : { signal: AbortSignal.timeout(options.timeoutMs) }),
+    })
+  } catch (error) {
+    throw new UnreachableError(
+      'the Worker at ' +
+        origin +
+        ' could not be reached at /health: ' +
+        (error instanceof Error ? error.message : String(error)),
+    )
+  }
+  const text = await response.text().catch(() => '')
+  if (response.status === 403)
+    throw new UnreachableError(
+      'the Worker at ' +
+        origin +
+        ' answered 403 to /health: sandboxes cannot reach an access-gated Worker',
+      403,
+    )
+  if (response.status === 530)
+    throw new UnreachableError(
+      'the Worker at ' + origin + ' answered 530 to /health: the tunnel or origin is unreachable',
+      530,
+    )
+  if (response.status >= 300 && response.status < 400)
+    throw new UnreachableError(
+      'the Worker at ' +
+        origin +
+        ' redirected /health with ' +
+        response.status +
+        ': sandboxes cannot follow an auth or login redirect',
+      response.status,
+    )
+  if (!response.ok)
+    throw new UnreachableError(
+      'the Worker at ' +
+        origin +
+        ' answered ' +
+        response.status +
+        ' to /health' +
+        (text ? ': ' + text.slice(0, 200) : ''),
+      response.status,
+    )
+  let parsed: { ok?: unknown } | null = null
+  try {
+    parsed = JSON.parse(text) as { ok?: unknown } | null
+  } catch {
+    parsed = null
+  }
+  if (parsed?.ok !== true)
+    throw new UnreachableError(
+      'the Worker at ' + origin + ' did not answer { "ok": true } to /health',
+      response.status,
+    )
+}
+
+export declare namespace reachable {
+  type Options = {
+    fetch?: typeof fetch
+    timeoutMs?: number
+  }
+}
+
 export type Node = {
   major: number
   release: string

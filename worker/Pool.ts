@@ -67,6 +67,7 @@ export declare namespace call {
 }
 
 export class Pool extends DurableObject<Env> {
+  private readonly budgets = new Map<number, Budget.Budget>()
   private readonly holds = Hold.create()
   private location: string | undefined
   private readonly sql: SqlSetup.Sql
@@ -271,10 +272,14 @@ export class Pool extends DurableObject<Env> {
         token: this.env.LOCAL_SANDBOX_TOKEN!,
         url: this.env.LOCAL_SANDBOX_URL!,
       })
-    const budget = Budget.create({
-      limitUsd: member.usd,
-      spentUsd: Math.min(member.usd, Math.max(0, Members.spent(this.sql, member.id))),
-    })
+    let budget = this.budgets.get(member.id)
+    if (!budget) {
+      budget = Budget.create({
+        limitUsd: member.usd,
+        spentUsd: Math.min(member.usd, Math.max(0, Members.spent(this.sql, member.id))),
+      })
+      this.budgets.set(member.id, budget)
+    }
     const onCharge = (charge: Payment.Charge) =>
       Members.pay(this.sql, {
         at: Date.now(),
@@ -290,11 +295,18 @@ export class Pool extends DurableObject<Env> {
         ...(this.env.TEMPO_GATEWAY_URL ? { url: this.env.TEMPO_GATEWAY_URL } : {}),
       })
     const payer = Payment.signer(this.env)!
+    const leaseSec = member.lease_sec ?? Gateway.leaseSec
+    const depositUsd = Math.min(
+      member.usd,
+      E2b.usdPerSec(spec.template ?? E2b.defaultTemplate) * leaseSec + E2b.requestUsd,
+    )
     return E2b.create({
       pay: Payment.payer({
         account: payer.account,
         budget,
+        depositUsd,
         ...(payer.kind === 'access' ? { key: payer.key } : {}),
+        maxDepositUsd: member.usd,
         onCharge,
         wallet: this.wallet,
       }),
@@ -322,6 +334,7 @@ export class Pool extends DurableObject<Env> {
         error = reason + ', and its sandbox could not be terminated: ' + message(failure)
       }
     Members.end(this.sql, { ...(error === undefined ? {} : { error }), id: member.id })
+    this.budgets.delete(member.id)
     this.release(member.id)
     try {
       await this.closeChannels()
