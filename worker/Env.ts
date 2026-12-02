@@ -35,6 +35,7 @@ export type Env = App.Env & {
   PLANS: DurableObjectNamespace<PlanVault>
   POOL: DurableObjectNamespace
   PUBLIC_URL?: string
+  PYTHON?: Fetcher
   RUN_LOCATION_HINT?: string
   RUNS: DurableObjectNamespace
   STORE_SECRET?: string
@@ -44,6 +45,7 @@ export type Env = App.Env & {
   TEMPO_KEY?: string
   TEMPO_PRIVATE_KEY?: string
   TICK_MS: string
+  WORKSPACES?: DurableObjectNamespace
   /** The Workers AI binding that answers a codex session's `@cf/` model when no WORKERS_AI_TOKEN is set. */
   AI?: WorkersAi.Binding
   /** An AI Gateway that the binding's requests go through. */

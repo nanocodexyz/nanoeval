@@ -9,8 +9,9 @@ import type * as Eval from '../src/Eval.ts'
 import * as Bytes from '../src/internal/Bytes.ts'
 import * as Tar from '../src/Tar.ts'
 import * as Task from '../src/Task.ts'
+import * as Workspace from '../src/Workspace.ts'
 
-export type Format = 'dir' | 'disk'
+export type Format = Eval.Environment['kind']
 
 export type Timing = {
   adapterMs: number
@@ -238,6 +239,13 @@ export async function normalize(
         uploadMs += converted.uploadMs
       }
       compose = { main: task.compose.main, services }
+    }
+  } else if (options.format === 'workspace') {
+    const dockerfile = item.files['environment/Dockerfile']
+    environment = {
+      files: await upload(archive(item, 'environment', ['environment/Dockerfile'])),
+      kind: 'workspace',
+      workdir: Workspace.workdir(dockerfile && Bytes.toText(dockerfile)),
     }
   } else {
     environment = {

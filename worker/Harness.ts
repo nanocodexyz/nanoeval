@@ -2,8 +2,9 @@ import type * as Atif from '../src/Atif.ts'
 import * as Sse from '../src/Sse.ts'
 import * as Telemetry from '../src/Telemetry.ts'
 import * as Turn from '../src/Turn.ts'
+import * as Workspace from '../src/Workspace.ts'
 import { account, type Env } from './Env.ts'
-import { nanocode } from './Sessions.ts'
+import { nanocode, workspaces } from './Sessions.ts'
 
 export class LostError extends Error {
   override name = 'Harness.LostError'
@@ -21,8 +22,22 @@ export type Report = {
   status: 'cancelled' | 'completed' | 'failed' | 'queued' | 'running'
 }
 
+const workspaced = new WeakSet<Env>()
+
+export function workspace(env: Env): Env {
+  if (!env.WORKSPACES) throw new RequestError('this deployment binds no WORKSPACES namespace')
+  const target: Env = { ...env, SESSIONS: env.WORKSPACES }
+  delete target.SESSION_POOL
+  workspaced.add(target)
+  return target
+}
+
+function app(env: Env) {
+  return workspaced.has(env) ? workspaces : nanocode
+}
+
 async function call(env: Env, path: string, init: RequestInit = {}): Promise<Response> {
-  return nanocode.fetch(
+  return app(env).fetch(
     new Request('https://nanoeval.internal' + path, {
       ...init,
       headers: { ...init.headers, authorization: 'Bearer ' + env.ACCESS_TOKEN },
@@ -184,5 +199,20 @@ export declare namespace watch {
 }
 
 export async function remove(env: Env, name: string): Promise<void> {
-  await nanocode.deleteSession(env, { account, name })
+  await app(env).deleteSession(env, { account, name })
+}
+
+export async function exec(
+  env: Env,
+  input: { exec: Workspace.Exec; name: string },
+): Promise<Workspace.Ran> {
+  if (!workspaced.has(env)) throw new RequestError('only a workspace session runs commands itself')
+  const stub = env.SESSIONS.get(env.SESSIONS.idFromName(JSON.stringify([account, input.name])))
+  return json<Workspace.Ran>(
+    await stub.fetch('https://workspace.internal' + Workspace.execPath, {
+      body: JSON.stringify(input.exec),
+      method: 'POST',
+    }),
+    'running in the workspace',
+  )
 }

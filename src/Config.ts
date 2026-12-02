@@ -12,6 +12,7 @@ import * as Price from './Price.ts'
 import type * as Protocol from './Protocol.ts'
 import type * as Sandbox from './Sandbox.ts'
 import * as Slot from './Slot.ts'
+import * as Workspace from './Workspace.ts'
 
 export class InvalidError extends Error {
   override name = 'Config.InvalidError'
@@ -21,7 +22,7 @@ export class UnsupportedError extends Error {
   override name = 'Config.UnsupportedError'
 }
 
-export type Backend = Slot.Backend | 'auto'
+export type Backend = Slot.Backend | 'auto' | 'workspace'
 
 export type Agent = {
   api?: Installed.Api
@@ -433,16 +434,17 @@ export function backend(
   requested: Backend,
   machine: Pick<Sandbox.Capabilities, 'kvm' | 'ns'>,
 ): Slot.Backend | undefined {
+  if (requested === 'workspace') return undefined
   if (requested !== 'auto') return requested
   return machine.kvm ? 'krun' : machine.ns ? 'ns' : undefined
 }
 
-export function kind(backend: Backend | 'none'): 'dir' | 'disk' {
-  return backend === 'dir' ? 'dir' : 'disk'
+export function kind(backend: Backend | 'none'): Eval.Environment['kind'] {
+  return backend === 'dir' || backend === 'workspace' ? backend : 'disk'
 }
 
 export function network(sandbox: Pick<Config['sandbox'], 'backend'>): Slot.Network {
-  return sandbox.backend === 'dir' ? 'host' : 'private'
+  return sandbox.backend === 'dir' || sandbox.backend === 'workspace' ? 'host' : 'private'
 }
 
 export function harness(agent: Pick<Agent, 'provider'>): Harness {
@@ -514,6 +516,24 @@ export function rowSec(
     task.agent.timeoutSec +
     task.verifier.timeoutSec * (task.verifier.judge ? 3 : 1)
   )
+}
+
+function workspace(task: Eval.Task, fail: (message: string) => never): void {
+  if (task.verifier.separate)
+    fail(task.name + ' runs its verifier in an environment of its own, which a workspace has not')
+  if (task.verifier.judge)
+    fail(task.name + ' is graded by a model, which a workspace row does not ask')
+  if (
+    task.environment.kind === 'workspace' &&
+    task.environment.workdir !== Workspace.defaultWorkdir
+  )
+    fail(
+      task.name +
+        ' works in ' +
+        task.environment.workdir +
+        ', and a workspace session starts in ' +
+        Workspace.defaultWorkdir,
+    )
 }
 
 export function oracle(config: Pick<Config, 'agents'>): Agent | undefined {
@@ -981,17 +1001,24 @@ export function parse(value: unknown): Config {
     fail('only is a list of task ids')
 
   const sandbox = config.sandbox ?? fail('sandbox is required')
-  const backend = choice<Backend>(sandbox.backend, 'sandbox.backend', ['auto', 'dir', 'krun', 'ns'])
-  const networks = Slot.networks[backend === 'auto' ? 'krun' : backend]
+  const backend = choice<Backend>(sandbox.backend, 'sandbox.backend', [
+    'auto',
+    'dir',
+    'krun',
+    'ns',
+    'workspace',
+  ])
+  const networks =
+    Slot.networks[backend === 'auto' ? 'krun' : backend === 'workspace' ? 'dir' : backend]
   if (!networks.includes(sandbox.network))
     fail('sandbox.network of the ' + backend + ' backend is ' + networks.join(' or '))
   if (sandbox.packageArchive !== undefined && typeof sandbox.packageArchive !== 'boolean')
     fail('sandbox.packageArchive is true or false')
-  if (sandbox.packageArchive && backend === 'dir')
+  if (sandbox.packageArchive && (backend === 'dir' || backend === 'workspace'))
     fail('sandbox.packageArchive needs the krun or the ns backend')
   if (sandbox.verifierCache !== undefined && typeof sandbox.verifierCache !== 'boolean')
     fail('sandbox.verifierCache is true or false')
-  if (sandbox.verifierCache && backend === 'dir')
+  if (sandbox.verifierCache && (backend === 'dir' || backend === 'workspace'))
     fail('sandbox.verifierCache needs the krun or the ns backend')
   if (sandbox.isolate !== undefined && sandbox.isolate !== true)
     fail('sandbox.isolate is true or absent')
@@ -1016,6 +1043,8 @@ export function parse(value: unknown): Config {
     fail('limits.noDeadline is true or false')
   if (sandbox.leaseSec !== undefined && !(sandbox.leaseSec >= limits.leaseSec))
     fail('sandbox.leaseSec is at least limits.leaseSec, the notice a renewal is given')
+  if (backend === 'workspace' && sandbox.max !== 0)
+    fail('the workspace backend runs rows in the Worker and opens no sandbox: sandbox.max is 0')
   if (sandbox.provider === 'e2b' && sandbox.max > 0)
     e2b(
       {
@@ -1192,6 +1221,19 @@ export function parse(value: unknown): Config {
 }
 
 export function check(config: Config, tasks: readonly Eval.Task[]): void {
+  if (config.sandbox.backend === 'workspace')
+    for (const agent of config.agents) {
+      const named = 'the agent ' + agent.id
+      if (harness(agent) === 'installed')
+        throw new UnsupportedError(
+          named + ' is an installed command, which runs in a slot, not in a workspace',
+        )
+      if (agent.branches || agent.picker || agent.preflight || Cascade.on(agent))
+        throw new UnsupportedError(
+          named +
+            ' branches, picks, cascades or takes a preflight, which a workspace row does not run',
+        )
+    }
   const fail = (message: string): never => {
     throw new InvalidError(message)
   }
@@ -1204,7 +1246,9 @@ export function check(config: Config, tasks: readonly Eval.Task[]): void {
     const offline = Eval.offline(task)
     if (
       offline.length &&
-      (config.sandbox.backend === 'dir' || config.sandbox.network !== 'private')
+      (config.sandbox.backend === 'dir' ||
+        config.sandbox.backend === 'workspace' ||
+        config.sandbox.network !== 'private')
     )
       throw new UnsupportedError(
         task.name +
@@ -1231,8 +1275,11 @@ export function check(config: Config, tasks: readonly Eval.Task[]): void {
           ' environments: ' +
           (task.environment.kind === 'dir'
             ? 'run it with --backend dir, or import it again without --backend dir on a machine that builds disks'
-            : 'run it on krun or ns slots, or import it again with --backend dir'),
+            : task.environment.kind === 'workspace'
+              ? 'run it with --backend workspace, or import it again with the backend it runs on'
+              : 'run it on krun or ns slots, or import it again with --backend dir'),
       )
+    if (wanted === 'workspace') workspace(task, fail)
     if (solved && !task.solution) fail(task.name + ' carries no solution for the oracle')
     if (task.verifier.judge && !config.judge)
       fail(task.name + ' is graded by a model: the run must name a judge')

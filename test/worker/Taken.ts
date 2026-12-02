@@ -1,6 +1,6 @@
 import worker, * as Index from '../../worker/index.ts'
 
-export { AgentSession, Evals, PlanVault, Run } from '../../worker/index.ts'
+export { AgentSession, Evals, PlanVault, Run, WorkspaceSession } from '../../worker/index.ts'
 
 export class Pool extends Index.Pool {
   private losing = false

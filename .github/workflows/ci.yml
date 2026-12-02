@@ -54,6 +54,8 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: End to end, workspace rows in the Worker with no runner, sessions and oracle, Python through its service
+        run: npm run e2e:workspace
       - name: End to end, directory slots
         run: npm run e2e
         env:

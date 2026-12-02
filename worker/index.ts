@@ -7,7 +7,7 @@ import * as Evals from './Evals.ts'
 import * as Model from './Model.ts'
 import * as PoolObject from './Pool.ts'
 import { Run } from './Run.ts'
-import { AgentSession, authorized, nanocode } from './Sessions.ts'
+import { AgentSession, authorized, nanocode, WorkspaceSession } from './Sessions.ts'
 import * as Storage from './Storage.ts'
 import * as Vault from './Vault.ts'
 
@@ -15,7 +15,7 @@ const { Evals: EvalsObject } = Evals
 const { Pool } = PoolObject
 const { PlanVault } = Vault
 
-export { AgentSession, EvalsObject as Evals, PlanVault, Pool, Run }
+export { AgentSession, EvalsObject as Evals, PlanVault, Pool, Run, WorkspaceSession }
 
 const json = Storage.json
 

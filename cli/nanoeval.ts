@@ -170,13 +170,15 @@ const usage = `nanoeval <command>
             for each runnable one. An overlay with pending keys is not runnable: it is
             listed on standard error with them.
   import    --url URL --token T (DATASET | --task DIR...) [--eval NAME] [--only ID]... [--limit N]
-            [--backend krun|ns|dir] [--store DIR|r2] [--cache DIR] [--layers DIR] [--sources DIR]
+            [--backend krun|ns|dir|workspace] [--store DIR|r2] [--cache DIR] [--layers DIR]
+            [--sources DIR]
             [--report FILE] [--keep-going] [--pull-wait SEC] [--jobs N] [--closed]
             [--ca-bundle FILE] [--slot-env FILE] [--slot-forward ADDRESS:PORT...]
             Import a dataset, or local task directories, as a version of a durable eval:
             the adapter writes each task, its instruction, tests and solution become blobs
             kept apart, and its environment is converted once into the disk a slot boots
-            (krun and ns) or kept as files (dir). Blobs go to a directory store (--store DIR,
+            (krun and ns), or kept as files a directory slot (dir) or a Worker workspace
+            (workspace) starts from, in the WORKDIR of its Dockerfile. Blobs go to a directory store (--store DIR,
             ~/.local/share/nanoeval/store) or to R2 through the Worker (--store r2). The
             layers of the images it reads from their registries are kept in --layers
             (CACHE/oci), so a later import downloads none of them again. The eval is named
@@ -213,7 +215,8 @@ const usage = `nanoeval <command>
             [--baseline RUN|latest]... [--with-reruns] [--unlike]
             [--fail-on regression|lost|any-failure]...
             (--agent ID=HARNESS:MODEL[:THINKING]... | --oracle) [--judge PROVIDER:MODEL[:THINKING]]
-            [--attempts 1] [--provider local|e2b|gateway] [--backend auto|krun|ns|dir] [--slots N]
+            [--attempts 1] [--provider local|e2b|gateway] [--backend auto|krun|ns|dir|workspace]
+            [--slots N]
             [--sandboxes 1] [--memory-mb N] [--cpus-per-thread N] [--slots-only] [--no-isolate]
             [--network private|host] [--template NAME]
             [--sandbox-timeout-sec N] [--sandbox-lease-sec 300] [--runtime | --runtime-blob SHA256]
@@ -253,7 +256,13 @@ const usage = `nanoeval <command>
             With
             --backend auto, the default, each runner boots environment disks in microVMs
             (krun) where its machine has KVM and in namespaces (ns) where it has root. A task
-            that closes the network of its agent or verifier needs krun or ns slots. --task
+            that closes the network of its agent or verifier needs krun or ns slots.
+            --backend workspace --sandboxes 0 runs every row in the Worker itself, on an eval
+            imported with --backend workspace: each attempt is a session whose workspace
+            holds the environment files in /app, with nanocode's shell and the Python of a
+            PYTHON service binding, and its verifier runs there after the turn. Rows start
+            as soon as the run is created, up to --slots at once when given and within the
+            model paces, with no runner and no container. --task
             imports the directories into the eval named local first. --rerun makes a run of
             the attempts of RUN that did not pass, each pointing at the attempt it retries,
             on the same eval version and agents and with the same attempt numbers. --failed

@@ -1,5 +1,6 @@
 import { env as bound } from 'cloudflare:workers'
 import type { Contracts } from 'nanocode-ts'
+import { type Python, PythonSci, SqlFileSystem } from 'nanocode-ts/bash'
 import { App, Forward } from 'nanocode-ts/cloudflare'
 import manifest from '../package.json' with { type: 'json' }
 import type * as Atif from '../src/Atif.ts'
@@ -12,6 +13,7 @@ import * as Picker from '../src/Picker.ts'
 import * as Proxy from '../src/Proxy.ts'
 import * as Sql from '../src/Sql.ts'
 import * as Telemetry from '../src/Telemetry.ts'
+import * as Workspace from '../src/Workspace.ts'
 import { account, type Env } from './Env.ts'
 import * as Meter from './Meter.ts'
 import * as Relay from './Relay.ts'
@@ -53,7 +55,7 @@ async function agentOf(env: Env, session: Proxy.Session): Promise<Config.Agent> 
 export const revision =
   (bound as Env).NANOCODE_TS_REVISION || Pins.pinned(manifest.dependencies['nanocode-ts'])
 
-export const nanocode = App.create<Env>({
+const options: App.create.Options<Env> = {
   authenticate: async (request, env) => ((await authorized(request, env)) ? account : null),
   egress: (env) =>
     Forward.create({
@@ -244,7 +246,6 @@ export const nanocode = App.create<Env>({
         }
       },
     }),
-  hands: 'always',
   headless: true,
   // No hedge for the app: a session runs the hedge policy nanocode defaults to, unless its agent
   // names hedgeCapPercent, which limits below gives to that agent's sessions alone.
@@ -263,129 +264,178 @@ export const nanocode = App.create<Env>({
     provider !== 'antigravity' &&
     (Logins.held(env, provider) ||
       (provider === 'claude' && (await Vault.unusable(env)) === undefined)),
-  workspace: false,
+}
+
+const unbound = () =>
+  Promise.reject(
+    new Error('python3 runs on the PYTHON service of the Worker, and this deployment binds none'),
+  )
+
+export function python(env: Env): Python.Options {
+  return {
+    module: unbound,
+    ...(env.PYTHON ? { sci: { ...PythonSci.remote(env.PYTHON), mode: 'all' as const } } : {}),
+  }
+}
+
+export const nanocode = App.create<Env>({ ...options, hands: 'always', workspace: false })
+
+export const workspaces = App.create<Env>({
+  ...options,
+  hands: 'attached',
+  workspace: {
+    cwd: Workspace.defaultWorkdir,
+    pythonModule: unbound,
+    pythonSci: (env) => python(env).sci,
+  },
 })
 
 type Destroy = () => Promise<Response>
 
 type Published = (scope: string, events: Atif.SessionEvent[], bytes: number[]) => void
 
-const hosted = nanocode.AgentSession
+type Hosted = (typeof nanocode)['AgentSession']
 
-function inherited<Method>(name: string, missing: string): Method {
-  const method = (hosted.prototype as unknown as Record<string, unknown>)[name]
-  if (typeof method !== 'function') throw new Error('this nanocode-ts build does not ' + missing)
+function inherited<Method>(hosted: Hosted, input: { missing: string; name: string }): Method {
+  const method = (hosted.prototype as unknown as Record<string, unknown>)[input.name]
+  if (typeof method !== 'function')
+    throw new Error('this nanocode-ts build does not ' + input.missing)
   return method as Method
 }
 
-const destroy = inherited<Destroy>('destroy', 'delete a session in its object')
-
-const publish = inherited<Published>('published', 'hand the events of a session to its object')
-
 const removed = { code: 1000, reason: 'session deleted' }
 
-export class AgentSession extends hosted {
-  private readonly closing = new Map<WebSocket, () => void>()
-  private detached: Promise<void> | undefined
-  private open = true
-  private readonly sql: Sql.Sql
-  private readonly streams = new Set<() => Promise<void>>()
+const owner = 'owner'
 
-  constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, env)
-    this.sql = Storage.sql(ctx)
-    Sql.setup(this.sql, Telemetry.tables)
-  }
+function sessionOf(hosted: Hosted) {
+  const destroy = inherited<Destroy>(hosted, {
+    missing: 'delete a session in its object',
+    name: 'destroy',
+  })
+  const publish = inherited<Published>(hosted, {
+    missing: 'hand the events of a session to its object',
+    name: 'published',
+  })
+  return class extends hosted {
+    private readonly closing = new Map<WebSocket, () => void>()
+    private detached: Promise<void> | undefined
+    private open = true
+    private readonly sql: Sql.Sql
+    private readonly streams = new Set<() => Promise<void>>()
 
-  async destroy(): Promise<Response> {
-    this.detached ??= this.detach()
-    await this.detached
-    return destroy.call(this)
-  }
-
-  private async detach(): Promise<void> {
-    await Promise.all([...this.streams].map((end) => end()))
-    const closed = this.ctx.getWebSockets().map(
-      (socket) =>
-        new Promise<void>((resolve) => {
-          this.closing.set(socket, resolve)
-          try {
-            socket.close(removed.code, removed.reason)
-          } catch {
-            resolve()
-          }
-        }),
-    )
-    let stop = () => {}
-    const expired = new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, Number(this.env.REMOTE_TIMEOUT_MS))
-      stop = () => clearTimeout(timer)
-    })
-    await Promise.race([Promise.all(closed), expired])
-    stop()
-  }
-
-  published(scope: string, events: Atif.SessionEvent[], bytes: number[]): void {
-    if (scope === Telemetry.scope)
-      this.open = Telemetry.record(this.sql, { events, open: this.open })
-    const logged = events.flatMap((event, index) => (Telemetry.live(event) ? [] : [index]))
-    publish.call(
-      this,
-      scope,
-      logged.map((index) => events[index]!),
-      logged.map((index) => bytes[index]!),
-    )
-  }
-
-  override async fetch(request: Request): Promise<Response> {
-    if (this.detached) return Storage.json({ error: removed.reason }, 410)
-    const response = await super.fetch(request)
-    if (response.body && response.headers.get('content-type') === 'text/event-stream')
-      return this.streamed(response)
-    if (!request.headers.has(Telemetry.header) || !response.ok) return response
-    const page = await response.json<{ has_more: boolean; next_cursor: number }>()
-    return Storage.json({
-      ...page,
-      telemetry: Telemetry.read(this.sql, {
-        after: Number(new URL(request.url).searchParams.get('after') ?? '0'),
-        last: !page.has_more,
-        through: page.next_cursor,
-      }),
-    })
-  }
-
-  private streamed(response: Response): Response {
-    const { readable, writable } = new IdentityTransformStream()
-    const reader = response.body!.getReader()
-    const writer = writable.getWriter()
-    const end = () => reader.cancel().catch(() => {})
-    const copy = async () => {
-      for (;;) {
-        const chunk = await reader.read()
-        if (chunk.done) return writer.close()
-        await writer.write(chunk.value)
-      }
+    constructor(ctx: DurableObjectState, env: Env) {
+      super(ctx, env)
+      this.sql = Storage.sql(ctx)
+      Sql.setup(this.sql, Telemetry.tables)
     }
-    this.streams.add(end)
-    void copy()
-      .catch((error) => Promise.all([end(), writer.abort(error)]))
-      .catch(() => {})
-      .finally(() => this.streams.delete(end))
-    return new Response(readable, response)
-  }
 
-  override async webSocketClose(
-    socket: WebSocket,
-    code: number,
-    reason: string,
-    wasClean: boolean,
-  ): Promise<void> {
-    await super.webSocketClose?.(socket, code, reason, wasClean)
-    this.closing.get(socket)?.()
-  }
+    async destroy(): Promise<Response> {
+      this.detached ??= this.detach()
+      await this.detached
+      return destroy.call(this)
+    }
 
-  override async webSocketError(socket: WebSocket, error: unknown): Promise<void> {
-    await super.webSocketError?.(socket, error)
-    this.closing.get(socket)?.()
+    private async detach(): Promise<void> {
+      await Promise.all([...this.streams].map((end) => end()))
+      const closed = this.ctx.getWebSockets().map(
+        (socket) =>
+          new Promise<void>((resolve) => {
+            this.closing.set(socket, resolve)
+            try {
+              socket.close(removed.code, removed.reason)
+            } catch {
+              resolve()
+            }
+          }),
+      )
+      let stop = () => {}
+      const expired = new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Number(this.env.REMOTE_TIMEOUT_MS))
+        stop = () => clearTimeout(timer)
+      })
+      await Promise.race([Promise.all(closed), expired])
+      stop()
+    }
+
+    published(scope: string, events: Atif.SessionEvent[], bytes: number[]): void {
+      if (scope === Telemetry.scope)
+        this.open = Telemetry.record(this.sql, { events, open: this.open })
+      const logged = events.flatMap((event, index) => (Telemetry.live(event) ? [] : [index]))
+      publish.call(
+        this,
+        scope,
+        logged.map((index) => events[index]!),
+        logged.map((index) => bytes[index]!),
+      )
+    }
+
+    override async fetch(request: Request): Promise<Response> {
+      if (this.detached) return Storage.json({ error: removed.reason }, 410)
+      const response = await super.fetch(request)
+      if (response.body && response.headers.get('content-type') === 'text/event-stream')
+        return this.streamed(response)
+      if (!request.headers.has(Telemetry.header) || !response.ok) return response
+      const page = await response.json<{ has_more: boolean; next_cursor: number }>()
+      return Storage.json({
+        ...page,
+        telemetry: Telemetry.read(this.sql, {
+          after: Number(new URL(request.url).searchParams.get('after') ?? '0'),
+          last: !page.has_more,
+          through: page.next_cursor,
+        }),
+      })
+    }
+
+    private streamed(response: Response): Response {
+      const { readable, writable } = new IdentityTransformStream()
+      const reader = response.body!.getReader()
+      const writer = writable.getWriter()
+      const end = () => reader.cancel().catch(() => {})
+      const copy = async () => {
+        for (;;) {
+          const chunk = await reader.read()
+          if (chunk.done) return writer.close()
+          await writer.write(chunk.value)
+        }
+      }
+      this.streams.add(end)
+      void copy()
+        .catch((error) => Promise.all([end(), writer.abort(error)]))
+        .catch(() => {})
+        .finally(() => this.streams.delete(end))
+      return new Response(readable, response)
+    }
+
+    override async webSocketClose(
+      socket: WebSocket,
+      code: number,
+      reason: string,
+      wasClean: boolean,
+    ): Promise<void> {
+      await super.webSocketClose?.(socket, code, reason, wasClean)
+      this.closing.get(socket)?.()
+    }
+
+    override async webSocketError(socket: WebSocket, error: unknown): Promise<void> {
+      await super.webSocketError?.(socket, error)
+      this.closing.get(socket)?.()
+    }
+  }
+}
+
+export const AgentSession = sessionOf(nanocode.AgentSession)
+
+export class WorkspaceSession extends sessionOf(workspaces.AgentSession) {
+  override async fetch(request: Request): Promise<Response> {
+    if (new URL(request.url).pathname !== Workspace.execPath) return super.fetch(request)
+    const exec = (await request.json()) as Workspace.Exec
+    const store = (this as unknown as { store: Contracts.SqlHost }).store
+    return Response.json(
+      await Workspace.run({
+        exec,
+        fs: SqlFileSystem.create(store, { scope: owner }),
+        python: python(this.env),
+      }),
+    )
   }
 }

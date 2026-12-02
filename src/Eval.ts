@@ -24,7 +24,9 @@ export type Meta = {
 
 export type Disk = { disk: Blob; format: string; kind: 'disk'; meta: Meta; source: string }
 
-export type Environment = Disk | { files: Blob; kind: 'dir' }
+export type Workspace = { files: Blob; kind: 'workspace'; workdir: string }
+
+export type Environment = Disk | Workspace | { files: Blob; kind: 'dir' }
 
 export type Resources = { cpus: number; memoryMb: number; storageMb: number }
 
@@ -331,11 +333,25 @@ function compose(task: Task): Compose.Compose<Disk> {
   return checked
 }
 
+function absolute(path: string): boolean {
+  return path.startsWith('/') && !path.split('/').includes('..') && !/[\r\n]/.test(path)
+}
+
 function environment(value: unknown): Environment {
   const candidate = value as Environment
   if (candidate?.kind === 'dir')
     return { files: blob(candidate.files, 'environment.files'), kind: 'dir' }
-  if (candidate?.kind !== 'disk') throw new InvalidError('environment.kind is disk or dir')
+  if (candidate?.kind === 'workspace') {
+    if (typeof candidate.workdir !== 'string' || !absolute(candidate.workdir))
+      throw new InvalidError('environment.workdir is an absolute path without .. segments')
+    return {
+      files: blob(candidate.files, 'environment.files'),
+      kind: 'workspace',
+      workdir: candidate.workdir,
+    }
+  }
+  if (candidate?.kind !== 'disk')
+    throw new InvalidError('environment.kind is disk, dir or workspace')
   const meta = candidate.meta
   if (
     typeof meta !== 'object' ||
