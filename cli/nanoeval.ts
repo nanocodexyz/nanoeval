@@ -1968,6 +1968,13 @@ export function summary(
         ', no row is started after that: ' +
         String(status['refused'].message).slice(0, 300),
     )
+  if (status['unplanned'])
+    lines.push(
+      'sandboxes: none opened since ' +
+        offset(status['unplanned'].at) +
+        ' for some rows: ' +
+        String(status['unplanned'].message),
+    )
   for (const runner of (status['runners'] ?? []) as Record<string, any>[])
     if (runner['error'])
       lines.push(

@@ -2,6 +2,7 @@ import * as Admission from './Admission.ts'
 import * as Blocklist from './Blocklist.ts'
 import * as Branch from './Branch.ts'
 import * as Cascade from './Cascade.ts'
+import * as E2b from './E2b.ts'
 import * as Eval from './Eval.ts'
 import * as Installed from './Installed.ts'
 import type * as Ledger from './Ledger.ts'
@@ -278,6 +279,25 @@ export function shared(
     refused('counts ' + given.cpusPerThread + ' vCPUs a hardware thread (--cpus-per-thread)')
 }
 
+export function e2b(given: { backend?: string; leaseSec?: number }, name: string): void {
+  if (given.backend === 'krun')
+    fail(
+      name +
+        ' runs the krun backend, which needs /dev/kvm, and an E2B sandbox has none: name --backend ns',
+    )
+  if (given.leaseSec !== undefined && given.leaseSec > E2b.maxTimeoutSec)
+    fail(
+      name +
+        ' buys a lease of ' +
+        given.leaseSec +
+        ' s, and E2B sells a sandbox for at most ' +
+        E2b.maxTimeoutSec +
+        ' s at a time: name a --sandbox-lease-sec of ' +
+        E2b.maxTimeoutSec +
+        ' or less, which the Worker extends',
+    )
+}
+
 export function opened(value: unknown, name: string): Opened {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     fail(name + ' is an object')
@@ -366,6 +386,16 @@ export function scaled(config: Pick<Config, 'limits' | 'sandbox'>, value: unknow
       : { timeoutSec: integer(given['timeoutSec'], 'timeoutSec', 1) }),
   }
   if (config.sandbox.isolate) shared(scale.opened, 'the scale')
+  if (provider === 'e2b')
+    e2b(
+      {
+        ...((scale.opened.backend ?? config.sandbox.backend)
+          ? { backend: scale.opened.backend ?? config.sandbox.backend }
+          : {}),
+        ...(leaseSec === undefined ? {} : { leaseSec }),
+      },
+      'the scale',
+    )
   return scale
 }
 
@@ -986,6 +1016,14 @@ export function parse(value: unknown): Config {
     fail('limits.noDeadline is true or false')
   if (sandbox.leaseSec !== undefined && !(sandbox.leaseSec >= limits.leaseSec))
     fail('sandbox.leaseSec is at least limits.leaseSec, the notice a renewal is given')
+  if (sandbox.provider === 'e2b' && sandbox.max > 0)
+    e2b(
+      {
+        backend: sandbox.opened?.backend ?? backend,
+        ...(sandbox.leaseSec === undefined ? {} : { leaseSec: sandbox.leaseSec }),
+      },
+      'the run',
+    )
   return {
     agents,
     attempts: integer(config.attempts, 'attempts', 1),

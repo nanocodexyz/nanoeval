@@ -162,6 +162,16 @@ export function fits(input: {
   )
 }
 
+export function sandboxEnd(
+  sandbox: { createdAt: number; expiresAt: number | null; paidUntil: number | null },
+  extension: { longestSec?: number; renews: boolean },
+): number | null {
+  if (sandbox.paidUntil === null) return sandbox.expiresAt
+  if (!extension.renews) return Math.min(sandbox.paidUntil, sandbox.expiresAt ?? Infinity)
+  if (extension.longestSec === undefined) return sandbox.expiresAt
+  return Math.max(sandbox.expiresAt ?? 0, sandbox.createdAt + extension.longestSec * 1000)
+}
+
 export function outlives(life: Life, rowSec: number): boolean {
   return life.startedAt + rowSec * 1000 > life.endsAt
 }

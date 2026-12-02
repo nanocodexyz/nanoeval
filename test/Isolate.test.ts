@@ -68,9 +68,10 @@ test('a run isolates its rows only when its configuration says so, and then refu
 test('a scale of a run that isolates its rows takes no overcommit, and --max packs it by what rows declare', () => {
   const run = Config.parse(isolated)
   const shared = Config.parse(config)
-  const body = { auto: true, budgetUsd: 5, provider: 'e2b' }
-  assert.deepEqual(Config.scaled(run, body).opened, {})
+  const body = { auto: true, backend: 'ns', budgetUsd: 5, provider: 'e2b' }
+  assert.deepEqual(Config.scaled(run, body).opened, { backend: 'ns' })
   assert.deepEqual(Config.scaled(run, { ...body, cpusPerThread: 1, slots: 4 }).opened, {
+    backend: 'ns',
     cpusPerThread: 1,
     slots: 4,
   })
@@ -82,7 +83,10 @@ test('a scale of a run that isolates its rows takes no overcommit, and --max pac
   ] as const) {
     assert.throws(() => Config.scaled(run, { ...body, ...given }), said)
     assert.throws(() => Config.scaled(run, { ...body, ...given }), refusal)
-    assert.deepEqual(Config.scaled(shared, { ...body, ...given }).opened, given)
+    assert.deepEqual(Config.scaled(shared, { ...body, ...given }).opened, {
+      backend: 'ns',
+      ...given,
+    })
   }
   const max = { max: true, 'runtime-blob': 'c'.repeat(64) }
   assert.deepEqual(scaleBody(max, 5, true), {

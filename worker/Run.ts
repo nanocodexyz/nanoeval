@@ -109,6 +109,8 @@ type Meta = {
   runnerToken: string
   starvedAt?: number
   strandedAt?: number
+  unplanned?: { at: number; message: string }
+  unrenewed?: { at: number; message: string }
   wallet?: { at: number; error?: string; remainingUsd?: number }
 }
 
@@ -1236,7 +1238,7 @@ export class Run extends DurableObject<Env> {
       runner.sandbox === null
         ? undefined
         : this.sandboxes().find((candidate) => candidate.id === runner.sandbox)
-    const ends = [runner.ends_at, sandbox?.expires_at ?? null].filter(
+    const ends = [runner.ends_at, sandbox ? this.sandboxEnd(sandbox) : null].filter(
       (end): end is number => end !== null,
     )
     if (!ends.length) return undefined
@@ -1253,6 +1255,93 @@ export class Run extends DurableObject<Env> {
         rowSec: Config.rowSec(config.limits, this.task(task)),
         setupSec: config.limits.setupSec,
       })
+  }
+
+  private renews(): boolean {
+    const config = this.config()
+    return (
+      (config.sandbox.provider === 'e2b' || config.sandbox.provider === 'gateway') &&
+      this.meta()!.unrenewed === undefined
+    )
+  }
+
+  private sandboxEnd(
+    sandbox: Pick<SandboxRow, 'created_at' | 'expires_at' | 'paid_until'>,
+  ): number | null {
+    return Admission.sandboxEnd(
+      {
+        createdAt: sandbox.created_at,
+        expiresAt: sandbox.expires_at,
+        paidUntil: sandbox.paid_until,
+      },
+      {
+        ...(this.config().sandbox.provider === 'e2b' ? { longestSec: E2b.maxLifetimeSec } : {}),
+        renews: this.renews(),
+      },
+    )
+  }
+
+  private reachSec(): number {
+    const config = this.config()
+    if (this.renews() || config.sandbox.leaseSec === undefined) return Infinity
+    return (
+      Math.min(config.sandbox.leaseSec, config.sandbox.timeoutSec ?? Infinity) -
+      config.limits.setupSec
+    )
+  }
+
+  private opened(): Fleet.Opened[] {
+    const config = this.config()
+    const runners = new Map(this.runners().map((runner) => [runner.id, runner]))
+    return this.sandboxes().map((sandbox) => {
+      const runner = sandbox.runner === null ? undefined : runners.get(sandbox.runner)
+      return {
+        backend: runner?.backend ?? config.sandbox.backend,
+        capable: sandbox.capabilities !== null,
+        inFlight: sandbox.state === 'creating' || sandbox.state === 'starting',
+        refused:
+          runner?.state === 'refused' && sandbox.capabilities === null
+            ? (runner.error ?? 'its runner was refused')
+            : null,
+        template: this.templateOf(sandbox),
+      }
+    })
+  }
+
+  private unplanned(reasons: readonly string[]): void {
+    const { unplanned, ...rest } = this.meta()!
+    const message = reasons.join('; ')
+    if (!message) {
+      if (unplanned) this.setMeta(rest)
+      return
+    }
+    if (unplanned?.message !== message)
+      this.setMeta({ ...rest, unplanned: { at: Date.now(), message } })
+  }
+
+  private outlivedReason(count: number, longestSec: number): string {
+    const config = this.config()
+    return (
+      count +
+      (count === 1 ? ' waiting row needs ' : ' waiting rows need up to ') +
+      longestSec +
+      ' s, and a sandbox opened now lives ' +
+      Math.min(config.sandbox.leaseSec!, config.sandbox.timeoutSec ?? Infinity) +
+      ' s, its lease, which the run cannot extend (' +
+      this.meta()!.unrenewed!.message +
+      '): they wait for a runner that outlives them'
+    )
+  }
+
+  private refusedReason(template: string, error: string): string {
+    return (
+      'the ' +
+      template +
+      ' template is not opened again for the ' +
+      (this.config().sandbox.opened?.backend ?? this.config().sandbox.backend) +
+      ' backend, as its runner there was refused: ' +
+      error.replace(/\s+/g, ' ').trim().slice(0, 300)
+    )
   }
 
   private templateOf(row: Pick<SandboxRow, 'template'>): string {
@@ -1309,7 +1398,7 @@ export class Run extends DurableObject<Env> {
     return (task) => {
       const end = Math.min(
         now + Config.rowSec(config.limits, this.task(task)) * 1000,
-        sandbox.expires_at ?? Infinity,
+        this.sandboxEnd(sandbox) ?? Infinity,
       )
       const extra = (usdPerSec * Math.max(0, end - reach)) / 1000
       if (extra > left) return false
@@ -1791,6 +1880,8 @@ export class Run extends DurableObject<Env> {
       payments: this.sql.all('SELECT at, usd, detail FROM payments ORDER BY id'),
       refused: meta.refused ?? null,
       rerunOf: config.rerun ?? null,
+      unplanned:
+        meta.unplanned && rows.some((row) => row.phase === 'unclaimed') ? meta.unplanned : null,
       reruns: meta.reruns,
       start: Timeline.start(Timeline.all(this.sql), meta.createdAt),
       runners: this.runners().map((row) => ({
@@ -2711,7 +2802,9 @@ export class Run extends DurableObject<Env> {
       'INSERT INTO sandboxes (state, created_at, template) VALUES (?, ?, ?)',
       'creating',
       asked,
-      template ?? config.sandbox.template ?? null,
+      template ??
+        config.sandbox.template ??
+        (config.sandbox.provider === 'e2b' ? E2b.defaultTemplate : null),
     )
     const id = this.sql.all('SELECT MAX(id) AS id FROM sandboxes')[0]!['id'] as number
     this.creating.add(id)
@@ -2996,9 +3089,23 @@ export class Run extends DurableObject<Env> {
           sandbox.runner === null ? [] : [held.get(sandbox.runner) ?? 0],
         ),
       )
+    const opened = this.opened()
+    const backend = config.sandbox.opened?.backend ?? config.sandbox.backend
+    const template = this.templateOf({ template: null })
+    const refusal =
+      config.sandbox.provider === 'local' ? undefined : Fleet.refused(opened, backend).get(template)
+    const reach = this.reachSec()
+    const outlived = unclaimed
+      .map((row) => Config.rowSec(config.limits, this.task(row.task)))
+      .filter((seconds) => seconds > reach)
+    this.unplanned([
+      ...(refusal ? [this.refusedReason(template, refusal)] : []),
+      ...(outlived.length ? [this.outlivedReason(outlived.length, Math.max(...outlived))] : []),
+    ])
     const wanted = Math.min(
       config.sandbox.max - claiming.length,
-      Math.ceil((unclaimed.length + lapsed.length) / each) - starting,
+      Math.ceil((unclaimed.length - outlived.length + lapsed.length) / each) - starting,
+      config.sandbox.provider === 'local' ? Infinity : Fleet.room(opened, { backend, template }),
     )
     if (wanted < 1) return
     if (await this.adopt(true)) return
@@ -3057,24 +3164,23 @@ export class Run extends DurableObject<Env> {
     },
   ): Promise<void> {
     const config = this.config()
-    const sandboxes = this.sandboxes()
-    const refused = new Set(
-      sandboxes
-        .filter(
-          (sandbox) =>
-            sandbox.state === 'failed' &&
-            this.runners().some(
-              (runner) => runner.id === sandbox.runner && runner.state === 'refused',
-            ),
-        )
-        .map((sandbox) => this.templateOf(sandbox)),
-    )
-    for (const sandbox of sandboxes)
-      if (sandbox.capabilities !== null) refused.delete(this.templateOf(sandbox))
+    const opened = this.opened()
+    const backend = config.sandbox.opened?.backend ?? config.sandbox.backend
+    const refused = Fleet.refused(opened, backend)
     const shapes = this.shapes().filter((shape) => !refused.has(shape.template))
+    const { kept, outlived } = Fleet.lasting(this.needs(input.rows), this.reachSec())
+    this.unplanned([
+      ...[...refused].map(([template, error]) => this.refusedReason(template, error)),
+      ...(outlived.length
+        ? [this.outlivedReason(outlived.length, Math.max(...outlived.map((need) => need.sec)))]
+        : []),
+    ])
     await this.readWallet()
-    const planned = Fleet.plan(this.needs(input.rows), shapes, this.uncommitted())
-    if (planned.unfit > 0 && !input.ready.some((runner) => runner.sandbox === null && room(runner)))
+    const planned = Fleet.plan(kept, shapes, this.uncommitted())
+    if (
+      planned.unfit + outlived.length > 0 &&
+      !input.ready.some((runner) => runner.sandbox === null && room(runner))
+    )
       await this.adopt(true, {
         backend: config.sandbox.backend,
         kind: 'machine',
@@ -3100,9 +3206,13 @@ export class Run extends DurableObject<Env> {
     )
     const wave: string[] = []
     for (const shape of [...shapes].sort((left, right) => left.usdPerSec - right.usdPerSec)) {
-      const wanted = (planned.sandboxes[shape.template] ?? 0) - busy(shape.template)
+      const wanted = Math.min(
+        (planned.sandboxes[shape.template] ?? 0) - busy(shape.template),
+        Fleet.room(opened, { backend, template: shape.template }),
+      )
+      const rowSec = Math.min(planned.shortestSec[shape.template] ?? 0, config.sandbox.timeoutSec!)
       for (let n = 0; n < wanted && left > 0; n++) {
-        const first = shape.usdPerSec * leaseSec + E2b.requestUsd
+        const first = shape.usdPerSec * Math.max(leaseSec, rowSec) + E2b.requestUsd
         if (first > usd) break
         usd -= first
         left--
@@ -3374,6 +3484,8 @@ export class Run extends DurableObject<Env> {
           (refused !== undefined && refused !== 404) ||
           error instanceof Gateway.UnpricedError
         const passing = refused !== undefined && (refused === 429 || refused >= 500)
+        if (refused !== undefined && refused !== 404 && !passing && !this.meta()!.unrenewed)
+          this.setMeta({ ...this.meta()!, unrenewed: { at: Date.now(), message: message(error) } })
         if (unsold)
           this.update('sandboxes', id, {
             error: message(error),
@@ -3717,6 +3829,7 @@ export class Run extends DurableObject<Env> {
       token: secret,
       wholeLast: !Admission.wholeFirst(this.share(runner, body.offer.capacityMb)),
     })
+    this.outlast(record, claimed, now)
     for (const row of claimed) {
       Timeline.add(this.sql, { at: now, attempt: row.id, name: 'attempt.claimed', runner })
       if (!this.installed(row)) this.warm(row, 0, Branch.session(row.session!, 0))
@@ -3740,6 +3853,19 @@ export class Run extends DurableObject<Env> {
         task: this.task(row.task),
       })),
     }
+  }
+
+  private outlast(runner: RunnerRow, claimed: readonly Ledger.Attempt[], now: number): void {
+    const sandbox = this.sandboxes().find((candidate) => candidate.id === runner.sandbox)
+    if (!sandbox || sandbox.expires_at === null || !claimed.length) return
+    const limit = this.sandboxEnd(sandbox)
+    if (limit === null || limit <= sandbox.expires_at) return
+    const config = this.config()
+    const end = Math.max(
+      ...claimed.map((row) => now + Config.rowSec(config.limits, this.task(row.task)) * 1000),
+    )
+    if (end > sandbox.expires_at)
+      this.update('sandboxes', sandbox.id, { expires_at: Math.min(end, limit) })
   }
 
   private heartbeat(body: Protocol.Heartbeat): Protocol.HeartbeatResponse {
