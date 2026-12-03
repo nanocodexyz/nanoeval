@@ -29,6 +29,7 @@ export type Workspace = {
   env?: Record<string, string>
   files: Blob
   kind: 'workspace'
+  links?: readonly { from: string; to: string }[]
   mounts?: readonly { from: string; to: string }[]
   workdir: string
 }
@@ -395,11 +396,31 @@ function environment(value: unknown): Environment {
               return { from: entry.from, to: entry.to }
             })
           })()
+    const links =
+      candidate.links === undefined
+        ? undefined
+        : (() => {
+            if (!Array.isArray(candidate.links))
+              throw new InvalidError('environment.links is a list of symlink rules')
+            return candidate.links.map((entry) => {
+              if (
+                typeof entry !== 'object' ||
+                entry === null ||
+                typeof entry.from !== 'string' ||
+                typeof entry.to !== 'string' ||
+                !absolute(entry.from) ||
+                !absolute(entry.to)
+              )
+                throw new InvalidError('environment.links entries hold absolute from and to')
+              return { from: entry.from, to: entry.to }
+            })
+          })()
     return {
       ...(dirs?.length ? { dirs } : {}),
       ...(env && Object.keys(env).length ? { env } : {}),
       files: blob(candidate.files, 'environment.files'),
       kind: 'workspace',
+      ...(links?.length ? { links } : {}),
       ...(mounts?.length ? { mounts } : {}),
       workdir: candidate.workdir,
     }

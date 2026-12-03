@@ -5,10 +5,12 @@ import * as Path from 'node:path'
 import { test } from 'node:test'
 import { MemoryFileSystem } from 'nanocode-ts/bash'
 import * as Import from '../cli/Import.ts'
+import * as WorkspaceDeps from '../cli/WorkspaceDeps.ts'
 import * as Csv from '../datasets/Csv.ts'
 import * as Dataset from '../datasets/Dataset.ts'
 import * as GpqaDiamond from '../datasets/GpqaDiamond.ts'
 import * as HealthBench from '../datasets/HealthBench.ts'
+import * as Zip from '../datasets/Zip.ts'
 import * as Store from '../sandbox/Store.ts'
 import * as Config from '../src/Config.ts'
 import * as Eval from '../src/Eval.ts'
@@ -387,6 +389,247 @@ test('Dockerfile COPY, ENV, and mkdir directives materialize accurately in a wor
   const imported = await Import.cases(single(), options)
   const result = await attempt({ read, task: imported.tasks[0]! })
   assert.deepEqual(result.verdict, { reward: 1 }, result.log)
+})
+
+function buildZip(entries: readonly { data: Uint8Array; name: string }[]): Uint8Array {
+  const locals: Uint8Array[] = []
+  const centrals: Uint8Array[] = []
+  let offset = 0
+  const encoder = new TextEncoder()
+  const crc32 = (data: Uint8Array) => {
+    let crc = 0xffffffff
+    for (const byte of data) {
+      crc ^= byte
+      for (let bit = 0; bit < 8; bit++) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1
+    }
+    return (crc ^ 0xffffffff) >>> 0
+  }
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name)
+    const sum = crc32(entry.data)
+    const local = new Uint8Array(30 + nameBytes.length + entry.data.length)
+    const lv = new DataView(local.buffer)
+    lv.setUint32(0, 0x04034b50, true)
+    lv.setUint16(4, 20, true)
+    lv.setUint32(14, sum, true)
+    lv.setUint32(18, entry.data.length, true)
+    lv.setUint32(22, entry.data.length, true)
+    lv.setUint16(26, nameBytes.length, true)
+    local.set(nameBytes, 30)
+    local.set(entry.data, 30 + nameBytes.length)
+    locals.push(local)
+
+    const central = new Uint8Array(46 + nameBytes.length)
+    const cv = new DataView(central.buffer)
+    cv.setUint32(0, 0x02014b50, true)
+    cv.setUint16(4, 20, true)
+    cv.setUint16(6, 20, true)
+    cv.setUint32(16, sum, true)
+    cv.setUint32(20, entry.data.length, true)
+    cv.setUint32(24, entry.data.length, true)
+    cv.setUint16(28, nameBytes.length, true)
+    cv.setUint32(42, offset, true)
+    central.set(nameBytes, 46)
+    centrals.push(central)
+    offset += local.length
+  }
+  const centralSize = centrals.reduce((sum, c) => sum + c.length, 0)
+  const eocd = new Uint8Array(22)
+  const ev = new DataView(eocd.buffer)
+  ev.setUint32(0, 0x06054b50, true)
+  ev.setUint16(8, entries.length, true)
+  ev.setUint16(10, entries.length, true)
+  ev.setUint32(12, centralSize, true)
+  ev.setUint32(16, offset, true)
+  const total = offset + centralSize + eocd.length
+  const out = new Uint8Array(total)
+  let pos = 0
+  for (const part of [...locals, ...centrals, eocd]) {
+    out.set(part, pos)
+    pos += part.length
+  }
+  return out
+}
+
+test('WorkspaceDeps materializes pure-Python wheels, pinned downloads, and venv wrappers', async () => {
+  const wheel = buildZip([
+    { data: Bytes.fromText('VALUE = 42\n'), name: 'tiny_pkg/__init__.py' },
+    {
+      data: Bytes.fromText('Metadata-Version: 2.1\nName: tiny-pkg\nVersion: 1.0.0\n'),
+      name: 'tiny_pkg-1.0.0.dist-info/METADATA',
+    },
+  ])
+  const unpacked = Zip.unpack(wheel)
+  assert.equal(unpacked.length, 2)
+  assert.equal(unpacked[0]!.path, 'tiny_pkg/__init__.py')
+
+  const assetBytes = Bytes.fromText('corpus-data\n')
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input)
+    if (url.endsWith('/tiny_pkg-1.0.0-py3-none-any.whl'))
+      return new Response(new Uint8Array(wheel), { status: 200 })
+    if (url.endsWith('/corpus.txt'))
+      return new Response(new Uint8Array(assetBytes), { status: 200 })
+    return new Response('not found', { status: 404 })
+  }
+
+  const cache = temporary()
+  const mat = await WorkspaceDeps.materialize({
+    cache,
+    dockerfile: [
+      'FROM python:3.12-slim',
+      'RUN UV_PROJECT_ENVIRONMENT=/opt/rk-env uv sync',
+      'RUN mkdir -p /tests && curl -fsSL -o /tests/corpus.txt https://example.com/corpus.txt',
+    ].join('\n'),
+    fetch: mockFetch,
+    pyproject: [
+      '[project]',
+      'name = "demo"',
+      'dependencies = ["tiny-pkg==1.0.0", "harbor-rewardkit==0.2.4", "numpy==2.1.3", "native-only==1.0.0"]',
+    ].join('\n'),
+    uvLock: [
+      '[[package]]',
+      'name = "tiny-pkg"',
+      'version = "1.0.0"',
+      'wheels = [{ url = "https://files.pythonhosted.org/tiny_pkg-1.0.0-py3-none-any.whl" }]',
+      '',
+      '[[package]]',
+      'name = "native-only"',
+      'version = "1.0.0"',
+      'wheels = [{ url = "https://files.pythonhosted.org/native_only-1.0.0-cp312-cp312-manylinux_x86_64.whl" }]',
+    ].join('\n'),
+  })
+  assert.deepEqual(mat.packages, ['tiny-pkg'])
+  assert.deepEqual(mat.native, ['native-only'])
+  assert.deepEqual(mat.downloads, ['/tests/corpus.txt'])
+  assert.deepEqual(mat.venvs, ['/opt/rk-env'])
+  assert.ok(mat.files.some((f) => f.path === 'site-packages/tiny_pkg/__init__.py'))
+  assert.ok(mat.files.some((f) => f.path === 'fs/tests/corpus.txt'))
+  assert.ok(mat.files.some((f) => f.path === 'fs/opt/rk-env/bin/python'))
+})
+
+test('pure-Python rewardkit, Worker in-process execution, Playwright srcdoc XSS, and shell shims work end-to-end', async () => {
+  const { options, read } = world()
+  const rkCase: Dataset.Case = {
+    executable: ['solution/solve.sh', 'tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText(
+        [
+          'FROM python:3.12-slim',
+          'WORKDIR /app',
+          'COPY tool.py /app/tool.py',
+          'RUN ln -sf /app/tool.py /app/tool_link.py',
+        ].join('\n'),
+      ),
+      'environment/tool.py': Bytes.fromText('print("linked-ok")\n'),
+      'instruction.md': Bytes.fromText('Write clean HTML filter and output\n'),
+      'solution/solve.sh': Bytes.fromText(
+        [
+          '#!/bin/bash',
+          'set -euo pipefail',
+          'test "$(id -u)" -eq 0',
+          'uv run --no-project python /app/tool_link.py > /app/link.txt',
+          "uvx --with pandas==2.2.3 python3 -c \"import pandas; open('/app/pd.txt', 'w').write('ok')\"",
+          "cat <<'PY' > /app/filter.py",
+          'import re, sys',
+          'p = sys.argv[1]',
+          'h = open(p).read()',
+          "h = re.sub(r'<script[^>]*>.*?</script>|\\son\\w+=\"[^\"]*\"', '', h, flags=re.I|re.S)",
+          'open(p, "w").write(h)',
+          'PY',
+        ].join('\n'),
+      ),
+      'task.toml': Bytes.fromText(
+        [
+          'schema_version = "1.1"',
+          '[task]',
+          'name = "rk-and-pw-check"',
+          'description = "verify rewardkit, Worker, Playwright srcdoc XSS, and shell shims"',
+          '[agent]',
+          'timeout_sec = 60',
+          '[verifier]',
+          'environment_mode = "separate"',
+          'timeout_sec = 60',
+          '[[artifacts]]',
+          'source = "/app/filter.py"',
+          '[[artifacts]]',
+          'source = "/app/link.txt"',
+          '[[artifacts]]',
+          'source = "/app/pd.txt"',
+          '[environment]',
+          'cpus = 1',
+          'memory_mb = 256',
+          'storage_mb = 256',
+        ].join('\n'),
+      ),
+      'tests/Dockerfile': Bytes.fromText(
+        [
+          'FROM python:3.12-slim',
+          'RUN UV_PROJECT_ENVIRONMENT=/opt/rk-env uv sync',
+          'COPY extra/data.txt /app/extra/data.txt',
+          'COPY . /tests/',
+        ].join('\n'),
+      ),
+      'tests/extra/data.txt': Bytes.fromText('mounted-by-verifier\n'),
+      'tests/reward.toml': Bytes.fromText('[scoring.checks]\naggregation = "all-pass"\n'),
+      'tests/checks.py': Bytes.fromText(
+        [
+          'import html, json, os, shlex, sys, tempfile',
+          'from pathlib import Path',
+          'from playwright.sync_api import sync_playwright',
+          'from rewardkit import Worker, criterion',
+          '',
+          'SENTINEL = """<script>(function(){function fire(kind, detail){try{top.__xssDetected = true;}catch(e){}}try{window.alert = function(x){fire(\'alert\', x);};}catch(e){}})();</script>"""',
+          '',
+          '@criterion',
+          'def checks_worker_and_mounts(workspace: Path):',
+          '    assert Path("/app/link.txt").read_text().strip() == "linked-ok"',
+          '    assert Path("/app/pd.txt").read_text().strip() == "ok"',
+          '    assert Path("/app/extra/data.txt").read_text().strip() == "mounted-by-verifier"',
+          "    prog = \"import os, json; reply = os.dup(1); os.dup2(2, 1); print('noise'); stream = os.fdopen(reply, 'w'); json.dump({'ok': True}, stream); os._exit(0)\"",
+          '    res = Worker().run("ulimit -f 1024; exec " + shlex.join([sys.executable, "-I", "-B", "-c", prog]) + "; status=$?; chmod -R a+rX .; exit $status")',
+          '    assert res.returncode == 0 and json.loads(res.stdout) == {"ok": True}',
+          '    return True',
+          '',
+          '@criterion',
+          'def checks_playwright_srcdoc_xss(workspace: Path):',
+          '    raw = \'<div style="width:expression(alert(1))">safe</div><img src=x onerror="alert(2)"><script>alert(3)</script>\'',
+          '    with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False) as fh:',
+          '        fh.write(raw); p = Path(fh.name)',
+          '    res = Worker().run(f"python3 filter.py {shlex.quote(p.name)}", files=[Path("/app/filter.py"), p], outputs=[p.name])',
+          '    cleaned = res.files[p.name].decode()',
+          '    with sync_playwright() as pw:',
+          '        ctx = pw.chromium.launch().new_context()',
+          '        ctx.route("**/*", lambda route: route.continue_())',
+          '        page = ctx.new_page()',
+          "        page.set_content('<iframe srcdoc=\"' + html.escape(SENTINEL + raw, quote=True) + '\"></iframe>')",
+          '        assert page.evaluate("() => { return window.__xssDetected === true; }") is True',
+          '        page2 = ctx.new_page()',
+          "        page2.set_content('<iframe srcdoc=\"' + html.escape(SENTINEL + cleaned, quote=True) + '\"></iframe>')",
+          '        assert page2.evaluate("() => { return window.__xssDetected === true; }") is False',
+          '    return True',
+        ].join('\n'),
+      ),
+      'tests/test.sh': Bytes.fromText(
+        [
+          '#!/bin/bash',
+          'set -euo pipefail',
+          '[ "$(id -u)" -eq 0 ] || exit 2',
+          'mkdir -p /logs/verifier',
+          '/opt/rk-env/bin/python -I -m rewardkit /tests --max-concurrent-programmatic 1',
+        ].join('\n'),
+      ),
+    },
+    id: 'rk-and-pw-check',
+  }
+  async function* single() {
+    yield rkCase
+  }
+  const imported = await Import.cases(single(), options)
+  const result = await attempt({ read, solve: true, task: imported.tasks[0]! })
+  assert.deepEqual(result.verdict, { reward: 1 }, result.log)
+  assert.ok(result.facts.files.includes('reward.json'))
+  assert.ok(result.facts.files.includes('reward-details.json'))
 })
 
 test('HealthBench Professional completes its two-pass model-judged verifier in a workspace', async () => {

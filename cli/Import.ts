@@ -10,6 +10,7 @@ import * as Bytes from '../src/internal/Bytes.ts'
 import * as Tar from '../src/Tar.ts'
 import * as Task from '../src/Task.ts'
 import * as Workspace from '../src/Workspace.ts'
+import * as WorkspaceDeps from './WorkspaceDeps.ts'
 
 export type Format = Eval.Environment['kind'] | 'hybrid'
 
@@ -58,16 +59,22 @@ async function room(flight: Flight, need: { free(): Promise<number>; storageMb: 
   flight.storageMb = need.storageMb
 }
 
-function archive(item: Dataset.Case, directory: string, skip: readonly string[] = []): Uint8Array {
-  return Tar.pack(
-    Object.entries(item.files)
+function archive(
+  item: Dataset.Case,
+  directory: string,
+  options: { extra?: readonly WorkspaceDeps.FileEntry[]; skip?: readonly string[] } = {},
+): Uint8Array {
+  const skip = options.skip ?? []
+  return Tar.pack([
+    ...Object.entries(item.files)
       .filter(([path]) => path.startsWith(directory + '/') && !skip.includes(path))
       .map(([path, data]) => ({
         data,
         executable: item.executable?.includes(path) ?? false,
         path,
       })),
-  )
+    ...(options.extra ?? []),
+  ])
 }
 
 async function convert(
@@ -180,6 +187,7 @@ export async function normalize(
   let uploadMs = 0
   let reused = false
   let environment: Eval.Environment
+  let extraTestFiles: WorkspaceDeps.FileEntry[] = []
   const scratch = Path.join(options.cache, 'scratch')
   const upload = async (bytes: Uint8Array) => {
     const started = Date.now()
@@ -262,17 +270,77 @@ export async function normalize(
     }
   } else if (chosen === 'workspace') {
     const layout = Workspace.dockerfile(dockerfileText)
+    const envPyproject =
+      item.files['environment/pyproject.toml'] &&
+      Bytes.toText(item.files['environment/pyproject.toml'])
+    const envUvLock =
+      item.files['environment/uv.lock'] && Bytes.toText(item.files['environment/uv.lock'])
+    const envReqs =
+      item.files['environment/requirements.txt'] &&
+      Bytes.toText(item.files['environment/requirements.txt'])
+    const testPyproject =
+      item.files['tests/pyproject.toml'] && Bytes.toText(item.files['tests/pyproject.toml'])
+    const testUvLock = item.files['tests/uv.lock'] && Bytes.toText(item.files['tests/uv.lock'])
+    const testReqs =
+      item.files['tests/requirements.txt'] && Bytes.toText(item.files['tests/requirements.txt'])
+    const [envDeps, testDeps] = await Promise.all([
+      WorkspaceDeps.materialize({
+        cache: options.cache,
+        ...(dockerfileText === undefined ? {} : { dockerfile: dockerfileText }),
+        ...(envPyproject === undefined ? {} : { pyproject: envPyproject }),
+        ...(envReqs === undefined ? {} : { requirements: envReqs }),
+        ...(envUvLock === undefined ? {} : { uvLock: envUvLock }),
+      }),
+      WorkspaceDeps.materialize({
+        cache: options.cache,
+        ...(verifierDockerfileText === undefined ? {} : { dockerfile: verifierDockerfileText }),
+        ...(testPyproject === undefined ? {} : { pyproject: testPyproject }),
+        ...(testReqs === undefined ? {} : { requirements: testReqs }),
+        ...(testUvLock === undefined ? {} : { uvLock: testUvLock }),
+      }),
+    ])
+    const testMountFiles: WorkspaceDeps.FileEntry[] = []
+    if (verifierDockerfileText) {
+      const verifierLayout = Workspace.dockerfile(verifierDockerfileText)
+      for (const [path, data] of Object.entries(item.files)) {
+        if (!path.startsWith('tests/')) continue
+        const rel = path.slice('tests/'.length)
+        for (const rule of verifierLayout.mounts) {
+          if (rule.to === '/tests' || rule.to.startsWith('/tests/')) continue
+          const prefix = rule.from.replace(/\/+$/, '')
+          const base = prefix.split('/').at(-1) ?? ''
+          let target: string | undefined
+          if (prefix === '') target = rule.to.replace(/\/+$/, '') + '/' + rel
+          else if (rel === prefix) target = rule.to.endsWith('/') && base ? rule.to + base : rule.to
+          else if (rel.startsWith(prefix + '/'))
+            target = rule.to.replace(/\/+$/, '') + '/' + rel.slice(prefix.length + 1)
+          if (target)
+            testMountFiles.push({
+              data,
+              executable: item.executable?.includes(path) ?? false,
+              path: 'fs/' + target.replace(/^\/+/, ''),
+            })
+        }
+      }
+    }
+    extraTestFiles = [...testDeps.files, ...testMountFiles]
     environment = {
       ...(layout.dirs.length ? { dirs: layout.dirs } : {}),
       ...(Object.keys(layout.env).length ? { env: layout.env } : {}),
-      files: await upload(archive(item, 'environment', ['environment/Dockerfile'])),
+      files: await upload(
+        archive(item, 'environment', {
+          extra: envDeps.files,
+          skip: ['environment/Dockerfile'],
+        }),
+      ),
       kind: 'workspace',
+      ...(layout.links.length ? { links: layout.links } : {}),
       ...(layout.mounts.length ? { mounts: layout.mounts } : {}),
       workdir: layout.workdir,
     }
   } else {
     environment = {
-      files: await upload(archive(item, 'environment', ['environment/Dockerfile'])),
+      files: await upload(archive(item, 'environment', { skip: ['environment/Dockerfile'] })),
       kind: 'dir',
     }
   }
@@ -311,7 +379,7 @@ export async function normalize(
             },
           }
         : {}),
-      tests: await upload(archive(item, 'tests')),
+      tests: await upload(archive(item, 'tests', { extra: extraTestFiles })),
       verifier: {
         ...(task.verifier.ctrf ? { ctrf: true as const } : {}),
         env: task.verifier.env,

@@ -36,6 +36,7 @@ export type Ran = {
 export type Layout = {
   dirs: string[]
   env: Record<string, string>
+  links: { from: string; to: string }[]
   mounts: { from: string; to: string }[]
   workdir: string
 }
@@ -51,6 +52,23 @@ export const testsRoot = '/tests'
 
 const denyFetch: typeof fetch = () =>
   Promise.reject(new Error('network access is disabled in this workspace'))
+
+const systemWrappers: readonly (readonly [path: string, base64: string])[] = (() => {
+  const py = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec python3 "$@"\n'))
+  const pip = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec pip "$@"\n'))
+  const pytest = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec python3 -m pytest "$@"\n'))
+  return [
+    ['/usr/bin/pip', pip],
+    ['/usr/bin/pip3', pip],
+    ['/usr/bin/python', py],
+    ['/usr/bin/python3', py],
+    ['/usr/local/bin/pip', pip],
+    ['/usr/local/bin/pip3', pip],
+    ['/usr/local/bin/pytest', pytest],
+    ['/usr/local/bin/python', py],
+    ['/usr/local/bin/python3', py],
+  ]
+})()
 
 function normalize(path: string): string {
   const parts: string[] = []
@@ -153,6 +171,7 @@ function parseCopy(body: string, currentWorkdir: string): { from: string; to: st
 export function dockerfile(text: string | undefined): Layout {
   let currentWorkdir = defaultWorkdir
   const env: Record<string, string> = {}
+  const links: { from: string; to: string }[] = []
   const mounts: { from: string; to: string }[] = []
   const dirs = new Set<string>()
   for (const line of logicalLines(text ?? '')) {
@@ -180,9 +199,25 @@ export function dockerfile(text: string | undefined): Layout {
             dirs.add(normalize(clean))
         }
       }
+      for (const ln of runMatch[1]!.matchAll(/\bln\s+(?:-[a-zA-Z]+\s+)*([^;&|]+)/g)) {
+        const parts = (ln[1]!.trim().match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [])
+          .map(unquote)
+          .filter((t) => !t.startsWith('-'))
+        if (parts.length === 2) {
+          const from = parts[0]!
+          const to = parts[1]!
+          if (
+            !from.includes('$') &&
+            !to.includes('$') &&
+            from.startsWith('/') &&
+            to.startsWith('/')
+          )
+            links.push({ from: normalize(from), to: normalize(to) })
+        }
+      }
     }
   }
-  return { dirs: [...dirs].sort(), env, mounts, workdir: currentWorkdir }
+  return { dirs: [...dirs].sort(), env, links, mounts, workdir: currentWorkdir }
 }
 
 export function workdir(text: string | undefined): string {
@@ -238,11 +273,19 @@ export function eligible(input: {
 }
 
 export function placed(archive: Uint8Array, input: { from: string; to: string }): Exec['files'] {
-  return Tar.unpack(archive).flatMap((entry) =>
-    entry.path.startsWith(input.from)
-      ? [[join(input.to, entry.path.slice(input.from.length)), Bytes.toBase64(entry.data)] as const]
-      : [],
-  )
+  const files: (readonly [path: string, base64: string])[] = []
+  for (const entry of Tar.unpack(archive)) {
+    if (entry.path.startsWith(input.from))
+      files.push([join(input.to, entry.path.slice(input.from.length)), Bytes.toBase64(entry.data)])
+    else if (entry.path.startsWith('site-packages/'))
+      files.push([
+        join(WorkspacePython.sitePackagesRoot, entry.path.slice('site-packages/'.length)),
+        Bytes.toBase64(entry.data),
+      ])
+    else if (entry.path.startsWith('fs/'))
+      files.push(['/' + entry.path.slice('fs/'.length), Bytes.toBase64(entry.data)])
+  }
+  return files
 }
 
 function mapped(
@@ -250,17 +293,30 @@ function mapped(
   input: { mounts: readonly { from: string; to: string }[]; workdir: string },
 ): Exec['files'] {
   const entries = Tar.unpack(archive)
+  const extras: (readonly [path: string, base64: string])[] = []
+  for (const entry of entries) {
+    if (entry.path.startsWith('site-packages/'))
+      extras.push([
+        join(WorkspacePython.sitePackagesRoot, entry.path.slice('site-packages/'.length)),
+        Bytes.toBase64(entry.data),
+      ])
+    else if (entry.path.startsWith('fs/'))
+      extras.push(['/' + entry.path.slice('fs/'.length), Bytes.toBase64(entry.data)])
+  }
   if (!input.mounts.length)
-    return entries.flatMap((entry) =>
-      entry.path.startsWith('environment/')
-        ? [
-            [
-              join(input.workdir, entry.path.slice('environment/'.length)),
-              Bytes.toBase64(entry.data),
-            ] as const,
-          ]
-        : [],
-    )
+    return [
+      ...entries.flatMap((entry) =>
+        entry.path.startsWith('environment/')
+          ? [
+              [
+                join(input.workdir, entry.path.slice('environment/'.length)),
+                Bytes.toBase64(entry.data),
+              ] as const,
+            ]
+          : [],
+      ),
+      ...extras,
+    ]
   const files: (readonly [path: string, base64: string])[] = []
   for (const entry of entries) {
     if (!entry.path.startsWith('environment/')) continue
@@ -278,21 +334,39 @@ function mapped(
       }
     }
   }
-  return files
+  return [...files, ...extras]
 }
 
 export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec {
   const envSpec = environment(input.task)
   const dirs = [...new Set([envSpec.workdir, ...(envSpec.dirs ?? [])])]
+  const linkCommands = (envSpec.links ?? []).map(
+    (link) =>
+      'if [ -e ' +
+      quote(link.from) +
+      ' ] && [ ! -e ' +
+      quote(link.to) +
+      ' ]; then mkdir -p ' +
+      quote(link.to.slice(0, link.to.lastIndexOf('/')) || '/') +
+      ' && ln -sf ' +
+      quote(link.from) +
+      ' ' +
+      quote(link.to) +
+      '; fi',
+  )
   return {
     cwd: '/',
     env: { ...envSpec.env, ...input.task.env },
-    files: mapped(input.environment, {
-      mounts: envSpec.mounts ?? [],
-      workdir: envSpec.workdir,
-    }),
+    files: [
+      ...systemWrappers,
+      ...WorkspacePython.files(),
+      ...mapped(input.environment, {
+        mounts: envSpec.mounts ?? [],
+        workdir: envSpec.workdir,
+      }),
+    ],
     offline: !input.task.network.allowInternet,
-    script: 'mkdir -p ' + dirs.map(quote).join(' '),
+    script: ['mkdir -p ' + dirs.map(quote).join(' '), ...linkCommands].join(' && '),
     timeoutMs: input.task.agent.timeoutSec * 1000,
   }
 }
@@ -328,6 +402,7 @@ export function verifier(input: {
       NANOEVAL_VERIFIER_LOGS: logs,
     },
     files: [
+      ...systemWrappers,
       ...placed(input.tests, { from: 'tests/', to: testsRoot }),
       ...WorkspacePython.files(),
       ...(input.task.verifier.finalMessage
@@ -442,13 +517,14 @@ export async function isolateFs(
 export async function run(input: run.Input): Promise<Ran> {
   const { exec } = input
   let targetFs: FileSystem.FileSystem = input.fs
-  const nodeCommands = WorkspaceNode.commands(exec.offline ? { fetch: denyFetch } : {})
+  const activeFetch = exec.offline ? denyFetch : fetch
+  const nodeCommands = WorkspaceNode.commands({ fetch: activeFetch })
   if (exec.isolate) {
     if (exec.isolate.collect.length) {
       const collector = await Bash.create({
         commands: nodeCommands,
         cwd: exec.cwd,
-        ...(exec.offline ? { fetch: denyFetch } : {}),
+        fetch: activeFetch,
         fs: input.fs,
         limits: { timeoutMs: exec.timeoutMs },
         ...(input.python ? { python: input.python } : {}),
@@ -466,7 +542,7 @@ export async function run(input: run.Input): Promise<Ran> {
   const shell = await Bash.create({
     commands: nodeCommands,
     cwd: exec.cwd,
-    ...(exec.offline ? { fetch: denyFetch } : {}),
+    fetch: activeFetch,
     fs: targetFs,
     limits: { timeoutMs: exec.timeoutMs },
     ...(input.python ? { python: input.python } : {}),

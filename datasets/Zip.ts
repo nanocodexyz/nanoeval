@@ -79,3 +79,53 @@ export function extract(
   }
   throw new ArchiveError('the archive has no member ' + input.member)
 }
+
+export type Entry = { data: Uint8Array; executable: boolean; path: string }
+
+export function unpack(archive: Uint8Array): Entry[] {
+  const view = new DataView(archive.buffer, archive.byteOffset, archive.byteLength)
+  let end = archive.length - 22
+  while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end--
+  if (end < 0) throw new ArchiveError('the archive has no central directory')
+
+  const decoder = new TextDecoder()
+  const entries: Entry[] = []
+  let offset = view.getUint32(end + 16, true)
+  for (let count = view.getUint16(end + 10, true); count > 0; count--) {
+    if (view.getUint32(offset, true) !== 0x02014b50)
+      throw new ArchiveError('the central directory is malformed')
+    const nameLength = view.getUint16(offset + 28, true)
+    const name = decoder.decode(archive.subarray(offset + 46, offset + 46 + nameLength))
+    const entry = {
+      checksum: view.getUint32(offset + 16, true),
+      external: view.getUint32(offset + 38, true),
+      flags: view.getUint16(offset + 8, true),
+      local: view.getUint32(offset + 42, true),
+      method: view.getUint16(offset + 10, true),
+      packed: view.getUint32(offset + 20, true),
+    }
+    offset +=
+      46 + nameLength + view.getUint16(offset + 30, true) + view.getUint16(offset + 32, true)
+    if (name.endsWith('/') || name.startsWith('/') || name.split('/').includes('..')) continue
+    if (entry.flags & 1) throw new ArchiveError(name + ' is encrypted')
+    if (view.getUint32(entry.local, true) !== 0x04034b50)
+      throw new ArchiveError(name + ' has no local header')
+    const start =
+      entry.local +
+      30 +
+      view.getUint16(entry.local + 26, true) +
+      view.getUint16(entry.local + 28, true)
+    const data = archive.subarray(start, start + entry.packed)
+    if (entry.method !== 0 && entry.method !== 8)
+      throw new ArchiveError(name + ' uses the unsupported compression method ' + entry.method)
+    const contents = entry.method === 8 ? Zlib.inflateRawSync(data) : data
+    if (Zlib.crc32(contents) !== entry.checksum)
+      throw new ArchiveError(name + ' does not match its checksum')
+    entries.push({
+      data: new Uint8Array(contents),
+      executable: ((entry.external >>> 16) & 0o111) !== 0,
+      path: name,
+    })
+  }
+  return entries
+}

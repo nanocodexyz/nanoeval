@@ -506,6 +506,145 @@ async function runNode(ctx: Command.Context, options: { fetch?: typeof fetch }):
   return exitCode
 }
 
+function shellQuote(word: string): string {
+  return "'" + word.replaceAll("'", "'\\''") + "'"
+}
+
+const preinstalled = new Set([
+  'contourpy',
+  'cycler',
+  'fonttools',
+  'harbor-rewardkit',
+  'kiwisolver',
+  'markupsafe',
+  'matplotlib',
+  'msgpack',
+  'numpy',
+  'packaging',
+  'pandas',
+  'pillow',
+  'pip',
+  'playwright',
+  'pyparsing',
+  'pysha3',
+  'pytest',
+  'pytest-json-ctrf',
+  'python-dateutil',
+  'pyyaml',
+  'regex',
+  'setuptools',
+  'six',
+  'ujson',
+  'uv',
+  'wheel',
+])
+
+function packageNameOf(spec: string): string {
+  return spec
+    .replace(/[[<>=!~;].*$/, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[-_.]+/g, '-')
+}
+
+async function runUvLike(ctx: Command.Context, mode: 'uv' | 'uvx'): Promise<number> {
+  const args = ctx.args.slice()
+  if (mode === 'uv') {
+    if (args[0] === '--version' || args[0] === 'version') {
+      ctx.stdout.write('uv 0.9.5 (virtual workspace)\n')
+      return 0
+    }
+    if (args[0] === 'pip') {
+      const rest = args.slice(1).filter((a) => a !== '--system')
+      const ran = await ctx.exec('pip ' + rest.map(shellQuote).join(' '))
+      if (ran.stdout) ctx.stdout.write(ran.stdout)
+      return ran.status
+    }
+    if (args[0] === 'add') {
+      const ran = await ctx.exec('pip install ' + args.slice(1).map(shellQuote).join(' '))
+      if (ran.stdout) ctx.stdout.write(ran.stdout)
+      return ran.status
+    }
+    if (args[0] === 'remove') {
+      const ran = await ctx.exec('pip uninstall -y ' + args.slice(1).map(shellQuote).join(' '))
+      if (ran.stdout) ctx.stdout.write(ran.stdout)
+      return ran.status
+    }
+    if (args[0] === 'venv') {
+      const target = args.slice(1).find((a) => !a.startsWith('-')) ?? '.venv'
+      const base = resolvePath(ctx.cwd, target)
+      const parts = (base + '/bin').split('/').filter(Boolean)
+      let cur = ''
+      for (const part of parts) {
+        cur += '/' + part
+        await ctx.fs.mkdir(cur).catch(() => {})
+      }
+      const py = Bytes.fromText('#!/bin/sh\nexec python3 "$@"\n')
+      const pip = Bytes.fromText('#!/bin/sh\nexec pip "$@"\n')
+      await ctx.fs.write(base + '/bin/python', py)
+      await ctx.fs.write(base + '/bin/python3', py)
+      await ctx.fs.write(base + '/bin/pip', pip)
+      await ctx.fs.write(base + '/bin/pip3', pip)
+      return 0
+    }
+    if (args[0] !== 'run') {
+      ctx.stderr.write('uv: unsupported subcommand ' + (args[0] ?? '') + '\n')
+      return 2
+    }
+    args.shift()
+  }
+  const withPkgs: string[] = []
+  let i = 0
+  while (i < args.length) {
+    const a = args[i]!
+    if (a === '--') {
+      i++
+      break
+    }
+    if (
+      a === '--with' ||
+      a === '--from' ||
+      a === '--python' ||
+      a === '-p' ||
+      a === '--project' ||
+      a === '--directory'
+    ) {
+      if (a === '--with' && i + 1 < args.length) withPkgs.push(args[i + 1]!)
+      i += 2
+      continue
+    }
+    if (a.startsWith('--with=')) {
+      withPkgs.push(a.slice('--with='.length))
+      i++
+      continue
+    }
+    if (a.startsWith('-')) {
+      i++
+      continue
+    }
+    break
+  }
+  const missing = withPkgs.filter((spec) => !preinstalled.has(packageNameOf(spec)))
+  if (missing.length) {
+    const inst = await ctx.exec('pip install -q ' + missing.map(shellQuote).join(' '))
+    if (inst.status !== 0) {
+      if (inst.stdout) ctx.stdout.write(inst.stdout)
+      return inst.status
+    }
+  }
+  const cmd = args.slice(i)
+  if (!cmd.length) return 0
+  const line =
+    cmd[0] === 'python' || cmd[0] === 'python3'
+      ? 'python3 ' + cmd.slice(1).map(shellQuote).join(' ')
+      : cmd[0]!.endsWith('.py')
+        ? 'python3 ' + cmd.map(shellQuote).join(' ')
+        : cmd.map(shellQuote).join(' ')
+  const ran = await ctx.exec(line)
+  if (ran.stdout) ctx.stdout.write(ran.stdout)
+  return ran.status
+}
+
 export function commands(options: { fetch?: typeof fetch } = {}): Record<string, Command.Handler> {
   const nodeHandler: Command.Handler = (ctx) => runNode(ctx, options)
   const npxHandler: Command.Handler = (ctx) => {
@@ -532,5 +671,41 @@ export function commands(options: { fetch?: typeof fetch } = {}): Record<string,
     )
     return Promise.resolve(0)
   }
-  return { node: nodeHandler, npx: npxHandler, playwright: playwrightHandler }
+  const idHandler: Command.Handler = (ctx) => {
+    const args = new Set(ctx.args)
+    if (
+      args.has('-un') ||
+      args.has('-gn') ||
+      (args.has('-u') && args.has('-n')) ||
+      (args.has('-g') && args.has('-n'))
+    ) {
+      ctx.stdout.write('root\n')
+      return Promise.resolve(0)
+    }
+    if (args.has('-u') || args.has('-g') || args.has('-ru') || args.has('-rg') || args.has('-G')) {
+      ctx.stdout.write('0\n')
+      return Promise.resolve(0)
+    }
+    ctx.stdout.write('uid=0(root) gid=0(root) groups=0(root)\n')
+    return Promise.resolve(0)
+  }
+  const whoamiHandler: Command.Handler = (ctx) => {
+    ctx.stdout.write('root\n')
+    return Promise.resolve(0)
+  }
+  const pytestHandler: Command.Handler = async (ctx) => {
+    const ran = await ctx.exec('python3 -m pytest ' + ctx.args.map(shellQuote).join(' '))
+    if (ran.stdout) ctx.stdout.write(ran.stdout)
+    return ran.status
+  }
+  return {
+    id: idHandler,
+    node: nodeHandler,
+    npx: npxHandler,
+    playwright: playwrightHandler,
+    pytest: pytestHandler,
+    uv: (ctx) => runUvLike(ctx, 'uv'),
+    uvx: (ctx) => runUvLike(ctx, 'uvx'),
+    whoami: whoamiHandler,
+  }
 }
