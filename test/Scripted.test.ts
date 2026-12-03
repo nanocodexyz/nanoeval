@@ -93,15 +93,15 @@ test('a plan that names no task, or letters other than p and f, is refused', asy
 test('the cell of a solution polls its process until it has exited', async () => {
   const calls: unknown[] = []
   const tools = {
-    exec_command: async (input: unknown) => {
+    Bash: async (input: unknown) => {
       calls.push(input)
-      return { output: '', session_id: 3, wall_time_seconds: 10 }
+      return { background: true, status: 'running', stdout: '', task_id: 'b3' }
     },
-    write_stdin: async (input: unknown) => {
+    TaskOutput: async (input: unknown) => {
       calls.push(input)
       return calls.length < 3
-        ? { output: '', session_id: 3, wall_time_seconds: 5 }
-        : { exit_code: 0, output: '', wall_time_seconds: 1 }
+        ? { status: 'running', stdout: '', task_id: 'b3' }
+        : { exit_code: 0, status: 'completed', stdout: '', task_id: 'b3' }
     },
   }
   const said: string[] = []
@@ -112,9 +112,9 @@ test('the cell of a solution polls its process until it has exited', async () =>
     said.push(value)
   })
   assert.deepEqual(calls, [
-    { cmd: 'make all' },
-    { chars: '', session_id: 3 },
-    { chars: '', session_id: 3 },
+    { command: 'make all' },
+    { block: true, task_id: 'b3' },
+    { block: true, task_id: 'b3' },
   ])
   assert.deepEqual(said, ['done'])
 })

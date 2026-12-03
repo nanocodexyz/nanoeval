@@ -75,9 +75,9 @@ const judged = "You are grading an AI agent's work on a task against a rubric."
 
 export function code(command: string): string {
   return (
-    'let result = await tools.exec_command({ cmd: ' +
+    'let result = await tools.Bash({ command: ' +
     JSON.stringify(command) +
-    ' }); while (result.session_id !== undefined) result = await tools.write_stdin({ session_id: result.session_id, chars: "" }); text("done")'
+    ' }); while (result.status === "running") result = await tools.TaskOutput({ block: true, task_id: result.task_id }); text("done")'
   )
 }
 

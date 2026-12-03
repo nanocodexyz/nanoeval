@@ -47,7 +47,7 @@ function reply(body: { messages?: unknown; model?: string }, id: number): string
   if (!solution) throw new Error('the scripted model has no solution for this prompt')
   const call = text.includes('"tool_result"')
     ? undefined
-    : 'await tools.exec_command({ cmd: ' +
+    : 'await tools.Bash({ command: ' +
       JSON.stringify(model.wrong ? solution[2] : solution[1]) +
       ' }); text("done")'
   const block = call

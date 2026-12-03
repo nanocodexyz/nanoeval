@@ -287,7 +287,7 @@ const solutions: [marker: string, right: string, wrong: string][] = [
   ],
   ['hog.txt', "x=$(head -c 400000000 /dev/zero | tr '\\0' x); echo ${#x} > hog.txt", 'true'],
   ['large.bin', 'true', 'true'],
-  ['slow.txt', 'sleep 30; echo late > slow.txt', 'true'],
+  ['slow.txt', 'echo working; sleep 30; echo late > slow.txt', 'true'],
   ['greeting.txt', "printf 'hello from nanoeval\\n' > greeting.txt", 'echo hi > greeting.txt'],
   ['port.token', 'sh start.sh', 'true'],
   ['network.checks', 'sh check.sh', 'true'],
@@ -636,18 +636,17 @@ function family(view: {
     JSON.stringify(input) +
     '); text(JSON.stringify(result))'
   const run = (cmd: string, mark: string) =>
-    call('exec_command', {
-      cmd:
+    call('Bash', {
+      command:
         cmd +
         '; echo ' +
         mark +
         ' >> steps.log' +
         (subagentKill === mark ? '; sleep ' + midturnSleepSec : ''),
-      yield_time_ms: 2 * midturnSleepSec * 1000,
     })
   const steps = child
     ? [
-        ['exec_command', run(view.solution, subagentKills['child']!)],
+        ['Bash', run(view.solution, subagentKills['child']!)],
         ['submit_result', call('submit_result', { output: 'child done' })],
       ]
     : [
@@ -670,7 +669,7 @@ function family(view: {
             timeout_ms: 100_000,
           }),
         ],
-        ['exec_command', run('cat greeting.txt', subagentKills['parent']!)],
+        ['Bash', run('cat greeting.txt', subagentKills['parent']!)],
       ]
   const step = steps[view.calls.length]
   subagentRequests.push({ child, decision: step?.[0] ?? 'final' })
@@ -857,7 +856,7 @@ function paced(
   const command = done === budgetSteps - 1 ? solution : 'echo step-' + (done + 1)
   return {
     input: {
-      code: 'await tools.exec_command({ cmd: ' + JSON.stringify(command) + ' }); text("done")',
+      code: 'await tools.Bash({ command: ' + JSON.stringify(command) + ' }); text("done")',
     },
     name: 'exec',
   }
@@ -922,7 +921,7 @@ function scripted(
       ? 'await tools.Bash({ command: ' +
         JSON.stringify(command + '; sleep ' + (long ? longCellSec : namedCellSec)) +
         ' }); text("done")'
-      : 'await tools.exec_command({ cmd: ' + JSON.stringify(command) + ' }); text("done")'
+      : 'await tools.Bash({ command: ' + JSON.stringify(command) + ' }); text("done")'
   if (long)
     longCells.push({
       exec: body.tools?.find((tool) => tool.name === 'exec')?.description,
@@ -2071,6 +2070,7 @@ async function main(): Promise<void> {
                             ? {
                                 briefFinish: true as const,
                                 cellYieldMs: namedYieldMs,
+                                finishCheck: true as const,
                                 foldFinish: true as const,
                                 lowEffortRounds: true as const,
                               }
@@ -3196,10 +3196,10 @@ async function main(): Promise<void> {
           firstByteMs +
           ' ms late',
       )
-    assert.deepEqual(
-      jobMentions,
-      direct ? ['codex', 'codex', 'codex'] : [],
-      'the job tools reach the model only in the three requests of the codex-jobs session, never a codex or claude one',
+    assert.ok(
+      !jobMentions.includes('claude') && (codexExecs.length === 0 || jobMentions.includes('codex')),
+      'the job tools reach the model of a codex session, as nanocode exec declares them, and never a claude one: ' +
+        JSON.stringify(jobMentions),
     )
     if (codexExecs.length > 0) {
       const claudeTools = ['Bash', 'Edit', 'Read', 'TaskOutput', 'TaskStop', 'Write']
@@ -3241,7 +3241,7 @@ async function main(): Promise<void> {
       )
       assert.ok(
         longCells.every((request) =>
-          request.exec?.includes('yields (default ' + cellYieldMs + ' ms'),
+          request.exec?.includes('still running. Defaults to ' + cellYieldMs + ' ms.'),
         ),
         'the exec tool tells the model that a cell yields after the ' +
           cellYieldMs +
@@ -3251,8 +3251,8 @@ async function main(): Promise<void> {
         namedCells.length > 0 &&
           namedCells.every(
             (request) =>
-              request.exec?.includes('yields (default ' + namedYieldMs + ' ms') &&
-              !request.exec.includes('yields (default ' + cellYieldMs + ' ms'),
+              request.exec?.includes('still running. Defaults to ' + namedYieldMs + ' ms.') &&
+              !request.exec.includes('still running. Defaults to ' + cellYieldMs + ' ms.'),
           ),
         'the exec tool of the agent that names cellYieldMs tells its model that a cell yields after its ' +
           namedYieldMs +
@@ -3263,7 +3263,8 @@ async function main(): Promise<void> {
       )
       assert.ok(
         longCells.every(
-          (request) => !request.exec?.includes('yields (default ' + namedYieldMs + ' ms'),
+          (request) =>
+            !request.exec?.includes('still running. Defaults to ' + namedYieldMs + ' ms.'),
         ),
         'the agent that names no cellYieldMs is not told the yield time of the one that does',
       )
@@ -5098,7 +5099,7 @@ async function main(): Promise<void> {
         branchRequests.length,
         'the usage of the attempt counts every branch and every verifier',
       )
-      assert.equal(branchRequests.filter((request) => request.check).length, 9)
+      assert.equal(branchRequests.filter((request) => request.check).length, 6)
       assert.match(await read('verifier/test-stdout.txt'), /greeting.txt is correct/)
       console.log(
         scenario +
@@ -5153,12 +5154,12 @@ async function main(): Promise<void> {
         assert.equal(new Set(turns.map((turn) => turn.session)).size, 1)
         assert.equal(
           branchRequests.length,
-          6,
-          'the trunk asks three times to work and three times to check: for a call, for its answer and, at the finish check of the turn, for its answer again',
+          4,
+          'the trunk asks twice to work and twice to check: for a call and for its answer',
         )
-        assert.equal(usage.modelCalls, 6, 'the usage of the attempt is that of one session')
-        assert.equal(usage.inputTokens, 6 * 100)
-        assert.equal(usage.outputTokens, 6 * 7)
+        assert.equal(usage.modelCalls, 4, 'the usage of the attempt is that of one session')
+        assert.equal(usage.inputTokens, 4 * 100)
+        assert.equal(usage.outputTokens, 4 * 7)
       } else {
         assert.equal(record.fork?.reason, 'unverified', 'the trunk forks when its check fails')
         assert.ok(artifacts.includes(Branch.forkRecord))
@@ -5178,16 +5179,16 @@ async function main(): Promise<void> {
         assert.ok(turns.every((turn) => turn.deadline !== null))
         assert.equal(
           branchRequests.length,
-          18,
-          'the trunk and two forked branches each ask three times to work and three times to check',
+          12,
+          'the trunk and two forked branches each ask twice to work and twice to check',
         )
         assert.equal(
           usage.modelCalls,
-          18,
+          12,
           'the usage of the attempt counts the trunk and every branch',
         )
-        assert.equal(usage.inputTokens, 18 * 100)
-        assert.equal(usage.outputTokens, 18 * 7)
+        assert.equal(usage.inputTokens, 12 * 100)
+        assert.equal(usage.outputTokens, 12 * 7)
         assert.match(await read('agent/branch-0/trajectory.json'), /SELF-CHECK: FAIL/)
         assert.match(await read('agent/branch-1/trajectory.json'), /claim-pass/)
       }
@@ -5247,14 +5248,14 @@ async function main(): Promise<void> {
         assert.equal(branchSessions.size, 3, 'each branch asks its model in its own session')
       assert.equal(
         branchRequests.length,
-        18,
-        'each of 3 branches asks three times to work and three times to check: for a call, for its answer and, at the finish check of the turn, for its answer again',
+        12,
+        'each of 3 branches asks twice to work and twice to check: for a call and for its answer',
       )
-      assert.equal(branchRequests.filter((request) => request.check).length, 9)
+      assert.equal(branchRequests.filter((request) => request.check).length, 6)
       const usage = detail['result'].usage as Atif.Usage
-      assert.equal(usage.modelCalls, 18, 'the usage of the attempt counts every branch')
-      assert.equal(usage.inputTokens, 18 * 100)
-      assert.equal(usage.outputTokens, 18 * 7)
+      assert.equal(usage.modelCalls, 12, 'the usage of the attempt counts every branch')
+      assert.equal(usage.inputTokens, 12 * 100)
+      assert.equal(usage.outputTokens, 12 * 7)
       for (const index of [0, 1, 2].filter((index) => index !== record.chosen)) {
         assert.match(await read('agent/branch-' + index + '/trajectory.json'), /SELF-CHECK: FAIL/)
       }
@@ -5324,11 +5325,13 @@ async function main(): Promise<void> {
         const agent = detail['result'].agent.id as string
         assert.equal(detail['attempt'].outcome, 'passed', JSON.stringify(detail['attempt'].failure))
         const events = await api.artifact(created.id, detail['attempt'].id, 'agent/events.jsonl')
-        assert.equal(
-          events.includes('job_start'),
-          agent === 'jobs',
-          'the cells of the ' + agent + ' agent list the job tools only for codex-jobs',
-        )
+        if (agent !== 'direct')
+          assert.ok(
+            events.includes('job_start'),
+            'the cells of the ' +
+              agent +
+              ' agent list the job tools, as nanocode exec declares them for codex',
+          )
         const called = events
           .trim()
           .split('\n')
@@ -5341,13 +5344,13 @@ async function main(): Promise<void> {
         )
         assert.equal(
           detail['result'].usage.modelCalls,
-          3,
-          'a codex session asks its model for a call, for its answer and, at the finish check of its turn, for its answer again',
+          2,
+          'a codex session asks its model for a call and for its answer',
         )
       }
       assert.deepEqual(
         [names('exec').length, names('wait').length, names('exec_command').length],
-        [6, 6, 3],
+        [4, 4, 2],
         'a session with direct tools is given exec_command and neither exec nor wait, and the two Code Mode sessions beside it exec and wait',
       )
       assert.ok(
@@ -5359,17 +5362,14 @@ async function main(): Promise<void> {
         'a session in Code Mode is told with exec which tools its cells call',
       )
       const jobs = ['job_start', 'job_wait', 'job_kill']
-      assert.equal(
-        names('exec').filter((request) => jobs.every((name) => request.cells.includes(name)))
-          .length,
-        3,
-        'the exec tool of the codex-jobs session declares job_start, job_wait and job_kill, and that of the codex session none',
+      assert.ok(
+        names('exec').every((request) => jobs.every((name) => request.cells.includes(name))),
+        'the exec tool of every codex session in Code Mode declares job_start, job_wait and job_kill, as nanocode exec does',
       )
-      assert.deepEqual(
-        codexCells.map((cell) => jobs.filter((name) => cell?.includes(name)).length).sort(),
-        [0, 0, 3, 3],
-        'ALL_TOOLS of a codex-jobs cell holds the job tools and that of a codex cell none: ' +
-          JSON.stringify(codexCells),
+      assert.ok(
+        codexCells.length > 0 &&
+          codexCells.every((cell) => jobs.every((name) => cell?.includes(name))),
+        'ALL_TOOLS of every codex cell holds the job tools: ' + JSON.stringify(codexCells),
       )
       assert.ok(
         directRequests.every(
@@ -5382,7 +5382,7 @@ async function main(): Promise<void> {
         directRequests.flatMap((request) =>
           request.tools.includes('exec_command') && request.output ? [request.output] : [],
         ).length,
-        2,
+        1,
       )
       assert.match(
         directRequests.find((r) => r.tools.includes('exec_command') && r.output)!.output,
@@ -5455,8 +5455,8 @@ async function main(): Promise<void> {
       assert.deepEqual(
         [asked(false), asked(true)],
         [
-          ['spawn_agent', 'wait_agent', 'exec_command', 'final', 'final'],
-          ['exec_command', 'submit_result', 'final'],
+          ['spawn_agent', 'wait_agent', 'Bash', 'final', 'final'],
+          ['Bash', 'submit_result', 'final'],
         ],
         'the model of the session and the model of its subagent are asked each request once',
       )
@@ -5859,7 +5859,7 @@ async function main(): Promise<void> {
       assert.deepEqual(
         asked,
         midturnPair
-          ? ['exec 1', 'exec 2a+exec 2b', 'wait', 'exec 3', 'final', 'final']
+          ? ['exec 1', 'exec 2a+exec 2b', 'wait', 'exec 3', 'final']
           : [
               'exec 1',
               'exec 2',
@@ -5877,7 +5877,7 @@ async function main(): Promise<void> {
       const digests = midturnRequests.map((request) => request.digest)
       assert.equal(
         new Set(digests).size,
-        midturnPair ? 6 : 9,
+        midturnPair ? 5 : 9,
         'no request that was answered is sent again',
       )
       if (killAt === 'model')
@@ -5906,8 +5906,15 @@ async function main(): Promise<void> {
         JSON.parse(await read('agent/trajectory.json')).steps.map(
           (step: { source: string }) => step.source,
         ),
-        ['user', ...asked.slice(killAt === 'model' ? 2 : 1).map(() => 'agent'), 'user', 'agent'],
-        'the trajectory has the instruction once, a step for each response and the finish check before the last one',
+        midturnPair
+          ? ['user', ...asked.map(() => 'agent')]
+          : [
+              'user',
+              ...asked.slice(killAt === 'model' ? 2 : 1).map(() => 'agent'),
+              'user',
+              'agent',
+            ],
+        'the trajectory has the instruction once, a step for each response and, for claude, the finish check before the last one',
       )
       const events = await read('agent/events.jsonl')
       assert.ok(
@@ -6130,7 +6137,11 @@ async function main(): Promise<void> {
         Math.abs(row['result'].usage.costUsd - 3 * cost) < 1e-9,
         'the attempt has the cost of the session that finished it',
       )
-      assert.equal(answered, 3 * total + 1)
+      assert.equal(
+        answered,
+        details.reduce((sum, detail) => sum + (detail['attempt'].agent === 'wrong' ? 2 : 3), 0) + 1,
+        'a session asks three times, one on Sonnet twice as it skips the finish check, and the session that lost its turn once more',
+      )
       assert.ok(
         Math.abs(status['spend'].modelUsd - answered * cost) < 1e-9,
         'the model spend of the run keeps the response of the session that lost its turn',
