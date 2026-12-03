@@ -2669,10 +2669,13 @@ async function main(): Promise<void> {
       assert.equal(turns.length, 1, 'a row that runs has the record of the one turn it was sent')
       const limitMs =
         imported.tasks.find((task) => task.name === detail['attempt'].task)!.agent.timeoutSec * 1000
-      assert.deepEqual(
-        turns[0]!.deadline,
-        { at_ms: turns[0]!.at_ms + limitMs, limit_ms: limitMs },
-        'the record of the turn names the deadline that was sent with it',
+      const deadline = turns[0]!.deadline!
+      const claimedAt = (detail['claims'] as { claimedAt: number }[]).at(-1)!.claimedAt
+      assert.equal(deadline.limit_ms, limitMs)
+      assert.ok(
+        deadline.at_ms - limitMs >= claimedAt && deadline.at_ms - limitMs <= turns[0]!.at_ms,
+        'the record of the turn names the deadline that was sent with it, counted from when the session of the claimed row was warmed: ' +
+          JSON.stringify({ claimedAt, deadline, sentAt: turns[0]!.at_ms }),
       )
       const trajectory = JSON.parse(await api.artifact(run, id!, 'agent/trajectory.json'))
       assert.equal(trajectory.schema_version, 'ATIF-v1.7')
