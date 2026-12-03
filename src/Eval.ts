@@ -599,6 +599,7 @@ export function blobs(task: Task, options: { solution: boolean }): Blob[] {
     task.instruction,
     task.tests,
     task.environment.kind === 'disk' ? task.environment.disk : task.environment.files,
+    ...(task.compose?.services ?? []).map((service) => service.image.disk),
     ...(task.verifier.separate?.environment ? [task.verifier.separate.environment.disk] : []),
     ...(options.solution && task.solution ? [task.solution.archive] : []),
   ]
