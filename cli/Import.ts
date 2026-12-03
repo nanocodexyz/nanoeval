@@ -300,8 +300,10 @@ export async function normalize(
       }),
     ])
     const testMountFiles: WorkspaceDeps.FileEntry[] = []
-    if (verifierDockerfileText) {
-      const verifierLayout = Workspace.dockerfile(verifierDockerfileText)
+    const verifierLayout = verifierDockerfileText
+      ? Workspace.dockerfile(verifierDockerfileText)
+      : undefined
+    if (verifierLayout) {
       for (const [path, data] of Object.entries(item.files)) {
         if (!path.startsWith('tests/')) continue
         const rel = path.slice('tests/'.length)
@@ -336,6 +338,11 @@ export async function normalize(
       kind: 'workspace',
       ...(layout.links.length ? { links: layout.links } : {}),
       ...(layout.mounts.length ? { mounts: layout.mounts } : {}),
+      ...(verifierLayout?.dirs.length ? { verifierDirs: verifierLayout.dirs } : {}),
+      ...(verifierLayout && Object.keys(verifierLayout.env).length
+        ? { verifierEnv: verifierLayout.env }
+        : {}),
+      ...(verifierLayout?.links.length ? { verifierLinks: verifierLayout.links } : {}),
       workdir: layout.workdir,
     }
   } else {

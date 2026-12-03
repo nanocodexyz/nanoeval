@@ -31,6 +31,9 @@ export type Workspace = {
   kind: 'workspace'
   links?: readonly { from: string; to: string }[]
   mounts?: readonly { from: string; to: string }[]
+  verifierDirs?: readonly string[]
+  verifierEnv?: Record<string, string>
+  verifierLinks?: readonly { from: string; to: string }[]
   workdir: string
 }
 
@@ -352,32 +355,43 @@ function environment(value: unknown): Environment {
   if (candidate?.kind === 'workspace') {
     if (typeof candidate.workdir !== 'string' || !absolute(candidate.workdir))
       throw new InvalidError('environment.workdir is an absolute path without .. segments')
-    const dirs =
-      candidate.dirs === undefined
+    const parseDirs = (value: unknown, field: string) =>
+      value === undefined
         ? undefined
-        : strings(candidate.dirs, 'environment.dirs').map((dir) => {
+        : strings(value, field).map((dir) => {
             if (!absolute(dir))
-              throw new InvalidError('environment.dirs holds absolute paths without .. segments')
+              throw new InvalidError(field + ' holds absolute paths without .. segments')
             return dir
           })
-    const env =
-      candidate.env === undefined
-        ? undefined
-        : (() => {
-            if (
-              typeof candidate.env !== 'object' ||
-              candidate.env === null ||
-              Array.isArray(candidate.env)
-            )
-              throw new InvalidError('environment.env is a map of strings')
-            const out: Record<string, string> = {}
-            for (const [k, v] of Object.entries(candidate.env)) {
-              if (typeof v !== 'string')
-                throw new InvalidError('environment.env.' + k + ' is not text')
-              out[k] = v
-            }
-            return out
-          })()
+    const parseEnvMap = (value: unknown, field: string) => {
+      if (value === undefined) return undefined
+      if (typeof value !== 'object' || value === null || Array.isArray(value))
+        throw new InvalidError(field + ' is a map of strings')
+      const out: Record<string, string> = {}
+      for (const [k, v] of Object.entries(value)) {
+        if (typeof v !== 'string') throw new InvalidError(field + '.' + k + ' is not text')
+        out[k] = v
+      }
+      return out
+    }
+    const parseLinks = (value: unknown, field: string) => {
+      if (value === undefined) return undefined
+      if (!Array.isArray(value)) throw new InvalidError(field + ' is a list of symlink rules')
+      return value.map((entry) => {
+        if (
+          typeof entry !== 'object' ||
+          entry === null ||
+          typeof entry.from !== 'string' ||
+          typeof entry.to !== 'string' ||
+          !absolute(entry.from) ||
+          !absolute(entry.to)
+        )
+          throw new InvalidError(field + ' entries hold absolute from and to')
+        return { from: entry.from, to: entry.to }
+      })
+    }
+    const dirs = parseDirs(candidate.dirs, 'environment.dirs')
+    const env = parseEnvMap(candidate.env, 'environment.env')
     const mounts =
       candidate.mounts === undefined
         ? undefined
@@ -396,25 +410,10 @@ function environment(value: unknown): Environment {
               return { from: entry.from, to: entry.to }
             })
           })()
-    const links =
-      candidate.links === undefined
-        ? undefined
-        : (() => {
-            if (!Array.isArray(candidate.links))
-              throw new InvalidError('environment.links is a list of symlink rules')
-            return candidate.links.map((entry) => {
-              if (
-                typeof entry !== 'object' ||
-                entry === null ||
-                typeof entry.from !== 'string' ||
-                typeof entry.to !== 'string' ||
-                !absolute(entry.from) ||
-                !absolute(entry.to)
-              )
-                throw new InvalidError('environment.links entries hold absolute from and to')
-              return { from: entry.from, to: entry.to }
-            })
-          })()
+    const links = parseLinks(candidate.links, 'environment.links')
+    const verifierDirs = parseDirs(candidate.verifierDirs, 'environment.verifierDirs')
+    const verifierEnv = parseEnvMap(candidate.verifierEnv, 'environment.verifierEnv')
+    const verifierLinks = parseLinks(candidate.verifierLinks, 'environment.verifierLinks')
     return {
       ...(dirs?.length ? { dirs } : {}),
       ...(env && Object.keys(env).length ? { env } : {}),
@@ -422,6 +421,9 @@ function environment(value: unknown): Environment {
       kind: 'workspace',
       ...(links?.length ? { links } : {}),
       ...(mounts?.length ? { mounts } : {}),
+      ...(verifierDirs?.length ? { verifierDirs } : {}),
+      ...(verifierEnv && Object.keys(verifierEnv).length ? { verifierEnv } : {}),
+      ...(verifierLinks?.length ? { verifierLinks } : {}),
       workdir: candidate.workdir,
     }
   }

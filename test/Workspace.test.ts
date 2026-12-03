@@ -391,6 +391,90 @@ test('Dockerfile COPY, ENV, and mkdir directives materialize accurately in a wor
   assert.deepEqual(result.verdict, { reward: 1 }, result.log)
 })
 
+test('Workspace.eligible ignores Harbor image name slugs when a Dockerfile is present and verifier Dockerfile dirs/env materialize in isolated verifiers', async () => {
+  const { options, read } = world()
+  const cargoCase: Dataset.Case = {
+    executable: ['solution/solve.sh', 'tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText(
+        ['FROM python:3.13-slim', 'WORKDIR /app', 'RUN mkdir -p /output'].join('\n'),
+      ),
+      'instruction.md': Bytes.fromText('Write a dispatch plan.\n'),
+      'solution/solve.sh': Bytes.fromText('#!/bin/sh\necho plan > /app/plan.txt\n'),
+      'task.toml': Bytes.fromText(
+        [
+          'schema_version = "1.1"',
+          '[task]',
+          'name = "terminal-bench/cargo-flight-dispatch"',
+          'description = "air cargo planning in pure Python"',
+          '[agent]',
+          'timeout_sec = 60',
+          '[verifier]',
+          'environment_mode = "separate"',
+          'timeout_sec = 60',
+          '[[artifacts]]',
+          'source = "/app/plan.txt"',
+          '[environment]',
+          'cpus = 1',
+          'docker_image = "harborframework/terminal-bench:cargo-flight-dispatch-environment-abc"',
+          'memory_mb = 256',
+          'storage_mb = 256',
+        ].join('\n'),
+      ),
+      'tests/Dockerfile': Bytes.fromText(
+        [
+          'FROM python:3.13-slim',
+          'ENV VERIFIER_MODE=isolated',
+          'RUN mkdir -p /app /output',
+          'COPY . /tests/',
+        ].join('\n'),
+      ),
+      'tests/test.sh': Bytes.fromText(
+        [
+          '#!/bin/sh',
+          'set -e',
+          'test -d /output',
+          'test "$VERIFIER_MODE" = "isolated"',
+          'test "$(cat /app/plan.txt)" = "plan"',
+          'echo 1 > /logs/verifier/reward.txt',
+        ].join('\n'),
+      ),
+    },
+    id: 'cargo-flight-dispatch',
+  }
+  const loaded = await Task.load({ executable: cargoCase.executable, files: cargoCase.files })
+  assert.deepEqual(
+    Workspace.eligible({
+      dockerfile: Bytes.toText(cargoCase.files['environment/Dockerfile']!),
+      task: loaded,
+      tests: Bytes.toText(cargoCase.files['tests/test.sh']!),
+      verifierDockerfile: Bytes.toText(cargoCase.files['tests/Dockerfile']!),
+    }),
+    { ok: true },
+  )
+  assert.equal(
+    Workspace.eligible({
+      task: { ...loaded, environment: { ...loaded.environment, dockerImage: 'golang:1.23' } },
+    }).ok,
+    false,
+  )
+  assert.equal(
+    Workspace.eligible({
+      task: { ...loaded, environment: { ...loaded.environment, dockerImage: 'openjdk:21' } },
+    }).ok,
+    false,
+  )
+  async function* single() {
+    yield cargoCase
+  }
+  const imported = await Import.cases(single(), options)
+  const [task] = imported.tasks
+  assert.deepEqual((task!.environment as Eval.Workspace).verifierDirs, ['/app', '/output'])
+  assert.deepEqual((task!.environment as Eval.Workspace).verifierEnv, { VERIFIER_MODE: 'isolated' })
+  const result = await attempt({ read, solve: true, task: task! })
+  assert.deepEqual(result.verdict, { reward: 1 }, result.log)
+})
+
 function buildZip(entries: readonly { data: Uint8Array; name: string }[]): Uint8Array {
   const locals: Uint8Array[] = []
   const centrals: Uint8Array[] = []

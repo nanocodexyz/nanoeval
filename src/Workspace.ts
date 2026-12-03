@@ -253,7 +253,7 @@ export function eligible(input: {
     return { ok: false, reason: (error as Error).message }
   }
   const combined =
-    (input.task.environment.dockerImage ?? '') +
+    (input.dockerfile ? '' : (input.task.environment.dockerImage ?? '')) +
     '\n' +
     (input.dockerfile ?? '') +
     '\n' +
@@ -337,10 +337,8 @@ function mapped(
   return [...files, ...extras]
 }
 
-export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec {
-  const envSpec = environment(input.task)
-  const dirs = [...new Set([envSpec.workdir, ...(envSpec.dirs ?? [])])]
-  const linkCommands = (envSpec.links ?? []).map(
+function linkSetup(links: readonly { from: string; to: string }[] | undefined): string[] {
+  return (links ?? []).map(
     (link) =>
       'if [ -e ' +
       quote(link.from) +
@@ -354,6 +352,12 @@ export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec 
       quote(link.to) +
       '; fi',
   )
+}
+
+export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec {
+  const envSpec = environment(input.task)
+  const dirs = [...new Set([envSpec.workdir, ...(envSpec.dirs ?? [])])]
+  const linkCommands = linkSetup(envSpec.links)
   return {
     cwd: '/',
     env: { ...envSpec.env, ...input.task.env },
@@ -392,12 +396,15 @@ export function verifier(input: {
   const envSpec = environment(input.task)
   const verifierInternet = input.task.network.verifierInternet ?? input.task.network.allowInternet
   const separate = input.task.verifier.separate
+  const verifierDirs = [...new Set([logs, ...(envSpec.verifierDirs ?? [])])]
+  const verifierLinks = linkSetup(envSpec.verifierLinks)
   return {
     collect: logs,
     cwd: envSpec.workdir,
     env: {
       ...envSpec.env,
       ...input.task.env,
+      ...envSpec.verifierEnv,
       ...input.task.verifier.env,
       NANOEVAL_VERIFIER_LOGS: logs,
     },
@@ -434,7 +441,12 @@ export function verifier(input: {
         }
       : {}),
     offline: !verifierInternet,
-    script: 'rm -rf ' + logs + ' && mkdir -p ' + logs + ' && bash ' + testsRoot + '/test.sh',
+    script: [
+      'rm -rf ' + logs,
+      'mkdir -p ' + verifierDirs.map(quote).join(' '),
+      ...verifierLinks,
+      'bash ' + testsRoot + '/test.sh',
+    ].join(' && '),
     timeoutMs: input.task.verifier.timeoutSec * 1000,
   }
 }
