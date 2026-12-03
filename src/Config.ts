@@ -22,7 +22,7 @@ export class UnsupportedError extends Error {
   override name = 'Config.UnsupportedError'
 }
 
-export type Backend = Slot.Backend | 'auto' | 'workspace'
+export type Backend = Slot.Backend | 'auto' | 'hybrid' | 'workspace'
 
 export type Agent = {
   api?: Installed.Api
@@ -435,7 +435,7 @@ export function backend(
   machine: Pick<Sandbox.Capabilities, 'kvm' | 'ns'>,
 ): Slot.Backend | undefined {
   if (requested === 'workspace') return undefined
-  if (requested !== 'auto') return requested
+  if (requested !== 'auto' && requested !== 'hybrid') return requested
   return machine.kvm ? 'krun' : machine.ns ? 'ns' : undefined
 }
 
@@ -521,8 +521,6 @@ export function rowSec(
 function workspace(task: Eval.Task, fail: (message: string) => never): void {
   if (task.verifier.separate)
     fail(task.name + ' runs its verifier in an environment of its own, which a workspace has not')
-  if (task.verifier.judge)
-    fail(task.name + ' is graded by a model, which a workspace row does not ask')
   if (
     task.environment.kind === 'workspace' &&
     task.environment.workdir !== Workspace.defaultWorkdir
@@ -1004,12 +1002,19 @@ export function parse(value: unknown): Config {
   const backend = choice<Backend>(sandbox.backend, 'sandbox.backend', [
     'auto',
     'dir',
+    'hybrid',
     'krun',
     'ns',
     'workspace',
   ])
   const networks =
-    Slot.networks[backend === 'auto' ? 'krun' : backend === 'workspace' ? 'dir' : backend]
+    Slot.networks[
+      backend === 'auto' || backend === 'hybrid'
+        ? 'krun'
+        : backend === 'workspace'
+          ? 'dir'
+          : backend
+    ]
   if (!networks.includes(sandbox.network))
     fail('sandbox.network of the ' + backend + ' backend is ' + networks.join(' or '))
   if (sandbox.packageArchive !== undefined && typeof sandbox.packageArchive !== 'boolean')
@@ -1221,7 +1226,11 @@ export function parse(value: unknown): Config {
 }
 
 export function check(config: Config, tasks: readonly Eval.Task[]): void {
-  if (config.sandbox.backend === 'workspace')
+  const usesWorkspace =
+    config.sandbox.backend === 'workspace' ||
+    (config.sandbox.backend === 'hybrid' &&
+      tasks.some((task) => task.environment.kind === 'workspace'))
+  if (usesWorkspace)
     for (const agent of config.agents) {
       const named = 'the agent ' + agent.id
       if (harness(agent) === 'installed')
@@ -1241,14 +1250,15 @@ export function check(config: Config, tasks: readonly Eval.Task[]): void {
   if (new Set(tasks.map((task) => task.name)).size !== tasks.length)
     fail('task names must be unique')
   const wanted = kind(config.sandbox.backend)
+  const hybrid = config.sandbox.backend === 'hybrid'
   const solved = oracle(config) !== undefined
   for (const task of tasks) {
+    const inWorkspace = task.environment.kind === 'workspace'
     const offline = Eval.offline(task)
     if (
       offline.length &&
-      (config.sandbox.backend === 'dir' ||
-        config.sandbox.backend === 'workspace' ||
-        config.sandbox.network !== 'private')
+      !inWorkspace &&
+      (config.sandbox.backend === 'dir' || config.sandbox.network !== 'private')
     )
       throw new UnsupportedError(
         task.name +
@@ -1258,12 +1268,16 @@ export function check(config: Config, tasks: readonly Eval.Task[]): void {
       )
     if (
       task.compose &&
-      (!['auto', 'ns'].includes(config.sandbox.backend) || config.sandbox.network !== 'private')
+      (!['auto', 'hybrid', 'ns'].includes(config.sandbox.backend) ||
+        config.sandbox.network !== 'private')
     )
       throw new UnsupportedError(
         task.name + ' has Compose services, which run on ns slots on a private network',
       )
-    if (task.environment.kind !== wanted)
+    const allowed = hybrid
+      ? task.environment.kind === 'workspace' || task.environment.kind === 'disk'
+      : task.environment.kind === wanted
+    if (!allowed)
       fail(
         task.name +
           ' was imported with a ' +
@@ -1271,15 +1285,15 @@ export function check(config: Config, tasks: readonly Eval.Task[]): void {
           ' environment, and the ' +
           config.sandbox.backend +
           ' backend runs ' +
-          wanted +
+          (hybrid ? 'workspace or disk' : wanted) +
           ' environments: ' +
           (task.environment.kind === 'dir'
             ? 'run it with --backend dir, or import it again without --backend dir on a machine that builds disks'
             : task.environment.kind === 'workspace'
-              ? 'run it with --backend workspace, or import it again with the backend it runs on'
+              ? 'run it with --backend workspace or --backend hybrid, or import it again with the backend it runs on'
               : 'run it on krun or ns slots, or import it again with --backend dir'),
       )
-    if (wanted === 'workspace') workspace(task, fail)
+    if (inWorkspace) workspace(task, fail)
     if (solved && !task.solution) fail(task.name + ' carries no solution for the oracle')
     if (task.verifier.judge && !config.judge)
       fail(task.name + ' is graded by a model: the run must name a judge')

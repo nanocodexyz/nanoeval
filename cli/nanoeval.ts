@@ -170,7 +170,7 @@ const usage = `nanoeval <command>
             for each runnable one. An overlay with pending keys is not runnable: it is
             listed on standard error with them.
   import    --url URL --token T (DATASET | --task DIR...) [--eval NAME] [--only ID]... [--limit N]
-            [--backend krun|ns|dir|workspace] [--store DIR|r2] [--cache DIR] [--layers DIR]
+            [--backend krun|ns|dir|workspace|hybrid] [--store DIR|r2] [--cache DIR] [--layers DIR]
             [--sources DIR]
             [--report FILE] [--keep-going] [--pull-wait SEC] [--jobs N] [--closed]
             [--ca-bundle FILE] [--slot-env FILE] [--slot-forward ADDRESS:PORT...]
@@ -215,7 +215,7 @@ const usage = `nanoeval <command>
             [--baseline RUN|latest]... [--with-reruns] [--unlike]
             [--fail-on regression|lost|any-failure]...
             (--agent ID=HARNESS:MODEL[:THINKING]... | --oracle) [--judge PROVIDER:MODEL[:THINKING]]
-            [--attempts 1] [--provider local|e2b|gateway] [--backend auto|krun|ns|dir|workspace]
+            [--attempts 1] [--provider local|e2b|gateway] [--backend auto|hybrid|krun|ns|dir|workspace]
             [--slots N]
             [--sandboxes 1] [--memory-mb N] [--cpus-per-thread N] [--slots-only] [--no-isolate]
             [--network private|host] [--template NAME]
@@ -2243,7 +2243,7 @@ export async function importEval(
         notice: (line) => console.error(line),
         ...(input.policy ? { policy: input.policy } : {}),
       }),
-      format: Config.kind(input.backend),
+      format: input.backend === 'hybrid' ? 'hybrid' : Config.kind(input.backend),
       ...(input.jobs === undefined ? {} : { jobs: input.jobs }),
       ...(input.log ? { log: input.log } : {}),
       ...(input.refused ? { refused: input.refused } : {}),

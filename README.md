@@ -600,7 +600,7 @@ Two more commands prune what imports leave, and both only list until `--remove` 
 
 ## Run in Worker workspaces
 
-An eval whose tasks need only a shell, files and Python runs with no runner, slot, container or sandbox: every row is a nanocode-ts session in a Durable Object of the Worker (`WorkspaceSession`), whose virtual workspace holds the environment files of its task in `/app`, and its verifier runs `tests/test.sh` in that workspace after the turn and reads `/logs/verifier/reward.txt` or `reward.json`.
+An eval whose tasks need only a shell, files and Python runs with no runner, slot, container or sandbox: every row is a nanocode-ts session in a Durable Object of the Worker (`WorkspaceSession`), whose virtual workspace holds the environment files of its task in `/app` (honoring Dockerfile `WORKDIR`, `COPY`, `ENV`, and `RUN mkdir -p`), and its verifier runs `tests/test.sh` in that workspace after the turn and reads `/logs/verifier/reward.txt` or `reward.json`. Model-judged verifiers (such as HealthBench Professional) run their two-pass judge loop directly in the Worker, and offline tasks (`allow_internet = false`) enforce outbound fetch denial across both shell and Code Mode cells.
 
 ```sh
 # Import with --backend workspace: the files of environment/ (without its Dockerfile) become the workspace, in the WORKDIR of the Dockerfile.
@@ -608,9 +608,13 @@ node cli/nanoeval.ts import --eval samples-ws --backend workspace --store r2 --t
 
 # Run with --backend workspace --sandboxes 0: every row starts when the run is created, up to --slots at once when named and within --model-requests-per-min.
 node cli/nanoeval.ts run --eval samples-ws --backend workspace --sandboxes 0 --agent haiku=claude:claude-haiku-4-5 --attempts 2 --wait
+
+# Import and run mixed evals with --backend hybrid: workspace-eligible tasks run zero-sandbox in Worker DOs while native-toolchain tasks route to krun/ns slots.
+node cli/nanoeval.ts import --eval mixed --backend hybrid --store r2 --dataset terminal-bench-4.1
+node cli/nanoeval.ts run --eval mixed --backend hybrid --sandboxes 2 --agent haiku=claude:claude-haiku-4-5 --wait
 ```
 
-The run reads the blobs of its tasks itself, so a workspace eval is imported into R2 (`--store r2`). Python is `python3` of nanocode-ts, run by the Worker `nanoeval-python` (`wrangler.python.jsonc` and `worker/Python.ts`: `python.wasm` in its bundle and `python.data` from its static assets, which `npm run python-assets` copies), which the Worker reaches through a `PYTHON` service binding. `wrangler.jsonc` declares no such binding, so a deployment adds `"services": [{ "binding": "PYTHON", "service": "nanoeval-python" }]` once that Worker is deployed. Without it, `python3` in a workspace fails with that text, and the verifier of a task that needs it errors. A workspace run refuses installed agents, branches, pickers, cascades and preflights, a task with a judge, a separate verifier or a closed network, and a task whose workdir is not `/app`. `npm run e2e:workspace` runs both Workers under local workerd with a scripted model.
+The run reads the blobs of its tasks itself, so a workspace eval is imported into R2 (`--store r2`). Python is `python3` of nanocode-ts, run by the Worker `nanoeval-python` (`wrangler.python.jsonc` and `worker/Python.ts`: `python.wasm` in its bundle and `python.data` from its static assets, which `npm run python-assets` copies), which the Worker reaches through a `PYTHON` service binding. `wrangler.jsonc` declares no such binding, so a deployment adds `"services": [{ "binding": "PYTHON", "service": "nanoeval-python" }]` once that Worker is deployed. Without it, `python3` in a workspace fails with that text, and the verifier of a task that needs it errors. A workspace run refuses installed agents, branches, pickers, cascades and preflights, a task with a separate verifier, and a task whose workdir is not `/app`. `npm run e2e:workspace` runs both Workers under local workerd with a scripted model (including HealthBench Professional judged tasks, offline tasks, and `--backend hybrid`).
 
 ## The loop
 

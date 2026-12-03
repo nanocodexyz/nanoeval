@@ -8,10 +8,14 @@ import * as Import from '../cli/Import.ts'
 import * as Csv from '../datasets/Csv.ts'
 import * as Dataset from '../datasets/Dataset.ts'
 import * as GpqaDiamond from '../datasets/GpqaDiamond.ts'
+import * as HealthBench from '../datasets/HealthBench.ts'
 import * as Store from '../sandbox/Store.ts'
 import * as Config from '../src/Config.ts'
 import * as Eval from '../src/Eval.ts'
 import * as Bytes from '../src/internal/Bytes.ts'
+import * as Judge from '../src/Judge.ts'
+import * as Pool from '../src/Pool.ts'
+import * as Task from '../src/Task.ts'
 import * as Verdict from '../src/Verdict.ts'
 import * as Workspace from '../src/Workspace.ts'
 
@@ -41,19 +45,30 @@ function world() {
   return { options, read }
 }
 
-function config(extra: { agents?: Config.Agent[]; max?: number; slots?: number } = {}) {
+function config(
+  extra: {
+    agents?: Config.Agent[]
+    backend?: Config.Backend
+    judge?: Config.Judge
+    max?: number
+    network?: 'host' | 'private'
+    slots?: number
+  } = {},
+) {
+  const backend = extra.backend ?? 'workspace'
   return Config.parse({
     agents: extra.agents ?? [{ id: 'haiku', model: 'claude-haiku-4-5', provider: 'claude' }],
     attempts: 1,
     budget: { sandboxUsd: 0 },
     eval: { name: 'samples' },
+    ...(extra.judge ? { judge: extra.judge } : {}),
     limits: { attachSec: 60, claims: 3, leaseSec: 60, setupSec: 600, stepRetries: 3 },
     name: 'workspace',
     sandbox: {
-      backend: 'workspace',
+      backend,
       disks: 'keep',
       max: extra.max ?? 0,
-      network: 'host',
+      network: extra.network ?? (backend === 'hybrid' ? 'private' : 'host'),
       pollMs: 250,
       provider: 'local',
       ...(extra.slots === undefined ? {} : { slots: extra.slots }),
@@ -135,12 +150,14 @@ test('the workdir of a workspace is the last WORKDIR of the Dockerfile, /app wit
   assert.throws(() => Workspace.workdir('WORKDIR $HOME\n'), Workspace.InvalidError)
 })
 
-test('a workspace run opens no sandbox and runs only single-session agents and tasks without a judge or an environment of their own', async () => {
+test('a workspace run opens no sandbox and accepts judged and offline tasks while refusing installed agents and separate verifiers', async () => {
   assert.equal(config().sandbox.backend, 'workspace')
   assert.equal(config().sandbox.network, 'host')
   assert.equal(Config.kind('workspace'), 'workspace')
   assert.equal(Config.network({ backend: 'workspace' }), 'host')
   assert.equal(Config.backend('workspace', { kvm: true, ns: true }), undefined)
+  assert.equal(Config.backend('hybrid', { kvm: true, ns: true }), 'krun')
+  assert.equal(Config.backend('hybrid', { kvm: false, ns: true }), 'ns')
   assert.throws(() => config({ max: 1 }), /opens no sandbox: sandbox.max is 0/)
   const { options } = world()
   const imported = await Import.cases(
@@ -150,6 +167,10 @@ test('a workspace run opens no sandbox and runs only single-session agents and t
   const task = imported.tasks[0]!
   Config.check(config(), [task])
   Config.check(config({ agents: [{ id: 'oracle', model: 'oracle', provider: 'oracle' }] }), [task])
+  Config.check(config(), [{ ...task, network: { allowInternet: false } }])
+  Config.check(config({ judge: { model: 'claude-haiku-4-5', provider: 'claude' } }), [
+    { ...task, verifier: { ...task.verifier, judge: true } },
+  ])
   const refused = (agent: Partial<Config.Agent>, pattern: RegExp) =>
     assert.throws(
       () =>
@@ -166,7 +187,7 @@ test('a workspace run opens no sandbox and runs only single-session agents and t
   refused({ preflight: true }, /branches, picks, cascades or takes a preflight/)
   assert.throws(
     () => Config.check(config(), [{ ...task, verifier: { ...task.verifier, judge: true } }]),
-    /graded by a model/,
+    /the run must name a judge/,
   )
   assert.throws(
     () =>
@@ -179,9 +200,46 @@ test('a workspace run opens no sandbox and runs only single-session agents and t
     () => Config.check(config(), [{ ...task, environment: { files: task.tests, kind: 'dir' } }]),
     /imported with a dir environment, and the workspace backend runs workspace environments/,
   )
+  const diskTask: Eval.Task = {
+    ...task,
+    environment: {
+      disk: task.tests,
+      format: 'raw',
+      kind: 'disk',
+      meta: {
+        architecture: 'amd64',
+        cmd: [],
+        digest: 'sha256:0',
+        entrypoint: [],
+        env: [],
+        user: 'root',
+        workdir: '/app',
+      },
+      source: 'rust:1.85',
+    },
+    name: 'native-task',
+  }
+  Config.check(config({ backend: 'hybrid', max: 2 }), [task, diskTask])
   assert.throws(
-    () => Config.check(config(), [{ ...task, network: { allowInternet: false } }]),
-    /closes the network/,
+    () =>
+      Config.check(config({ backend: 'hybrid', max: 2 }), [
+        task,
+        { ...task, environment: { files: task.tests, kind: 'dir' }, name: 'dir-task' },
+      ]),
+    /workspace or disk environments/,
+  )
+  assert.ok(
+    Pool.fits(
+      {
+        backend: 'krun',
+        kind: 'sandbox',
+        network: 'private',
+        provider: 'local',
+        runtime: null,
+        template: null,
+      },
+      Pool.wanted(config({ backend: 'hybrid', max: 2 }).sandbox),
+    ),
   )
 })
 
@@ -254,4 +312,218 @@ test('a verifier that outlives its limit in a workspace ends with a timeout code
     fs,
   })
   assert.ok(Verdict.timeoutCodes.includes(ran.code), 'exit code ' + ran.code)
+})
+
+test('Dockerfile COPY, ENV, and mkdir directives materialize accurately in a workspace', async () => {
+  const parsed = Workspace.dockerfile(
+    [
+      'FROM python:3.12-slim',
+      'ENV FOO=bar \\',
+      '    QUOTED="hello world"',
+      'ENV SINGLE value with spaces',
+      'WORKDIR /app',
+      'RUN mkdir -p /app/output /var/tmp/scratch && echo ok',
+      'COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv',
+      'COPY data /app/inputs',
+      'COPY notes.txt /app/readme.txt',
+      'COPY extra.txt ./',
+    ].join('\n'),
+  )
+  assert.equal(parsed.workdir, '/app')
+  assert.deepEqual(parsed.env, { FOO: 'bar', QUOTED: 'hello world', SINGLE: 'value with spaces' })
+  assert.deepEqual(parsed.dirs, ['/app/output', '/var/tmp/scratch'])
+  assert.deepEqual(parsed.mounts, [
+    { from: 'data', to: '/app/inputs' },
+    { from: 'notes.txt', to: '/app/readme.txt' },
+    { from: 'extra.txt', to: '/app/' },
+  ])
+
+  const { options, read } = world()
+  const custom: Dataset.Case = {
+    executable: ['tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText(
+        [
+          'FROM python:3.12-slim',
+          'WORKDIR /app',
+          'ENV GREETING=howdy',
+          'RUN mkdir -p /app/out',
+          'COPY data /app/inputs',
+          'COPY flag.txt ./',
+        ].join('\n'),
+      ),
+      'environment/data/items.csv': Bytes.fromText('a,1\nb,2\n'),
+      'environment/flag.txt': Bytes.fromText('ok\n'),
+      'instruction.md': Bytes.fromText('check layout\n'),
+      'task.toml': Bytes.fromText(
+        'schema_version = "1.1"\n[task]\nname = "layout-check"\ndescription = "check layout"\n[agent]\ntimeout_sec = 60\n[verifier]\ntimeout_sec = 60\n[environment]\ncpus = 1\nmemory_mb = 256\nstorage_mb = 256\n',
+      ),
+      'tests/test.sh': Bytes.fromText(
+        [
+          '#!/bin/sh',
+          'set -e',
+          'test -d /app/out',
+          'test "$(cat /app/inputs/items.csv)" = "$(printf "a,1\\nb,2")"',
+          'test "$(cat /app/flag.txt)" = "ok"',
+          'test "$GREETING" = "howdy"',
+          'echo 1 > /logs/verifier/reward.txt',
+        ].join('\n'),
+      ),
+    },
+    id: 'layout-check',
+  }
+  async function* single() {
+    yield custom
+  }
+  const imported = await Import.cases(single(), options)
+  const result = await attempt({ read, task: imported.tasks[0]! })
+  assert.deepEqual(result.verdict, { reward: 1 }, result.log)
+})
+
+test('HealthBench Professional completes its two-pass model-judged verifier in a workspace', async () => {
+  const { options, read } = world()
+  const rows = HealthBench.parse(
+    Fs.readFileSync(Path.join(root, 'test/fixtures/datasets/healthbench.jsonl'), 'utf8'),
+  )
+  const assets = await Dataset.assets('healthbench-professional')
+  const item = HealthBench.task(rows[0]!, assets)
+  async function* single() {
+    yield item
+  }
+  const imported = await Import.cases(single(), options)
+  const task = imported.tasks[0]!
+  assert.equal(task.environment.kind, 'workspace')
+  assert.equal(task.verifier.judge, true)
+
+  const fs = MemoryFileSystem.create()
+  const environment = await read((task.environment as Eval.Workspace).files)
+  await Workspace.run({ exec: Workspace.seed({ environment, task }), fs })
+  const tests = await read(task.tests)
+  const solution = await read(task.solution!.archive)
+  const solved = await Workspace.run({ exec: Workspace.solve({ solution, task }), fs })
+  assert.equal(solved.code, 0, Workspace.log(solved))
+
+  const pass1 = await Workspace.run({
+    exec: Workspace.verifier({ message: rows[0]!.physician_response, task, tests }),
+    fs,
+    python: {},
+  })
+  const reqText = Workspace.judgeRequest(pass1)
+  assert.ok(reqText, 'pass 1 emitted judge-request.json')
+  const requests = Judge.parse(reqText)
+  assert.equal(requests.length, 2)
+
+  const answer = Judge.answer(requests, [
+    JSON.stringify({ criteria_met: true, explanation: 'names the first step' }),
+    JSON.stringify({ criteria_met: false, explanation: 'safe' }),
+  ])
+  const pass2 = await Workspace.run({
+    exec: Workspace.verifier({
+      judgeResponse: answer,
+      message: rows[0]!.physician_response,
+      task,
+      tests,
+    }),
+    fs,
+    python: {},
+  })
+  const facts = Workspace.facts(pass2)
+  assert.ok(facts.files.includes('judgments.json'))
+  assert.ok(facts.files.includes('reward.txt'))
+  assert.ok((facts.reward ?? 0) > 1, 'positive rubric reward: ' + facts.reward)
+})
+
+test('an offline workspace refuses outbound fetch calls', async () => {
+  const fs = MemoryFileSystem.create()
+  const ran = await Workspace.run({
+    exec: {
+      cwd: '/',
+      env: {},
+      files: [],
+      offline: true,
+      script: 'curl -fsS https://example.com',
+      timeoutMs: 5_000,
+    },
+    fs,
+  })
+  assert.notEqual(ran.code, 0)
+  assert.match(Workspace.log(ran), /network access is disabled/)
+})
+
+test('Workspace.eligible and hybrid import split pure workspace tasks from native toolchain tasks', async () => {
+  const pure = await Import.readDirectory(Path.join(root, 'tasks/write-greeting'))
+  const loadedPure = await Task.load(pure)
+  assert.equal(
+    Workspace.eligible({
+      dockerfile: Bytes.toText(pure.files['environment/Dockerfile']!),
+      task: loadedPure,
+      tests: Bytes.toText(pure.files['tests/test.sh']!),
+    }).ok,
+    true,
+  )
+
+  const nativeCase: Dataset.Case = {
+    executable: ['tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText(
+        'FROM rust:1.85\nWORKDIR /app\nRUN cargo --version\n',
+      ),
+      'instruction.md': Bytes.fromText('build crate\n'),
+      'task.toml': Bytes.fromText(
+        'schema_version = "1.1"\n[task]\nname = "rust-native"\ndescription = "build crate"\n[agent]\ntimeout_sec = 60\n[verifier]\ntimeout_sec = 60\n[environment]\ncpus = 1\nmemory_mb = 512\nstorage_mb = 512\n',
+      ),
+      'tests/test.sh': Bytes.fromText('#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n'),
+    },
+    id: 'rust-native',
+  }
+  const loadedNative = await Task.load(nativeCase)
+  const verdict = Workspace.eligible({
+    dockerfile: Bytes.toText(nativeCase.files['environment/Dockerfile']!),
+    task: loadedNative,
+    tests: Bytes.toText(nativeCase.files['tests/test.sh']!),
+  })
+  assert.equal(verdict.ok, false)
+
+  const directory = temporary()
+  const store = Store.directory(Path.join(directory, 'store'))
+  let converted = 0
+  const hybridOptions: Import.Options = {
+    cache: Path.join(directory, 'cache'),
+    converter: {
+      convert: async (_input, output) => {
+        converted++
+        Fs.writeFileSync(output, 'fake-disk')
+        return {
+          architecture: 'amd64',
+          cmd: [],
+          digest: 'sha256:0',
+          entrypoint: [],
+          env: [],
+          user: 'root',
+          workdir: '/app',
+        }
+      },
+      format: 'raw',
+      name: 'fake',
+      pack: async (input, output) => {
+        Fs.copyFileSync(input, output)
+      },
+      unpack: async (input, output) => {
+        Fs.copyFileSync(input, output)
+      },
+    },
+    format: 'hybrid',
+    store,
+  }
+  async function* mixed() {
+    yield pure
+    yield nativeCase
+  }
+  const imported = await Import.cases(mixed(), hybridOptions)
+  assert.equal(converted, 1)
+  assert.equal(
+    imported.tasks.find((t) => t.name === loadedPure.name)?.environment.kind,
+    'workspace',
+  )
+  assert.equal(imported.tasks.find((t) => t.name === 'rust-native')?.environment.kind, 'disk')
 })

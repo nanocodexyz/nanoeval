@@ -11,7 +11,7 @@ import * as Tar from '../src/Tar.ts'
 import * as Task from '../src/Task.ts'
 import * as Workspace from '../src/Workspace.ts'
 
-export type Format = Eval.Environment['kind']
+export type Format = Eval.Environment['kind'] | 'hybrid'
 
 export type Timing = {
   adapterMs: number
@@ -190,11 +190,26 @@ export async function normalize(
   const separate = task.verifier.separate
   let own: Eval.Disk | undefined
   let compose: Eval.Task['compose']
-  if (task.compose && options.format !== 'disk')
+  const dockerfileText =
+    item.files['environment/Dockerfile'] && Bytes.toText(item.files['environment/Dockerfile'])
+  const testText = item.files['tests/test.sh'] && Bytes.toText(item.files['tests/test.sh'])
+  const chosen: Eval.Environment['kind'] =
+    options.format === 'hybrid'
+      ? Workspace.eligible({
+          ...(dockerfileText === undefined ? {} : { dockerfile: dockerfileText }),
+          task,
+          ...(testText === undefined ? {} : { tests: testText }),
+        }).ok
+        ? 'workspace'
+        : 'disk'
+      : options.format
+  if (task.compose && chosen !== 'disk')
     throw new Task.UnsupportedError(
-      'a task with Compose services runs on ns slots, and --backend dir keeps no disks',
+      'a task with Compose services runs on ns slots, and --backend ' +
+        options.format +
+        ' keeps no disks',
     )
-  if (options.format === 'disk') {
+  if (chosen === 'disk') {
     const converted = await convert(
       item,
       {
@@ -240,12 +255,15 @@ export async function normalize(
       }
       compose = { main: task.compose.main, services }
     }
-  } else if (options.format === 'workspace') {
-    const dockerfile = item.files['environment/Dockerfile']
+  } else if (chosen === 'workspace') {
+    const layout = Workspace.dockerfile(dockerfileText)
     environment = {
+      ...(layout.dirs.length ? { dirs: layout.dirs } : {}),
+      ...(Object.keys(layout.env).length ? { env: layout.env } : {}),
       files: await upload(archive(item, 'environment', ['environment/Dockerfile'])),
       kind: 'workspace',
-      workdir: Workspace.workdir(dockerfile && Bytes.toText(dockerfile)),
+      ...(layout.mounts.length ? { mounts: layout.mounts } : {}),
+      workdir: layout.workdir,
     }
   } else {
     environment = {

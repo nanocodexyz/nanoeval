@@ -275,6 +275,8 @@ function room(runner: RunnerRow): boolean {
 
 export class Run extends DurableObject<Env> {
   private attended = false
+  private readonly blobCache = new Map<string, Uint8Array>()
+  private blobCacheBytes = 0
   private budget: Budget.Budget | undefined
   private readonly creating = new Set<number>()
   private readonly cursors = new Map<string, number>()
@@ -431,6 +433,8 @@ export class Run extends DurableObject<Env> {
           const webBlocklist = this.config().webBlocklist
           return json({ ...this.agentOf(row), ...(webBlocklist ? { webBlocklist } : {}) })
         }
+        if (parts[2] === 'network')
+          return json({ allowInternet: this.task(row.task).network.allowInternet })
         if (parts[2] === 'artifacts' && parts[3]) {
           const name = decodeURIComponent(parts[3])
           const body = this.artifact(row.id, name) ?? (await this.live(row, name))
@@ -1315,12 +1319,11 @@ export class Run extends DurableObject<Env> {
   }
 
   private opened(): Fleet.Opened[] {
-    const config = this.config()
     const runners = new Map(this.runners().map((runner) => [runner.id, runner]))
     return this.sandboxes().map((sandbox) => {
       const runner = sandbox.runner === null ? undefined : runners.get(sandbox.runner)
       return {
-        backend: runner?.backend ?? config.sandbox.backend,
+        backend: runner?.backend ?? this.sandboxBackend(),
         capable: sandbox.capabilities !== null,
         inFlight: sandbox.state === 'creating' || sandbox.state === 'starting',
         refused:
@@ -1362,7 +1365,7 @@ export class Run extends DurableObject<Env> {
       'the ' +
       template +
       ' template is not opened again for the ' +
-      (this.config().sandbox.opened?.backend ?? this.config().sandbox.backend) +
+      (this.config().sandbox.opened?.backend ?? this.sandboxBackend()) +
       ' backend, as its runner there was refused: ' +
       error.replace(/\s+/g, ' ').trim().slice(0, 300)
     )
@@ -1787,7 +1790,7 @@ export class Run extends DurableObject<Env> {
     if (name === modelRequests) return this.requestLog(row.id)
     try {
       return this.projected(row, {
-        events: await Harness.events(this.sessions(), row.session!, requestId),
+        events: await Harness.events(this.sessions(row), row.session!, requestId),
         session: row.session!,
       })[name]
     } catch (error) {
@@ -2066,7 +2069,7 @@ export class Run extends DurableObject<Env> {
         await this.lose(row, 'expired')
       }
       if (this.meta()!.cancelled) await this.cancelAll()
-      if (this.workspaced()) await this.dispatch()
+      if (this.hasWorkspaces()) await this.dispatch()
       await this.watch()
       if (provider) await this.advanceSandboxes(provider)
       if (!this.meta()!.cancelled) await this.enforce()
@@ -2109,8 +2112,21 @@ export class Run extends DurableObject<Env> {
     return this.config().sandbox.backend === 'workspace'
   }
 
-  private sessions(): Env {
-    if (!this.workspaced()) return this.env
+  private hasWorkspaces(): boolean {
+    return this.workspaced() || this.config().sandbox.backend === 'hybrid'
+  }
+
+  private isWorkspace(row: Pick<Ledger.Attempt, 'task'>): boolean {
+    return this.task(row.task).environment.kind === 'workspace'
+  }
+
+  private sandboxBackend(): Config.Backend {
+    const backend = this.config().sandbox.backend
+    return backend === 'hybrid' ? 'auto' : backend
+  }
+
+  private sessions(row?: Pick<Ledger.Attempt, 'task'>): Env {
+    if (row ? !this.isWorkspace(row) : !this.workspaced()) return this.env
     this.workspaceEnv ??= Harness.workspace(this.env)
     return this.workspaceEnv
   }
@@ -2125,9 +2141,9 @@ export class Run extends DurableObject<Env> {
         Ledger.update(this.sql, row.id, { lease_until: now + leaseMs })
     if (!meta.cancelled && !(await this.overBudget()) && !this.held()) {
       const pace = this.feeding(now)
-      const active = this.rows().filter((row) => Ledger.active(row)).length
+      const active = this.rows().filter((row) => Ledger.active(row) && this.isWorkspace(row)).length
       const claimed = Ledger.claim(this.sql, {
-        accepts: (row) => pace.feeds(row),
+        accepts: (row) => this.isWorkspace(row) && pace.feeds(row),
         cpusOf: () => 0,
         leaseMs,
         memoryOf: () => 0,
@@ -2151,8 +2167,12 @@ export class Run extends DurableObject<Env> {
         })
     }
     for (const row of this.rows())
-      if (['attach', 'claimed', 'run'].includes(row.phase) && !this.driving.has(row.id)) {
-        const flight = this.drive(row).finally(() => this.driving.delete(row.id))
+      if (
+        this.isWorkspace(row) &&
+        ['attach', 'claimed', 'judge', 'run', 'verify'].includes(row.phase) &&
+        !this.driving.has(row.id)
+      ) {
+        const flight = this.drive(row)
         this.driving.set(row.id, flight)
         this.ctx.waitUntil(flight)
       }
@@ -2173,58 +2193,166 @@ export class Run extends DurableObject<Env> {
       }).catch((failed: unknown) => {
         if (!(failed instanceof Refusal)) throw failed
       })
+    } finally {
+      this.driving.delete(row.id)
+      if (
+        (this.driving.size === 0 && this.rows().every((entry) => entry.phase === 'done')) ||
+        this.rows().some((entry) => entry.phase === 'unclaimed' && this.isWorkspace(entry))
+      )
+        this.ctx.waitUntil(this.tick())
+    }
+  }
+
+  private async waitJudge(row: Ledger.Attempt): Promise<Protocol.Judgement> {
+    const waitMs = Math.min(Number(this.env.HOLD_MS), 5_000)
+    const done = new Set<string>()
+    for (;;) {
+      const current = this.mine(row)
+      const judgement = await this.judge(current, {})
+      if (judgement.state !== 'waiting') return judgement
+      const sessions = this.judgeSessions(current).filter((name) => !done.has(name))
+      if (!sessions.length) {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        continue
+      }
+      const key = 'row:' + current.id + ':judge'
+      const released = this.holds.wait(key, waitMs).then(() => undefined)
+      try {
+        await Promise.any(
+          sessions.map(async (name) => {
+            const seen = await Harness.watch(this.env, name, {
+              after: this.cursors.get(name) ?? 0,
+              released,
+              requestId: judgeRequestId,
+              types: ['result'],
+              waitMs,
+            })
+            this.cursors.set(name, seen.cursor)
+            if (seen.type) done.add(name)
+          }),
+        )
+      } catch (error) {
+        if (error instanceof AggregateError) {
+          const fatal = error.errors.find((one) => !(one instanceof Harness.RequestError))
+          if (fatal) throw fatal
+        } else if (!(error instanceof Harness.RequestError)) throw error
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      } finally {
+        this.holds.release((held) => held === key)
+      }
     }
   }
 
   private async advance(claimed: Ledger.Attempt): Promise<void> {
     const task = this.task(claimed.task)
     const name = claimed.session!
-    const env = this.sessions()
+    const env = this.sessions(claimed)
     const oracle = Config.harness(this.agentOf(claimed)) === 'oracle'
     if (task.environment.kind !== 'workspace')
       throw new Refusal(409, task.name + ' has a ' + task.environment.kind + ' environment')
     if (claimed.phase === 'claimed') {
       const environment = await this.blob(task.environment.files)
-      await Harness.exec(env, { exec: Workspace.seed({ environment, task }), name })
+      const seeded = Workspace.seed({ environment, task })
+      if (
+        seeded.files.length > 0 ||
+        (task.environment.dirs?.length ?? 0) > 0 ||
+        Object.keys(seeded.env).length > 0
+      )
+        await Harness.exec(env, { exec: seeded, name })
     }
     let row = this.mine(claimed)
-    if (row.phase !== 'run') {
+    if (row.phase === 'claimed' || row.phase === 'attach') {
       const instruction = Bytes.toText(await this.blob(task.instruction))
       await this.agent(row, oracle ? {} : { instruction })
       row = this.mine(row)
     }
     let said = ''
-    if (oracle) {
-      const solution = await this.blob(task.solution!.archive)
-      const solved = await Harness.exec(env, { exec: Workspace.solve({ solution, task }), name })
-      this.keep(
-        row,
-        'agent/oracle.txt',
-        Workspace.log(solved) + '\nsolve.sh exited with ' + solved.code + '\n',
-      )
+    if (row.phase === 'run') {
+      if (oracle) {
+        const solution = await this.blob(task.solution!.archive)
+        const solved = await Harness.exec(env, { exec: Workspace.solve({ solution, task }), name })
+        this.keep(
+          row,
+          'agent/oracle.txt',
+          Workspace.log(solved) + '\nsolve.sh exited with ' + solved.code + '\n',
+        )
+        said = Bytes.toText(
+          Tar.unpack(solution).find((entry) => entry.path === Task.finalMessagePath)?.data ??
+            new Uint8Array(),
+        )
+        this.verify(this.mine(row), { solve: { code: solved.code } })
+      } else {
+        const hold = Number(this.env.HOLD_MS)
+        for (;;) {
+          const state = await this.agent(this.mine(row), { waitMs: hold })
+          if (state.state === 'completed') said = state.message
+          if (state.state === 'completed' || state.state === 'timeout') break
+          if (state.state === 'failed') {
+            await this.finish(this.mine(row), { failure: { kind: 'agent', message: state.error } })
+            return
+          }
+        }
+        this.verify(this.mine(row), {})
+      }
+    } else if (oracle && task.solution) {
+      const solution = await this.blob(task.solution.archive)
       said = Bytes.toText(
         Tar.unpack(solution).find((entry) => entry.path === Task.finalMessagePath)?.data ??
           new Uint8Array(),
       )
-      this.verify(this.mine(row), { solve: { code: solved.code } })
-    } else {
-      for (;;) {
-        const state = await this.agent(this.mine(row), {})
-        if (state.state === 'completed') said = state.message
-        if (state.state === 'completed' || state.state === 'timeout') break
-        if (state.state === 'failed') {
-          await this.finish(this.mine(row), { failure: { kind: 'agent', message: state.error } })
-          return
-        }
-        await new Promise((resolve) => setTimeout(resolve, Number(this.env.TICK_MS)))
-      }
-      this.verify(this.mine(row), {})
+    } else if (!oracle && task.verifier.finalMessage) {
+      const report = await Harness.turn(env, name, requestId).catch(() => undefined)
+      said = report?.ok?.message ?? ''
     }
     const tests = await this.blob(task.tests)
-    const ran = await Harness.exec(env, {
-      exec: Workspace.verifier({ message: said, task, tests }),
-      name,
-    })
+    const config = this.config()
+    let answered = this.textArtifact(row.id, judgeResponse)
+    let ran: Workspace.Ran | undefined
+    if (this.mine(row).phase === 'verify' && answered === undefined) {
+      ran = await Harness.exec(env, {
+        exec: Workspace.verifier({ message: said, task, tests }),
+        name,
+      })
+      const ask = task.verifier.judge && config.judge ? Workspace.judgeRequest(ran) : undefined
+      if (ask !== undefined) {
+        const first = await this.judge(this.mine(row), { request: ask })
+        if (first.state === 'answered') answered = first.response
+        else if (first.state === 'invalid' || first.state === 'failed') {
+          await this.finish(this.mine(row), {
+            failure: { kind: 'environment', message: first.error },
+          })
+          return
+        }
+      }
+    }
+    if (this.mine(row).phase === 'judge') {
+      const judgement = await this.waitJudge(row)
+      if (judgement.state === 'answered') answered = judgement.response
+      else if (judgement.state === 'timeout') {
+        await this.finish(this.mine(row), {
+          failure: {
+            kind: 'verifier_timeout',
+            message: 'the judge did not finish within ' + task.verifier.timeoutSec + ' s',
+          },
+        })
+        return
+      } else if (judgement.state === 'invalid' || judgement.state === 'failed') {
+        await this.finish(this.mine(row), {
+          failure: { kind: 'environment', message: judgement.error },
+        })
+        return
+      }
+    }
+    if (answered !== undefined || ran === undefined)
+      ran = await Harness.exec(env, {
+        exec: Workspace.verifier({
+          ...(answered === undefined ? {} : { judgeResponse: answered }),
+          message: said,
+          task,
+          tests,
+        }),
+        name,
+      })
     const current = this.mine(row)
     for (const [file, data] of ran.collected)
       this.keep(current, 'verifier/' + file, Bytes.fromBase64(data))
@@ -2233,6 +2361,8 @@ export class Run extends DurableObject<Env> {
   }
 
   private async blob(blob: Eval.Blob): Promise<Uint8Array> {
+    const cached = this.blobCache.get(blob.digest)
+    if (cached) return cached
     const response = await Blobs.serve(
       new Request('https://blobs.internal/' + blob.digest),
       this.env,
@@ -2245,6 +2375,13 @@ export class Run extends DurableObject<Env> {
     const bytes = new Uint8Array(await response.arrayBuffer())
     if ((await Bytes.sha256(bytes)) !== blob.digest)
       throw new Error('the blob ' + blob.digest + ' does not match its digest')
+    if (
+      bytes.byteLength <= 2 * 1024 * 1024 &&
+      this.blobCacheBytes + bytes.byteLength <= 32 * 1024 * 1024
+    ) {
+      this.blobCache.set(blob.digest, bytes)
+      this.blobCacheBytes += bytes.byteLength
+    }
     return bytes
   }
 
@@ -2465,8 +2602,8 @@ export class Run extends DurableObject<Env> {
     ])
   }
 
-  private halt(session: string): Promise<void> {
-    return this.within(Harness.cancel(this.sessions(), session, requestId))
+  private halt(session: string, env = this.sessions()): Promise<void> {
+    return this.within(Harness.cancel(env, session, requestId))
   }
 
   private remove(session: string, env = this.sessions()): Promise<void> {
@@ -2543,10 +2680,10 @@ export class Run extends DurableObject<Env> {
     }
     for (const name of [...branches, ...verifiers]) this.cursors.delete(name)
     if (submitted && row.phase === 'run')
-      for (const name of [...branches, ...verifiers]) await this.halt(name)
+      for (const name of [...branches, ...verifiers]) await this.halt(name, this.sessions(row))
     if (submitted && row.claim) {
       const usage = await Promise.all(
-        branches.map((name) => Harness.events(this.sessions(), name, requestId)),
+        branches.map((name) => Harness.events(this.sessions(row), name, requestId)),
       ).then(
         (all) => {
           const requested = Timeline.modelRequest(all[0]!)
@@ -2561,7 +2698,7 @@ export class Run extends DurableObject<Env> {
     }
     for (const name of judges) await this.remove(name, this.env)
     if (row.phase !== 'claimed' && !installed)
-      for (const name of [...branches, ...verifiers]) await this.remove(name)
+      for (const name of [...branches, ...verifiers]) await this.remove(name, this.sessions(row))
     if (requeued === 'requeued') return
     const current = Ledger.get(this.sql, row.id)
     if (current && current.phase !== 'done')
@@ -2592,7 +2729,7 @@ export class Run extends DurableObject<Env> {
         if (row.phase === 'done') break
         if (row.session && row.phase === 'run' && this.submitted(row))
           for (const name of [...this.branchSessions(row), ...this.verifierSessions(row)])
-            await this.halt(name)
+            await this.halt(name, this.sessions(row))
         const ended = await this.complete(row, {
           ending: 'cancelled',
           failure: { at: Date.now(), kind: 'cancelled', message: 'the run was cancelled' },
@@ -2796,7 +2933,7 @@ export class Run extends DurableObject<Env> {
     const opened = record.sandbox === null ? undefined : config.sandbox.opened
     return {
       ...(ahead.length ? { ahead } : {}),
-      backend: record.backend ?? config.sandbox.backend,
+      backend: record.backend ?? this.sandboxBackend(),
       disks: opened ? Config.disks(config.sandbox.provider) : config.sandbox.disks,
       ...(life ? { endsAt: life.endsAt } : {}),
       ...(config.sandbox.freeDiskMb === undefined ? {} : { freeDiskMb: config.sandbox.freeDiskMb }),
@@ -2836,7 +2973,7 @@ export class Run extends DurableObject<Env> {
     const chosen = record?.capabilities
       ? (JSON.parse(record.capabilities) as Sandbox.Capabilities).backend
       : undefined
-    return chosen && chosen !== 'none' ? chosen : this.config().sandbox.backend
+    return chosen && chosen !== 'none' ? chosen : this.sandboxBackend()
   }
 
   private address(runner: number | null): string {
@@ -3124,7 +3261,7 @@ export class Run extends DurableObject<Env> {
               noticeSec: config.limits.leaseSec,
               paidUntil: created.paidUntil ?? null,
               run: meta.id,
-              spec: { ...Members.wanted(config.sandbox), backend: config.sandbox.backend },
+              spec: { ...Members.wanted(config.sandbox), backend: this.sandboxBackend() },
               usd: config.sandbox.warm.usd,
             },
             location: meta.location,
@@ -3196,7 +3333,9 @@ export class Run extends DurableObject<Env> {
     if (!this.rows().some((row) => row.phase === 'unclaimed')) return this.unmark()
     if (await this.overBudget()) return
     await this.strand()
-    const unclaimed = this.rows().filter((row) => row.phase === 'unclaimed')
+    const unclaimed = this.rows().filter(
+      (row) => row.phase === 'unclaimed' && !this.isWorkspace(row),
+    )
     if (!unclaimed.length || config.sandbox.freeDiskMb === undefined) return
 
     const reports = this.runners()
@@ -3389,7 +3528,7 @@ export class Run extends DurableObject<Env> {
         ),
       )
     const opened = this.opened()
-    const backend = config.sandbox.opened?.backend ?? config.sandbox.backend
+    const backend = config.sandbox.opened?.backend ?? this.sandboxBackend()
     const template = this.templateOf({ template: null })
     const refusal =
       config.sandbox.provider === 'local' ? undefined : Fleet.refused(opened, backend).get(template)
@@ -3481,7 +3620,7 @@ export class Run extends DurableObject<Env> {
   ): Promise<void> {
     const config = this.config()
     const opened = this.opened()
-    const backend = config.sandbox.opened?.backend ?? config.sandbox.backend
+    const backend = config.sandbox.opened?.backend ?? this.sandboxBackend()
     const refused = Fleet.refused(opened, backend)
     const shapes = this.shapes().filter((shape) => !refused.has(shape.template))
     const { kept, outlived } = Fleet.lasting(this.needs(input.rows), this.reachSec())
@@ -3498,7 +3637,7 @@ export class Run extends DurableObject<Env> {
       !input.ready.some((runner) => runner.sandbox === null && room(runner))
     )
       await this.adopt(true, {
-        backend: config.sandbox.backend,
+        backend: this.sandboxBackend(),
         kind: 'machine',
         network: config.sandbox.network,
         provider: null,
@@ -3567,7 +3706,8 @@ export class Run extends DurableObject<Env> {
   }
 
   private wanting(): boolean {
-    if (!this.rows().some((row) => row.phase === 'unclaimed')) return false
+    if (!this.rows().some((row) => row.phase === 'unclaimed' && !this.isWorkspace(row)))
+      return false
     return !this.runners().some((runner) => runner.state === 'ready' && room(runner))
   }
 
@@ -3959,7 +4099,7 @@ export class Run extends DurableObject<Env> {
     }
     if (body.error) refuse(body.error)
     const capabilities = body.capabilities
-    const backend = runner.backend ?? config.sandbox.backend
+    const backend = runner.backend ?? this.sandboxBackend()
     if (backend === 'krun' && !capabilities.krun)
       refuse('the sandbox cannot start libkrun microVMs for the krun backend')
     if (config.agents.some((agent) => agent.branches) && !capabilities.fork)
@@ -4146,7 +4286,8 @@ export class Run extends DurableObject<Env> {
     const covers = this.covered(record, now)
     const pace = this.feeding(now)
     const claimed = Ledger.claim(this.sql, {
-      accepts: (row) => fits(row.task) && pace.feeds(row) && covers(row.task),
+      accepts: (row) =>
+        !this.isWorkspace(row) && fits(row.task) && pace.feeds(row) && covers(row.task),
       cpusOf: (task) => Math.ceil(Eval.peak(this.task(task)).cpus),
       ...(body.offer.disk ? { diskOf } : {}),
       leaseMs: config.limits.leaseSec * 1000,
@@ -4287,7 +4428,7 @@ export class Run extends DurableObject<Env> {
       probed.add(branch)
       this.keep(row, Picker.probes, JSON.stringify([...probed].sort()) + '\n')
     }
-    const token = await Harness.token(this.sessions(), session)
+    const token = await Harness.token(this.sessions(row), session)
     return {
       name: Protocol.handName,
       token,
@@ -4310,7 +4451,7 @@ export class Run extends DurableObject<Env> {
     if (deadline && !Cascade.on(agent)) this.warmed.set(session, { at: Date.now(), deadline })
     this.ctx.waitUntil(
       Harness.warm(
-        this.sessions(),
+        this.sessions(row),
         session,
         this.turnOf(row, { branch, deadline, prompt: '', requestId: '' }),
       ).catch(() => {}),
@@ -4375,7 +4516,7 @@ export class Run extends DurableObject<Env> {
     const name = this.branchSessions(row)[Cascade.fixBranch]
     if (!name) return false
     try {
-      return Atif.usage(await Harness.events(this.sessions(), name, requestId)).toolCalls > 0
+      return Atif.usage(await Harness.events(this.sessions(row), name, requestId)).toolCalls > 0
     } catch (error) {
       if (!(error instanceof Harness.LostError)) throw error
       return false
@@ -4401,7 +4542,7 @@ export class Run extends DurableObject<Env> {
       let hiddenReads: string[] = []
       if (report)
         try {
-          const events = await Harness.events(this.sessions(), name, Picker.requestId)
+          const events = await Harness.events(this.sessions(row), name, Picker.requestId)
           usage = Atif.usage(events)
           hiddenReads = Picker.hiddenReads(events, { requestId: Picker.requestId })
         } catch (failure) {
@@ -4424,13 +4565,13 @@ export class Run extends DurableObject<Env> {
     }
     let report: Harness.Report | undefined
     try {
-      report = await Harness.turn(this.sessions(), name, Picker.requestId)
+      report = await Harness.turn(this.sessions(row), name, Picker.requestId)
     } catch (error) {
       if (!(error instanceof Harness.LostError)) throw error
     }
     if (!report) {
       if (input.late) return settle(undefined, 'the verifier did not start before its deadline')
-      if (!(await Harness.hands(this.sessions(), name)).includes(Protocol.handName)) {
+      if (!(await Harness.hands(this.sessions(row), name)).includes(Protocol.handName)) {
         if (this.probed(row).includes(input.index))
           return { waiting: { requestId: Picker.requestId, session: name } }
         return { probe: true }
@@ -4439,7 +4580,7 @@ export class Run extends DurableObject<Env> {
       if (instruction === undefined)
         throw new Refusal(409, 'the attempt kept no instruction for its verifier')
       const events = await Harness.events(
-        this.sessions(),
+        this.sessions(row),
         Branch.session(row.session!, input.index),
         requestId,
       )
@@ -4456,7 +4597,7 @@ export class Run extends DurableObject<Env> {
     if (report.status === 'failed' || report.status === 'cancelled')
       return settle(report, report.error ?? 'the verifier turn ended as ' + report.status)
     if (input.late) {
-      await Harness.cancel(this.sessions(), name, Picker.requestId)
+      await Harness.cancel(this.sessions(row), name, Picker.requestId)
       return settle(report, 'the verifier did not finish before its deadline')
     }
     return { waiting: { requestId: Picker.requestId, session: name } }
@@ -4487,7 +4628,7 @@ export class Run extends DurableObject<Env> {
     }
     this.mine(row)
     try {
-      const report = await Harness.submit(this.sessions(), input.session, turn)
+      const report = await Harness.submit(this.sessions(row), input.session, turn)
       this.keep(
         row,
         Turn.record,
@@ -4505,11 +4646,14 @@ export class Run extends DurableObject<Env> {
     return recorded === undefined ? undefined : (JSON.parse(recorded) as Branch.Fork)
   }
 
-  private async evidenceOf(name: string): Promise<Branch.Evidence | undefined> {
+  private async evidenceOf(
+    row: Ledger.Attempt,
+    name: string,
+  ): Promise<Branch.Evidence | undefined> {
     if (!this.evidenced.has(name))
       this.evidenced.set(
         name,
-        Branch.evidence(await Harness.events(this.sessions(), name, Branch.checkRequestId), {
+        Branch.evidence(await Harness.events(this.sessions(row), name, Branch.checkRequestId), {
           requestId: Branch.checkRequestId,
         }) ?? null,
       )
@@ -4543,7 +4687,7 @@ export class Run extends DurableObject<Env> {
   ): Promise<boolean> {
     const until = Date.now() + input.waitMs
     for (;;) {
-      if ((await Harness.hands(this.sessions(), input.session)).includes(Protocol.handName))
+      if ((await Harness.hands(this.sessions(row), input.session)).includes(Protocol.handName))
         return true
       const left = until - Date.now()
       if (left <= 0) return false
@@ -4566,7 +4710,7 @@ export class Run extends DurableObject<Env> {
     const session = row.session!
     if (row.phase === 'attach') {
       if (
-        !this.workspaced() &&
+        !this.isWorkspace(row) &&
         harness !== 'installed' &&
         (harness !== 'session' || this.branchSessions(row).length > 1)
       )
@@ -4641,7 +4785,10 @@ export class Run extends DurableObject<Env> {
         return { state: 'timeout' }
       if (earlier?.message.startsWith(Retry.refusedPrefix))
         return { error: earlier.message, state: 'failed' }
-      const report = await this.kept(current, Harness.turn(this.sessions(), session, requestId))
+      const report = await this.kept(
+        current,
+        Harness.turn(this.sessions(current), session, requestId),
+      )
       this.mine(current)
       if (report.status === 'completed')
         return { message: report.ok?.message ?? '', state: 'completed' }
@@ -4652,7 +4799,7 @@ export class Run extends DurableObject<Env> {
       if (refused) {
         this.amend(row, { failure: JSON.stringify(refused) })
         Timeline.add(this.sql, { at: now, attempt: row.id, name: 'attempt.refused' })
-        await Harness.cancel(this.sessions(), session, requestId)
+        await Harness.cancel(this.sessions(current), session, requestId)
         return { error: refused.message, state: 'failed' }
       }
       const unstarted = Retry.unstarted({
@@ -4665,7 +4812,7 @@ export class Run extends DurableObject<Env> {
       if (unstarted !== undefined && current.phase === 'run')
         return this.forgotten(current, { cause: 'never started its turn', said: unstarted })
       if (now > current.deadline_at!) {
-        await Harness.cancel(this.sessions(), session, requestId)
+        await Harness.cancel(this.sessions(current), session, requestId)
         this.amend(row, {
           failure: JSON.stringify(
             (report.status === 'queued'
@@ -4695,7 +4842,7 @@ export class Run extends DurableObject<Env> {
     const key = 'row:' + row.id + ':agent'
     const released = this.holds.wait(key, waitMs).then(() => undefined)
     try {
-      const seen = await Harness.watch(this.sessions(), session, {
+      const seen = await Harness.watch(this.sessions(row), session, {
         after: this.cursors.get(session) ?? 0,
         released,
         requestId,
@@ -4745,7 +4892,7 @@ export class Run extends DurableObject<Env> {
     })
     this.mine(row)
     try {
-      const report = await Harness.submit(this.sessions(), input.session, turn)
+      const report = await Harness.submit(this.sessions(row), input.session, turn)
       this.keep(
         row,
         Turn.record,
@@ -4785,7 +4932,7 @@ export class Run extends DurableObject<Env> {
       ...(agent.finishCheck ? { finishCheck: true } : {}),
       ...(agent.finishRetries === undefined ? {} : { finishRetries: agent.finishRetries }),
       ...(agent.foldFinish ? { foldFinish: true } : {}),
-      ...(this.workspaced() ? {} : { hand: Protocol.handName }),
+      ...(this.isWorkspace(row) ? {} : { hand: Protocol.handName }),
       ...(agent.lateFinishCheckMs === undefined
         ? {}
         : { lateFinishCheckMs: agent.lateFinishCheckMs }),
@@ -4868,7 +5015,7 @@ export class Run extends DurableObject<Env> {
       if (fork) {
         for (const name of this.branchSessions(current).slice(1)) {
           try {
-            await Harness.turn(this.sessions(), name, requestId)
+            await Harness.turn(this.sessions(current), name, requestId)
           } catch (error) {
             if (!(error instanceof Harness.LostError)) throw error
             unasked.add(name)
@@ -4912,7 +5059,10 @@ export class Run extends DurableObject<Env> {
           outcomes.push({ state: 'cancelled' })
           continue
         }
-        const report = await this.kept(current, Harness.turn(this.sessions(), name, requestId))
+        const report = await this.kept(
+          current,
+          Harness.turn(this.sessions(current), name, requestId),
+        )
         this.mine(current)
         const executorLate =
           executorAt !== undefined &&
@@ -4922,7 +5072,7 @@ export class Run extends DurableObject<Env> {
             : now > executorAt)
         if (executorLate && report.status !== 'completed') {
           if (report.status !== 'failed' && report.status !== 'cancelled')
-            await Harness.cancel(this.sessions(), name, requestId)
+            await Harness.cancel(this.sessions(current), name, requestId)
           outcomes.push({ state: 'timeout' })
           continue
         }
@@ -4936,7 +5086,7 @@ export class Run extends DurableObject<Env> {
         if (report.status !== 'completed') {
           if (report.status === 'queued') queued++
           if (late) {
-            await Harness.cancel(this.sessions(), name, requestId)
+            await Harness.cancel(this.sessions(current), name, requestId)
             outcomes.push({ state: 'timeout' })
             continue
           }
@@ -4952,7 +5102,7 @@ export class Run extends DurableObject<Env> {
         }
         let check: Harness.Report | undefined
         try {
-          check = await Harness.turn(this.sessions(), name, Branch.checkRequestId)
+          check = await Harness.turn(this.sessions(current), name, Branch.checkRequestId)
         } catch (error) {
           if (!(error instanceof Harness.LostError)) throw error
         }
@@ -4964,7 +5114,7 @@ export class Run extends DurableObject<Env> {
             session: name,
           })
         if (check?.status === 'completed') {
-          const evidence = lazy ? await this.evidenceOf(name) : undefined
+          const evidence = lazy ? await this.evidenceOf(current, name) : undefined
           outcomes.push({
             ...(evidence ? { evidence } : {}),
             message,
@@ -4980,7 +5130,7 @@ export class Run extends DurableObject<Env> {
           outcomes.push(undefined)
           continue
         }
-        if (open) await Harness.cancel(this.sessions(), name, Branch.checkRequestId)
+        if (open) await Harness.cancel(this.sessions(current), name, Branch.checkRequestId)
         outcomes.push({ message, state: 'completed', verdict: 'unknown' })
       }
       const verifications: (Picker.Verification | undefined)[] = []
@@ -5064,8 +5214,8 @@ export class Run extends DurableObject<Env> {
         if (chosen !== undefined)
           for (const [index, name] of this.branchSessions(current).entries())
             if (outcomes[index] === undefined) {
-              await Harness.cancel(this.sessions(), name, requestId)
-              await Harness.cancel(this.sessions(), name, Branch.checkRequestId)
+              await Harness.cancel(this.sessions(current), name, requestId)
+              await Harness.cancel(this.sessions(current), name, Branch.checkRequestId)
               outcomes[index] = { state: 'cancelled' }
             }
       }
@@ -5075,8 +5225,8 @@ export class Run extends DurableObject<Env> {
           this.amend(row, { failure: JSON.stringify(refused) })
           Timeline.add(this.sql, { at: now, attempt: row.id, name: 'attempt.refused' })
           for (const name of this.branchSessions(current)) {
-            await Harness.cancel(this.sessions(), name, requestId)
-            await Harness.cancel(this.sessions(), name, Branch.checkRequestId)
+            await Harness.cancel(this.sessions(current), name, requestId)
+            await Harness.cancel(this.sessions(current), name, Branch.checkRequestId)
           }
           return { agent: { error: refused.message, state: 'failed' } }
         }
@@ -5159,7 +5309,7 @@ export class Run extends DurableObject<Env> {
     const released = this.holds.wait(key, waitMs).then(() => undefined)
     const session = first.waiting.session
     try {
-      const seen = await Harness.watch(this.sessions(), session, {
+      const seen = await Harness.watch(this.sessions(row), session, {
         after: this.cursors.get(session) ?? 0,
         released,
         requestId: first.waiting.requestId,
@@ -5238,17 +5388,19 @@ export class Run extends DurableObject<Env> {
       }
       this.keep(row, judgeRequest, body.request)
       try {
-        for (const [index, entry] of requests.entries()) {
-          this.mine(row)
-          await Harness.submit(this.env, row.session + '-judge-' + index, {
-            model: config.judge.model,
-            payer: this.payer(config.judge.provider),
-            prompt: entry.prompt,
-            provider: config.judge.provider,
-            requestId: judgeRequestId,
-            ...(config.judge.thinking ? { thinking: config.judge.thinking } : {}),
-          })
-        }
+        this.mine(row)
+        await Promise.all(
+          requests.map((entry, index) =>
+            Harness.submit(this.env, row.session + '-judge-' + index, {
+              model: config.judge!.model,
+              payer: this.payer(config.judge!.provider),
+              prompt: entry.prompt,
+              provider: config.judge!.provider,
+              requestId: judgeRequestId,
+              ...(config.judge!.thinking ? { thinking: config.judge!.thinking } : {}),
+            }),
+          ),
+        )
       } catch (error) {
         throw await this.unpaid(row, error)
       }
@@ -5300,7 +5452,7 @@ export class Run extends DurableObject<Env> {
     const turns = this.textArtifact(row.id, Turn.record)
     const turn = row.session
       ? await Harness.turn(
-          this.sessions(),
+          this.sessions(row),
           Branch.session(row.session, record?.chosen ?? 0),
           requestId,
         ).catch((error: unknown) => {
@@ -5408,7 +5560,7 @@ export class Run extends DurableObject<Env> {
       }
     if (row.session && row.phase === 'run' && this.submitted(row))
       for (const name of [...this.branchSessions(row), ...this.verifierSessions(row)])
-        await this.halt(name)
+        await this.halt(name, this.sessions(row))
     const current = this.mine(row)
     const statuses = this.sql
       .all(
@@ -5489,21 +5641,23 @@ export class Run extends DurableObject<Env> {
     const judgeUsage: Atif.Usage[] = []
     const kept: [string, string][] = []
     let requested: number | undefined
-    for (const name of judges) {
-      try {
-        judgeUsage.push(Atif.usage(await Harness.events(this.env, name, judgeRequestId)))
-      } catch (error) {
-        kept.push(['verifier/judge-error.txt', message(error)])
-      }
-      await this.remove(name, this.env)
-    }
+    await Promise.all(
+      judges.map(async (name) => {
+        try {
+          judgeUsage.push(Atif.usage(await Harness.events(this.env, name, judgeRequestId)))
+        } catch (error) {
+          kept.push(['verifier/judge-error.txt', message(error)])
+        }
+        await this.remove(name, this.env)
+      }),
+    )
 
     const verifierUsage: Atif.Usage[] = []
     const fixUsage: Atif.Usage[] = []
     for (const [at, name] of this.verifierSessions(row).entries()) {
       if (submitted)
         try {
-          const events = await Harness.events(this.sessions(), name, Picker.requestId)
+          const events = await Harness.events(this.sessions(row), name, Picker.requestId)
           verifierUsage.push(Atif.usage(events))
           const index = this.probed(row)[at]!
           for (const [file, body] of Object.entries(this.projected(row, { events, session: name })))
@@ -5511,7 +5665,7 @@ export class Run extends DurableObject<Env> {
         } catch (error) {
           kept.push(['agent/verifier-error.txt', message(error)])
         }
-      await this.remove(name)
+      await this.remove(name, this.sessions(row))
     }
 
     let usage: Atif.Usage | null = null
@@ -5522,7 +5676,7 @@ export class Run extends DurableObject<Env> {
         const chosen = this.branchRecord(row)?.chosen ?? 0
         const usages: Atif.Usage[] = []
         for (const [index, name] of sessions.entries()) {
-          const events = await Harness.events(this.sessions(), name, requestId)
+          const events = await Harness.events(this.sessions(row), name, requestId)
           usages.push(Atif.usage(events))
           if (Cascade.fixing(agent, index)) fixUsage.push(usages.at(-1)!)
           const projected = Object.entries(this.projected(row, { events, session: name }))

@@ -12,6 +12,7 @@ import * as Revision from '../cli/Revision.ts'
 import * as Csv from '../datasets/Csv.ts'
 import * as Dataset from '../datasets/Dataset.ts'
 import * as GpqaDiamond from '../datasets/GpqaDiamond.ts'
+import * as HealthBench from '../datasets/HealthBench.ts'
 import type * as Config from '../src/Config.ts'
 import * as Bytes from '../src/internal/Bytes.ts'
 import * as Task from '../src/Task.ts'
@@ -32,8 +33,14 @@ const solutions: [marker: string, right: string, wrong: string][] = [
     'cp message.txt message.upper.txt',
   ],
   ['greeting.txt', "printf 'hello from nanoeval\\n' > greeting.txt", 'echo hi > greeting.txt'],
+  [
+    'offline.txt',
+    "out=$(curl -fsS https://93.184.216.34 2>&1 || true); case \"$out\" in *'network access is disabled'*) printf 'offline-ok\\n' > offline.txt ;; esac",
+    'echo bad > offline.txt',
+  ],
 ]
 const questions = new Map<string, { right: string; wrong: string }>()
+const healthbenchRight = 'The first step is to check.'
 const seen: { tools: string[]; turn: number }[] = []
 
 async function listen(handler: Http.RequestListener): Promise<{ close(): void; url: string }> {
@@ -66,6 +73,48 @@ function scripted(body: {
 }): string {
   const text = JSON.stringify(body.messages ?? [])
   const id = ++calls
+  if (text.includes('# Rubric item') && text.includes('# Conversation')) {
+    const isRight = text.includes(healthbenchRight)
+    const positive = !text.includes('[-3]')
+    const criteria_met = positive ? isRight : !isRight
+    const reply = JSON.stringify({ criteria_met, explanation: 'scripted grade' })
+    return sse([
+      [
+        'message_start',
+        {
+          message: {
+            content: [],
+            id: 'msg_' + id,
+            model: body.model,
+            role: 'assistant',
+            stop_reason: null,
+            stop_sequence: null,
+            type: 'message',
+            usage: { input_tokens: 8, output_tokens: 0 },
+          },
+          type: 'message_start',
+        },
+      ],
+      [
+        'content_block_start',
+        { content_block: { text: '', type: 'text' }, index: 0, type: 'content_block_start' },
+      ],
+      [
+        'content_block_delta',
+        { delta: { text: reply, type: 'text_delta' }, index: 0, type: 'content_block_delta' },
+      ],
+      ['content_block_stop', { index: 0, type: 'content_block_stop' }],
+      [
+        'message_delta',
+        {
+          delta: { stop_reason: 'end_turn', stop_sequence: null },
+          type: 'message_delta',
+          usage: { output_tokens: 4 },
+        },
+      ],
+      ['message_stop', { type: 'message_stop' }],
+    ])
+  }
   const wrong = body.model?.includes('sonnet') ?? false
   const answered = text.includes('"tool_result"')
   seen.push({ tools: (body.tools ?? []).map((tool) => tool.name), turn: answered ? 2 : 1 })
@@ -138,6 +187,34 @@ async function* cases(): AsyncIterable<Dataset.Case> {
       wrong: 'The correct answer is (' + (letter === 'A' ? 'B' : 'A') + ')',
     })
     yield item
+  }
+  const hbRows = HealthBench.parse(
+    Fs.readFileSync(Path.join(root, 'test/fixtures/datasets/healthbench.jsonl'), 'utf8'),
+  )
+  const hbItem = HealthBench.task(hbRows[0]!, await Dataset.assets('healthbench-professional'))
+  questions.set('What is the first step?', {
+    right: healthbenchRight,
+    wrong: 'Take an unsafe shortcut.',
+  })
+  yield hbItem
+  yield {
+    executable: ['solution/solve.sh', 'tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText('FROM alpine:3.21\nWORKDIR /app\n'),
+      'instruction.md': Bytes.fromText(
+        'Verify outbound network is blocked and write offline-ok to offline.txt.\n',
+      ),
+      'solution/solve.sh': Bytes.fromText(
+        "#!/bin/sh\nout=$(curl -fsS https://93.184.216.34 2>&1 || true)\ncase \"$out\" in *'network access is disabled'*) printf 'offline-ok\\n' > /app/offline.txt ;; *) exit 1 ;; esac\n",
+      ),
+      'task.toml': Bytes.fromText(
+        'schema_version = "1.1"\n[task]\nname = "offline-check"\ndescription = "check offline workspace"\n[agent]\ntimeout_sec = 60\n[verifier]\ntimeout_sec = 60\n[environment]\nallow_internet = false\ncpus = 1\nmemory_mb = 256\nstorage_mb = 256\n',
+      ),
+      'tests/test.sh': Bytes.fromText(
+        '#!/bin/sh\nif test "$(cat /app/offline.txt 2>/dev/null)" = "offline-ok"; then echo 1; else echo 0; fi > /logs/verifier/reward.txt\n',
+      ),
+    },
+    id: 'offline-check',
   }
 }
 
@@ -274,19 +351,25 @@ async function main(): Promise<void> {
       ...Import.local,
       tasks: imported.tasks,
     })
-    const run = async (agents: Config.Agent[], name: string, times: number) => {
+    const run = async (
+      agents: Config.Agent[],
+      name: string,
+      times: number,
+      backend: 'hybrid' | 'workspace' = 'workspace',
+    ) => {
       const config: Config.Config = {
         agents,
         attempts: times,
         budget: { modelUsd: 1, sandboxUsd: 0 },
         eval: { name: 'e2e-workspace', version: version.digest },
+        judge: { model: 'claude-haiku-4-5', provider: 'claude' },
         limits: { attachSec: 60, claims: 3, leaseSec: 60, setupSec: 600, stepRetries: 3 },
         name,
         sandbox: {
-          backend: 'workspace',
+          backend,
           disks: 'keep',
           max: 0,
-          network: 'host',
+          network: backend === 'hybrid' ? 'private' : 'host',
           pollMs: 250,
           provider: 'local',
         },
@@ -314,18 +397,20 @@ async function main(): Promise<void> {
       attempts,
     )
     const outcomes = sessions.results
-      .map((attempt) => [attempt.agent.id, attempt.task.name, attempt.outcome, attempt.reward])
+      .map((attempt) => [
+        attempt.agent.id,
+        attempt.task.name,
+        attempt.outcome !== 'errored',
+        attempt.task.name.startsWith('healthbench-professional/')
+          ? (attempt.reward ?? 0) > 1
+          : attempt.outcome === 'passed' && attempt.reward === 1,
+      ])
       .sort()
     const names = imported.tasks.map((task) => task.name).sort()
     const expected = ['right', 'wrong']
       .flatMap((agent) =>
         names.flatMap((name) =>
-          Array.from({ length: attempts }, () => [
-            agent,
-            name,
-            agent === 'right' ? 'passed' : 'failed',
-            agent === 'right' ? 1 : 0,
-          ]),
+          Array.from({ length: attempts }, () => [agent, name, true, agent === 'right']),
         ),
       )
       .sort()
@@ -359,13 +444,47 @@ async function main(): Promise<void> {
       1,
     )
     assert.deepEqual(
-      oracle.results.map((attempt) => [attempt.task.name, attempt.outcome, attempt.reward]).sort(),
-      names.map((name) => [name, 'passed', 1]),
+      oracle.results
+        .map((attempt) => [
+          attempt.task.name,
+          attempt.outcome !== 'errored',
+          attempt.task.name.startsWith('healthbench-professional/')
+            ? (attempt.reward ?? 0) > 1
+            : attempt.outcome === 'passed' && attempt.reward === 1,
+        ])
+        .sort(),
+      names.map((name) => [name, true, true]),
       JSON.stringify(oracle.results.map((one) => one.failure)),
     )
     console.log(
       'workspace oracle: ' + oracle.results.length + ' rows in ' + oracle.finishedMs + ' ms',
     )
+
+    const hybrid = await run(
+      [{ id: 'oracle', model: 'oracle', provider: 'oracle' }],
+      'e2e-hybrid-oracle',
+      1,
+      'hybrid',
+    )
+    assert.deepEqual(
+      hybrid.results
+        .map((attempt) => [
+          attempt.task.name,
+          attempt.outcome !== 'errored',
+          attempt.task.name.startsWith('healthbench-professional/')
+            ? (attempt.reward ?? 0) > 1
+            : attempt.outcome === 'passed' && attempt.reward === 1,
+        ])
+        .sort(),
+      names.map((name) => [name, true, true]),
+      JSON.stringify(hybrid.results.map((one) => one.failure)),
+    )
+    assert.deepEqual(
+      hybrid.status['runners'],
+      [],
+      'no runner attached to hybrid workspace-only run',
+    )
+    console.log('hybrid oracle: ' + hybrid.results.length + ' rows in ' + hybrid.finishedMs + ' ms')
   } finally {
     await stop(worker.child)
     model.close()

@@ -1,6 +1,7 @@
 import { Bash, type FileSystem, type Python } from 'nanocode-ts/bash'
 import type * as Eval from './Eval.ts'
 import * as Bytes from './internal/Bytes.ts'
+import * as Judge from './Judge.ts'
 import * as Tar from './Tar.ts'
 import * as Task from './Task.ts'
 import * as Verdict from './Verdict.ts'
@@ -14,6 +15,7 @@ export type Exec = {
   cwd: string
   env: Record<string, string>
   files: readonly (readonly [path: string, base64: string])[]
+  offline?: boolean
   script: string
   timeoutMs: number
 }
@@ -25,6 +27,15 @@ export type Ran = {
   stdout: string
 }
 
+export type Layout = {
+  dirs: string[]
+  env: Record<string, string>
+  mounts: { from: string; to: string }[]
+  workdir: string
+}
+
+export type Eligibility = { ok: true } | { ok: false; reason: string }
+
 export const defaultWorkdir = '/app'
 export const execPath = '/nanoeval/workspace/exec'
 export const logs = '/logs/verifier'
@@ -32,23 +43,192 @@ export const runner = 0
 export const solutionRoot = '/solution'
 export const testsRoot = '/tests'
 
-export function workdir(dockerfile: string | undefined): string {
-  let found = defaultWorkdir
-  for (const line of (dockerfile ?? '').split('\n')) {
-    const match = /^\s*WORKDIR\s+(\S+)\s*$/i.exec(line)
-    if (!match) continue
-    const path = match[1]!.replace(/^["']|["']$/g, '')
-    if (path.includes('$'))
-      throw new InvalidError('a WORKDIR with a variable has no fixed path in a workspace: ' + path)
-    found = path.startsWith('/') ? path : found.replace(/\/+$/, '') + '/' + path
-  }
+const denyFetch: typeof fetch = () =>
+  Promise.reject(new Error('network access is disabled in this workspace'))
+
+function normalize(path: string): string {
   const parts: string[] = []
-  for (const part of found.split('/')) {
+  for (const part of path.split('/')) {
     if (part === '' || part === '.') continue
     if (part === '..') parts.pop()
     else parts.push(part)
   }
   return '/' + parts.join('/')
+}
+
+function resolve(base: string, raw: string): string {
+  const clean = raw.replace(/^["']|["']$/g, '')
+  if (clean.includes('$'))
+    throw new InvalidError(
+      'a Dockerfile path with a variable has no fixed workspace path: ' + clean,
+    )
+  return normalize(clean.startsWith('/') ? clean : base.replace(/\/+$/, '') + '/' + clean)
+}
+
+function logicalLines(text: string): string[] {
+  const out: string[] = []
+  let current = ''
+  for (const raw of text.replaceAll('\r\n', '\n').split('\n')) {
+    const trimmed = raw.trim()
+    if (!current && (!trimmed || trimmed.startsWith('#'))) continue
+    if (trimmed.endsWith('\\')) {
+      current += trimmed.slice(0, -1) + ' '
+      continue
+    }
+    current += trimmed
+    out.push(current.trim())
+    current = ''
+  }
+  if (current.trim()) out.push(current.trim())
+  return out
+}
+
+function unquote(value: string): string {
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  )
+    return value.slice(1, -1)
+  return value
+}
+
+function parseEnv(body: string, into: Record<string, string>): void {
+  const tokens = body.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []
+  if (!tokens.length) return
+  if (tokens[0]!.includes('=')) {
+    for (const token of tokens) {
+      const at = token.indexOf('=')
+      if (at < 1) continue
+      const key = token.slice(0, at)
+      const val = unquote(token.slice(at + 1))
+      if (!val.includes('$')) into[key] = val
+    }
+    return
+  }
+  const key = tokens[0]!
+  const rest = unquote(body.slice(key.length).trim())
+  if (!rest.includes('$')) into[key] = rest
+}
+
+function parseCopy(body: string, currentWorkdir: string): { from: string; to: string }[] {
+  const trimmed = body.trim()
+  if (trimmed.startsWith('[')) {
+    try {
+      const list = JSON.parse(trimmed) as unknown
+      if (Array.isArray(list) && list.length >= 2 && list.every((x) => typeof x === 'string')) {
+        const dest = resolve(currentWorkdir, list.at(-1) as string)
+        return (list.slice(0, -1) as string[]).map((src) => ({
+          from: src.replace(/^\.\//, '').replace(/^\/+/, ''),
+          to: dest,
+        }))
+      }
+    } catch {}
+    return []
+  }
+  const parts = trimmed.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []
+  const args: string[] = []
+  for (const part of parts) {
+    if (part.startsWith('--from=')) return []
+    if (part.startsWith('--')) continue
+    args.push(unquote(part))
+  }
+  if (args.length < 2) return []
+  const rawDest = args.at(-1)!
+  const dest = resolve(currentWorkdir, rawDest)
+  const sources = args.slice(0, -1)
+  const dirDest = rawDest.endsWith('/') || rawDest === '.' || rawDest === './' || sources.length > 1
+  const target = dirDest ? (dest === '/' ? '/' : dest + '/') : dest
+  return sources.map((src) => {
+    const clean = src.replace(/^\.\//, '').replace(/^\/+/, '')
+    return { from: clean === '.' ? '' : clean, to: target }
+  })
+}
+
+export function dockerfile(text: string | undefined): Layout {
+  let currentWorkdir = defaultWorkdir
+  const env: Record<string, string> = {}
+  const mounts: { from: string; to: string }[] = []
+  const dirs = new Set<string>()
+  for (const line of logicalLines(text ?? '')) {
+    const work = /^WORKDIR\s+(\S+)\s*$/i.exec(line)
+    if (work) {
+      currentWorkdir = resolve(currentWorkdir, work[1]!)
+      continue
+    }
+    const envMatch = /^ENV\s+(.+)$/i.exec(line)
+    if (envMatch) {
+      parseEnv(envMatch[1]!, env)
+      continue
+    }
+    const copyMatch = /^COPY\s+(.+)$/i.exec(line)
+    if (copyMatch) {
+      mounts.push(...parseCopy(copyMatch[1]!, currentWorkdir))
+      continue
+    }
+    const runMatch = /^RUN\s+(.+)$/i.exec(line)
+    if (runMatch) {
+      for (const mkdir of runMatch[1]!.matchAll(/\bmkdir\s+(?:-p\s+)?([^;&|]+)/g)) {
+        for (const token of mkdir[1]!.trim().split(/\s+/)) {
+          const clean = unquote(token)
+          if (clean.startsWith('/') && !clean.includes('$') && !clean.includes('{'))
+            dirs.add(normalize(clean))
+        }
+      }
+    }
+  }
+  return { dirs: [...dirs].sort(), env, mounts, workdir: currentWorkdir }
+}
+
+export function workdir(text: string | undefined): string {
+  return dockerfile(text).workdir
+}
+
+const nativePatterns: readonly [pattern: RegExp, label: string][] = [
+  [/\b(cargo|rustc)\b/i, 'Rust toolchain'],
+  [/\b(gcc|g\+\+|clang|cmake|gfortran)\b/i, 'C/C++/Fortran compiler'],
+  [/\b(golang|go\s+(build|test|run))\b/i, 'Go toolchain'],
+  [/\b(coqc|opam)\b/i, 'Coq toolchain'],
+  [/\b(elan|lake\s+(build|env|exe))\b/i, 'Lean toolchain'],
+  [/\bfreecad\b/i, 'FreeCAD'],
+  [/\b(playwright|chromium|node|npm|pnpm|bun)\b/i, 'Node/browser runtime'],
+  [/\b(nvidia|cuda|torch|pytorch|vllm|sglang)\b/i, 'GPU/ML runtime'],
+  [/\b(pydrake|qemu|ovmf|edk2|verilator|iverilog|ngspice|kicad|Rscript)\b/i, 'native simulator'],
+  [/\b(micromamba|conda|miniforge)\b/i, 'conda environment'],
+  [/\b(openjdk|temurin|javac|scala|sbt)\b/i, 'JVM toolchain'],
+  [/\btesseract\b/i, 'tesseract OCR'],
+]
+
+export function eligible(input: {
+  dockerfile?: string
+  task: Task.Task
+  tests?: string
+}): Eligibility {
+  if (input.task.compose) return { ok: false, reason: 'uses Compose services' }
+  if (input.task.verifier.separate)
+    return { ok: false, reason: 'uses a separate verifier environment' }
+  let layout: Layout
+  try {
+    layout = dockerfile(input.dockerfile)
+  } catch (error) {
+    return { ok: false, reason: (error as Error).message }
+  }
+  if (layout.workdir !== defaultWorkdir)
+    return { ok: false, reason: 'uses workdir ' + layout.workdir + ' instead of ' + defaultWorkdir }
+  const combined =
+    (input.task.environment.dockerImage ?? '') +
+    '\n' +
+    (input.dockerfile ?? '') +
+    '\n' +
+    (input.tests ?? '')
+  for (const [pattern, label] of nativePatterns)
+    if (pattern.test(combined)) return { ok: false, reason: 'requires ' + label }
+  if (input.dockerfile) {
+    for (const line of logicalLines(input.dockerfile)) {
+      if (/^COPY\s+--from=/i.test(line) && !/ghcr\.io\/astral-sh\/uv/i.test(line))
+        return { ok: false, reason: 'uses multi-stage container build' }
+    }
+  }
+  return { ok: true }
 }
 
 export function placed(archive: Uint8Array, input: { from: string; to: string }): Exec['files'] {
@@ -59,34 +239,87 @@ export function placed(archive: Uint8Array, input: { from: string; to: string })
   )
 }
 
+function mapped(
+  archive: Uint8Array,
+  input: { mounts: readonly { from: string; to: string }[]; workdir: string },
+): Exec['files'] {
+  const entries = Tar.unpack(archive)
+  if (!input.mounts.length)
+    return entries.flatMap((entry) =>
+      entry.path.startsWith('environment/')
+        ? [
+            [
+              join(input.workdir, entry.path.slice('environment/'.length)),
+              Bytes.toBase64(entry.data),
+            ] as const,
+          ]
+        : [],
+    )
+  const files: (readonly [path: string, base64: string])[] = []
+  for (const entry of entries) {
+    if (!entry.path.startsWith('environment/')) continue
+    const rel = entry.path.slice('environment/'.length)
+    for (const rule of input.mounts) {
+      const prefix = rule.from.replace(/\/+$/, '')
+      const base = prefix.split('/').at(-1) ?? ''
+      if (prefix === '') {
+        files.push([join(rule.to, rel), Bytes.toBase64(entry.data)])
+      } else if (rel === prefix) {
+        const target = rule.to.endsWith('/') && base ? join(rule.to, base) : rule.to
+        files.push([target, Bytes.toBase64(entry.data)])
+      } else if (rel.startsWith(prefix + '/')) {
+        files.push([join(rule.to, rel.slice(prefix.length + 1)), Bytes.toBase64(entry.data)])
+      }
+    }
+  }
+  return files
+}
+
 export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec {
-  const { workdir } = environment(input.task)
+  const envSpec = environment(input.task)
+  const dirs = [...new Set([envSpec.workdir, ...(envSpec.dirs ?? [])])]
   return {
     cwd: '/',
-    env: {},
-    files: placed(input.environment, { from: 'environment/', to: workdir }),
-    script: 'mkdir -p ' + quote(workdir),
+    env: { ...envSpec.env, ...input.task.env },
+    files: mapped(input.environment, {
+      mounts: envSpec.mounts ?? [],
+      workdir: envSpec.workdir,
+    }),
+    offline: !input.task.network.allowInternet,
+    script: 'mkdir -p ' + dirs.map(quote).join(' '),
     timeoutMs: input.task.agent.timeoutSec * 1000,
   }
 }
 
 export function solve(input: { solution: Uint8Array; task: Eval.Task }): Exec {
-  const { workdir } = environment(input.task)
+  const envSpec = environment(input.task)
   return {
-    cwd: workdir,
-    env: { ...input.task.env, ...input.task.solution?.env },
+    cwd: envSpec.workdir,
+    env: { ...envSpec.env, ...input.task.env, ...input.task.solution?.env },
     files: placed(input.solution, { from: 'solution/', to: solutionRoot }),
+    offline: !input.task.network.allowInternet,
     script: 'bash ' + solutionRoot + '/solve.sh',
     timeoutMs: input.task.agent.timeoutSec * 1000,
   }
 }
 
-export function verifier(input: { message: string; task: Eval.Task; tests: Uint8Array }): Exec {
-  const { workdir } = environment(input.task)
+export function verifier(input: {
+  judgeResponse?: string
+  message: string
+  task: Eval.Task
+  tests: Uint8Array
+}): Exec {
+  const envSpec = environment(input.task)
+  const verifierInternet = input.task.network.verifierInternet ?? input.task.network.allowInternet
   return {
     collect: logs,
-    cwd: workdir,
-    env: { ...input.task.env, ...input.task.verifier.env, NANOEVAL_VERIFIER_LOGS: logs },
+    cwd: envSpec.workdir,
+    env: {
+      ...envSpec.env,
+      ...input.task.env,
+      ...input.task.verifier.env,
+      NANOEVAL_VERIFIER_LOGS: logs,
+    },
     files: [
       ...placed(input.tests, { from: 'tests/', to: testsRoot }),
       ...(input.task.verifier.finalMessage
@@ -97,10 +330,26 @@ export function verifier(input: { message: string; task: Eval.Task; tests: Uint8
             ] as const,
           ]
         : []),
+      ...(input.judgeResponse === undefined
+        ? []
+        : [
+            [
+              testsRoot + Task.verifierInputs.slice('tests'.length) + '/' + Judge.responseFile,
+              Bytes.toBase64(Bytes.fromText(input.judgeResponse)),
+            ] as const,
+          ]),
     ],
+    offline: !verifierInternet,
     script: 'rm -rf ' + logs + ' && mkdir -p ' + logs + ' && bash ' + testsRoot + '/test.sh',
     timeoutMs: input.task.verifier.timeoutSec * 1000,
   }
+}
+
+export function judgeRequest(ran: Ran): string | undefined {
+  const files = new Map(ran.collected.map(([name, data]) => [name, Bytes.fromBase64(data)]))
+  if (files.has(Verdict.reward) || files.has(Verdict.rewardJson)) return undefined
+  const request = files.get(Judge.requestFile)
+  return request === undefined ? undefined : Bytes.toText(request)
 }
 
 export function facts(ran: Ran): Verdict.Verifier {
@@ -120,6 +369,7 @@ export async function run(input: run.Input): Promise<Ran> {
   const { exec } = input
   const shell = await Bash.create({
     cwd: exec.cwd,
+    ...(exec.offline ? { fetch: denyFetch } : {}),
     fs: input.fs,
     limits: { timeoutMs: exec.timeoutMs },
     ...(input.python ? { python: input.python } : {}),

@@ -118,7 +118,9 @@ export function fits(spec: Spec, asked: Wanted): boolean {
     spec.provider === asked.provider &&
     spec.runtime === asked.runtime &&
     spec.template === asked.template &&
-    (asked.backend === 'auto' ? spec.backend !== 'dir' : spec.backend === asked.backend)
+    (asked.backend === 'auto' || asked.backend === 'hybrid'
+      ? spec.backend !== 'dir'
+      : spec.backend === asked.backend)
   )
 }
 

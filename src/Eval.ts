@@ -24,7 +24,14 @@ export type Meta = {
 
 export type Disk = { disk: Blob; format: string; kind: 'disk'; meta: Meta; source: string }
 
-export type Workspace = { files: Blob; kind: 'workspace'; workdir: string }
+export type Workspace = {
+  dirs?: readonly string[]
+  env?: Record<string, string>
+  files: Blob
+  kind: 'workspace'
+  mounts?: readonly { from: string; to: string }[]
+  workdir: string
+}
 
 export type Environment = Disk | Workspace | { files: Blob; kind: 'dir' }
 
@@ -344,9 +351,56 @@ function environment(value: unknown): Environment {
   if (candidate?.kind === 'workspace') {
     if (typeof candidate.workdir !== 'string' || !absolute(candidate.workdir))
       throw new InvalidError('environment.workdir is an absolute path without .. segments')
+    const dirs =
+      candidate.dirs === undefined
+        ? undefined
+        : strings(candidate.dirs, 'environment.dirs').map((dir) => {
+            if (!absolute(dir))
+              throw new InvalidError('environment.dirs holds absolute paths without .. segments')
+            return dir
+          })
+    const env =
+      candidate.env === undefined
+        ? undefined
+        : (() => {
+            if (
+              typeof candidate.env !== 'object' ||
+              candidate.env === null ||
+              Array.isArray(candidate.env)
+            )
+              throw new InvalidError('environment.env is a map of strings')
+            const out: Record<string, string> = {}
+            for (const [k, v] of Object.entries(candidate.env)) {
+              if (typeof v !== 'string')
+                throw new InvalidError('environment.env.' + k + ' is not text')
+              out[k] = v
+            }
+            return out
+          })()
+    const mounts =
+      candidate.mounts === undefined
+        ? undefined
+        : (() => {
+            if (!Array.isArray(candidate.mounts))
+              throw new InvalidError('environment.mounts is a list of copy rules')
+            return candidate.mounts.map((entry) => {
+              if (
+                typeof entry !== 'object' ||
+                entry === null ||
+                typeof entry.from !== 'string' ||
+                typeof entry.to !== 'string' ||
+                !absolute(entry.to)
+              )
+                throw new InvalidError('environment.mounts entries hold from and an absolute to')
+              return { from: entry.from, to: entry.to }
+            })
+          })()
     return {
+      ...(dirs?.length ? { dirs } : {}),
+      ...(env && Object.keys(env).length ? { env } : {}),
       files: blob(candidate.files, 'environment.files'),
       kind: 'workspace',
+      ...(mounts?.length ? { mounts } : {}),
       workdir: candidate.workdir,
     }
   }

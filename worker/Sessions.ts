@@ -282,6 +282,19 @@ export const nanocode = App.create<Env>({ ...options, hands: 'always', workspace
 
 export const workspaces = App.create<Env>({
   ...options,
+  codeMode: {
+    fetch: (authority, env) => async (input, init) => {
+      const parsed = authority.session_name ? Proxy.session(authority.session_name) : undefined
+      if (parsed) {
+        const response = await env.RUNS.get(env.RUNS.idFromName(parsed.run)).fetch(
+          'https://run.internal/attempts/' + parsed.attempt + '/network',
+        )
+        if (response.ok && !(await response.json<{ allowInternet: boolean }>()).allowInternet)
+          throw new Error('network access is disabled for this task')
+      }
+      return fetch(input, init)
+    },
+  },
   hands: 'attached',
   workspace: {
     cwd: Workspace.defaultWorkdir,
