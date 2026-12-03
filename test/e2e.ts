@@ -3921,10 +3921,21 @@ async function main(): Promise<void> {
       ]
       assert.ok(secret.length >= 9 && secret.every((value) => value.length >= 32))
       let scanned = 0
-      for (const entry of Fs.readdirSync(out, { recursive: true, withFileTypes: true })) {
-        if (!entry.isFile()) continue
-        const file = Path.join(entry.parentPath, entry.name)
-        const bytes = Fs.readFileSync(file)
+      // workerd may checkpoint and remove a SQLite WAL or shared-memory file while the scan runs;
+      // what it held is then in its database, which is read after the side files.
+      const side = /-(wal|shm|journal)$/
+      const files = Fs.readdirSync(out, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => Path.join(entry.parentPath, entry.name))
+        .sort((left, right) => Number(!side.test(left)) - Number(!side.test(right)))
+      for (const file of files) {
+        let bytes: Buffer
+        try {
+          bytes = Fs.readFileSync(file)
+        } catch (error) {
+          if (side.test(file) && (error as NodeJS.ErrnoException).code === 'ENOENT') continue
+          throw error
+        }
         scanned++
         assert.ok(
           secret.every((value) => !bytes.includes(value)),
