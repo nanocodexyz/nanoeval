@@ -852,10 +852,10 @@ function renderParetoSvg(tb41: Scoreboard.SuiteScoreboard): string {
 }
 
 function renderCostSweepSvg(entries: readonly Scoreboard.ScoreEntry[]): string {
-  const width = 680
+  const width = 720
   const height = 220
-  const padL = 170
-  const padR = 90
+  const padL = 210
+  const padR = 130
   const padT = 18
   const rowH = 34
   const plotW = width - padL - padR
@@ -871,13 +871,18 @@ function renderCostSweepSvg(entries: readonly Scoreboard.ScoreEntry[]): string {
     const y = padT + index * rowH
     const barW = Math.max(2, Math.min(1, entry.score / 0.75) * plotW)
     const color = entry.harness === 'nanocode' ? '#0f766e' : '#374151'
+    const shortLabel = entry.label
+      .replace('nanocode · GPT-6.2 Sol ', 'nc Sol ')
+      .replace('subagents off, ', 'nosub ')
+      .replace('08fde1c baseline', '08fde1c')
+      .replace('Codex · GPT-6.2 Sol · max', 'Codex 0.169 Sol (max)')
     parts.push(
       '<text x="' +
         (padL - 10) +
         '" y="' +
         (y + 18) +
         '" text-anchor="end" font-size="11.5" fill="currentColor">' +
-        escapeHtml(entry.label) +
+        escapeHtml(shortLabel) +
         '</text>',
     )
     parts.push(
