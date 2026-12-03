@@ -746,6 +746,16 @@ function renderParetoSvg(tb41: Scoreboard.SuiteScoreboard): string {
     'harbor-tb41-github-copilot-copilot-fusion-max',
   ])
 
+  const labels: {
+    anchor: 'end' | 'start'
+    color: string
+    cx: number
+    cy: number
+    isNc: boolean
+    text: string
+    x: number
+    y: number
+  }[] = []
   for (const pt of points) {
     const cx = xPos(pt.costPerPass!)
     const cy = yPos(pt.score)
@@ -777,27 +787,64 @@ function renderParetoSvg(tb41: Scoreboard.SuiteScoreboard): string {
         '</title></circle>',
     )
     if (labelIds.has(pt.id)) {
-      const anchor = cx > width - 170 ? 'end' : 'start'
-      const dx = anchor === 'end' ? -9 : 9
+      const anchor: 'end' | 'start' = cx > width - 190 ? 'end' : 'start'
+      const dx = anchor === 'end' ? -10 : 10
       const shortLabel = isNc
-        ? pt.label.replace('nanocode · ', 'nc ')
-        : pt.model + (pt.effort ? ' ' + pt.effort : '')
+        ? pt.label
+            .replace('nanocode · ', 'nc ')
+            .replace('Claude ', '')
+            .replace(' (stock)', '')
+            .replace(' (partial)', '*')
+            .replace(' (08fde1c baseline)', ' 08fde')
+        : pt.model.replace('Copilot ', '') + (pt.harness === 'Codex' ? ' (Codex)' : '')
+      labels.push({ anchor, color, cx, cy, isNc, text: shortLabel, x: cx + dx, y: cy + 3.5 })
+    }
+  }
+  labels.sort((a, b) => a.y - b.y)
+  for (let pass = 0; pass < 16; pass++) {
+    for (let i = 0; i < labels.length; i++) {
+      for (let j = i + 1; j < labels.length; j++) {
+        const a = labels[i]!
+        const b = labels[j]!
+        if (Math.abs(a.x - b.x) < 135 && Math.abs(a.y - b.y) < 14) {
+          const shift = (14 - Math.abs(a.y - b.y)) / 2 + 0.5
+          a.y = Math.max(padT + 10, a.y - shift)
+          b.y = Math.min(height - padB - 6, b.y + shift)
+        }
+      }
+    }
+  }
+  for (const lbl of labels) {
+    if (Math.abs(lbl.y - (lbl.cy + 3.5)) > 5) {
       parts.push(
-        '<text x="' +
-          (cx + dx).toFixed(1) +
-          '" y="' +
-          (cy + 3.5).toFixed(1) +
-          '" text-anchor="' +
-          anchor +
-          '" font-size="10.5" font-weight="' +
-          (isNc ? '600' : '400') +
-          '" fill="' +
-          color +
-          '">' +
-          escapeHtml(shortLabel) +
-          '</text>',
+        '<line x1="' +
+          lbl.cx.toFixed(1) +
+          '" y1="' +
+          lbl.cy.toFixed(1) +
+          '" x2="' +
+          (lbl.x + (lbl.anchor === 'end' ? 3 : -3)).toFixed(1) +
+          '" y2="' +
+          (lbl.y - 3).toFixed(1) +
+          '" stroke="' +
+          lbl.color +
+          '" stroke-opacity="0.35" stroke-width="0.8"/>',
       )
     }
+    parts.push(
+      '<text x="' +
+        lbl.x.toFixed(1) +
+        '" y="' +
+        lbl.y.toFixed(1) +
+        '" text-anchor="' +
+        lbl.anchor +
+        '" font-size="10.5" font-weight="' +
+        (lbl.isNc ? '600' : '400') +
+        '" fill="' +
+        lbl.color +
+        '">' +
+        escapeHtml(lbl.text) +
+        '</text>',
+    )
   }
 
   parts.push('</svg>')
