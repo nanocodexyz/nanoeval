@@ -895,7 +895,12 @@ export async function verify(
         harness.core +
         ' of the nanocode-ts it declares, so it does not start',
     )
-  return [Path.join(input.directory, 'index.js'), '--no-bundle']
+  const entries = (await Fs.readdir(input.directory)).filter((name) => name.endsWith('.js'))
+  if (entries.length !== 1)
+    throw new BundleError(
+      'the Worker bundle in ' + input.directory + ' holds ' + entries.length + ' entry modules',
+    )
+  return [Path.join(input.directory, entries[0]!), '--no-bundle']
 }
 
 async function digest(file: string): Promise<string> {

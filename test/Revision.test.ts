@@ -271,6 +271,14 @@ test('the Worker bundles the WASM core of the package it declares, and refuses o
     root,
   })
   assert.deepEqual(served, [Path.join(directory, 'swapped-bundle', 'index.js'), '--no-bundle'])
+  assert.deepEqual(
+    await Revision.verify(harness, {
+      directory: Path.join(directory, 'entry-bundle'),
+      entry: Path.join(root, 'test', 'worker', 'Taken.ts'),
+      root,
+    }),
+    [Path.join(directory, 'entry-bundle', 'Taken.js'), '--no-bundle'],
+  )
   await assert.rejects(
     Revision.verify(
       { arguments: [], core: harness.core },
