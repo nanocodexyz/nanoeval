@@ -184,6 +184,19 @@ test('the creates of one wave that fail together count as one strike', () => {
   assert.equal(Opening.next(state, { limits, now: 2_100 }), 'wait')
 })
 
+test('a run asks for one sandbox at a time while its creates are refused, and opens a wave once none is', () => {
+  assert.equal(Opening.room(undefined, 0), Infinity)
+  assert.equal(Opening.room(undefined, 2), Infinity)
+  const refused = Opening.failed(undefined, { at: 1000, message: cap, passing: true })
+  assert.equal(Opening.room(refused, 0), 1)
+  assert.equal(
+    Opening.room(refused, 1),
+    0,
+    'no other create while one that followed a refusal starts',
+  )
+  assert.equal(Opening.room(refused, 2), 0)
+})
+
 test('fatal bootstrap 403 and 530 errors close opening on the first strike without retrying', () => {
   assert.equal(Opening.fatal(new Error('curl: (22) The requested URL returned error: 403')), true)
   assert.equal(Opening.fatal(new Error('curl: (22) The requested URL returned error: 530')), true)

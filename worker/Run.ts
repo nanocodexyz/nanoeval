@@ -3550,6 +3550,7 @@ export class Run extends DurableObject<Env> {
     const wanted = Math.min(
       config.sandbox.max - claiming.length,
       Math.ceil((unclaimed.length - outlived.length + lapsed.length) / each) - starting,
+      Opening.room(opening, starting),
       config.sandbox.provider === 'local' ? Infinity : Fleet.room(opened, { backend, template }),
     )
     if (wanted < 1) return

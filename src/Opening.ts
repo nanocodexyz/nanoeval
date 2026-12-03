@@ -177,6 +177,10 @@ export function next(state: Failed | undefined, input: { limits: Limits; now: nu
   return input.now < nextAt(state, input.limits) ? 'wait' : 'open'
 }
 
+export function room(state: Failed | undefined, starting: number): number {
+  return state ? Math.max(0, 1 - starting) : Infinity
+}
+
 export function ended(state: Failed, input: { limits: Limits; now: number }): string {
   if (closed(state, input)) return state.message
   return (
