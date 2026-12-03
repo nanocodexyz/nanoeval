@@ -23,7 +23,7 @@
     "hyparquet": "1.32.0",
     "mppx": "0.21.1",
     "nanocode-egress": "https://github.com/nanocodexyz/egress/releases/download/build-a0ff241/nanocode-egress-a0ff241.tgz",
-    "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-7a8988d/nanocode-ts-7a8988d.tgz",
+    "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-bce3756/nanocode-ts-bce3756.tgz",
     "ox": "0.14.67",
     "smol-toml": "1.9.1",
     "undici": "7.30.1",
