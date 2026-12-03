@@ -1261,12 +1261,12 @@ export class Run extends DurableObject<Env> {
       : body.path
   }
 
-  private life(runner: RunnerRow): Admission.Life | undefined {
+  private life(runner: RunnerRow, input: { planned?: true } = {}): Admission.Life | undefined {
     const sandbox =
       runner.sandbox === null
         ? undefined
         : this.sandboxes().find((candidate) => candidate.id === runner.sandbox)
-    const ends = [runner.ends_at, sandbox ? this.sandboxEnd(sandbox) : null].filter(
+    const ends = [runner.ends_at, sandbox ? this.sandboxEnd(sandbox, input) : null].filter(
       (end): end is number => end !== null,
     )
     if (!ends.length) return undefined
@@ -1295,6 +1295,7 @@ export class Run extends DurableObject<Env> {
 
   private sandboxEnd(
     sandbox: Pick<SandboxRow, 'created_at' | 'expires_at' | 'paid_until' | 'state'>,
+    input: { planned?: true } = {},
   ): number | null {
     return Admission.sandboxEnd(
       {
@@ -1304,7 +1305,7 @@ export class Run extends DurableObject<Env> {
       },
       {
         ...(this.config().sandbox.provider === 'e2b' ? { longestSec: E2b.maxLifetimeSec } : {}),
-        renews: this.renews() && sandbox.state !== 'ending',
+        renews: this.renews() && (input.planned === true || sandbox.state !== 'ending'),
       },
     )
   }
@@ -2749,6 +2750,7 @@ export class Run extends DurableObject<Env> {
         : undefined
       if (life && now >= life.endsAt) {
         const lived = Math.floor((life.endsAt - life.startedAt) / 1000)
+        const planned = this.life(runner, { planned: true })
         for (const row of this.rows()) {
           if (!Ledger.active(row) || row.runner !== runner.id) continue
           const seconds = Config.rowSec(config.limits, this.task(row.task))
@@ -2759,7 +2761,7 @@ export class Run extends DurableObject<Env> {
           await this.lose(
             row,
             'expired',
-            Admission.outlives(life, seconds)
+            planned && Admission.outlives(planned, seconds)
               ? 'the sandbox of runner ' +
                   runner.id +
                   ' ended after its ' +
