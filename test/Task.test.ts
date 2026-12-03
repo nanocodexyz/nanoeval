@@ -140,7 +140,11 @@ test('invalid and unsupported tasks are refused by name', async () => {
     Task.load(source(manifest().replace('"1.1"', '"3.0"'))),
     Task.UnsupportedError,
   )
-  await assert.rejects(Task.load(source(manifest('gpus = 1\n'))), Task.UnsupportedError)
+  await assert.rejects(Task.load(source(manifest('gpus = -1\n'))), Task.InvalidError)
+  await assert.rejects(Task.load(source(manifest('gpus = 1.5\n'))), Task.InvalidError)
+  const gpuTask = await Task.load(source(manifest('gpus = 1\ngpu_types = ["H100"]\n')))
+  assert.equal(gpuTask.environment.gpus, 1)
+  assert.deepEqual(gpuTask.environment.gpuTypes, ['H100'])
   await assert.rejects(
     Task.load(source(manifest(), { 'environment/docker-compose.yaml': 'services: {}\n' })),
     Task.InvalidError,
@@ -156,8 +160,26 @@ test('invalid and unsupported tasks are refused by name', async () => {
   )
   await assert.rejects(
     Task.load(source(manifest('mcp_servers = [{ name = "docs" }]\n'))),
+    Task.InvalidError,
+  )
+  await assert.rejects(
+    Task.load(
+      source(
+        manifest('mcp_servers = [{ name = "docs", transport = "stdio", url = "http://x" }]\n'),
+      ),
+    ),
     Task.UnsupportedError,
   )
+  const mcpTask = await Task.load(
+    source(
+      manifest(
+        'mcp_servers = [{ name = "playwright", transport = "sse", url = "http://playwright-mcp:3080/sse" }]\n',
+      ),
+    ),
+  )
+  assert.deepEqual(mcpTask.environment.mcpServers, [
+    { name: 'playwright', transport: 'sse', url: 'http://playwright-mcp:3080/sse' },
+  ])
   assert.equal((await Task.load(source(manifest('mcp_servers = []\n')))).name, 'suite/example')
   assert.throws(() => Task.parse({ name: 'x' }), Task.InvalidError)
 })
@@ -399,7 +421,7 @@ test('a task whose verifier runs in an environment of its own names what that en
       'Task.UnsupportedError',
       /Compose file/,
     ],
-    [own().replace('cpus = 0.5', 'cpus = 0.5\ngpus = 1'), files, 'Task.UnsupportedError', /GPU/],
+    [own().replace('cpus = 0.5', 'cpus = 0.5\ngpus = -1'), files, 'Task.InvalidError', /gpus/],
     [own('', 'artifacts = ["out/result.json"]\n'), files, 'Task.UnsupportedError', /absolute/],
     [own('', 'artifacts = ["/app/../etc"]\n'), files, 'Task.InvalidError', /\.\./],
     [

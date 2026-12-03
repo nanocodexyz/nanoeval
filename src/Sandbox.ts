@@ -9,6 +9,8 @@ export type Capabilities = {
   cpus: number
   fork?: boolean
   fork_live?: boolean
+  gpu_types?: readonly string[]
+  gpus?: number
   hand?: string
   kernel: string
   krun: boolean

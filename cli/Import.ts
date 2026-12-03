@@ -166,6 +166,24 @@ async function convert(
   }
 }
 
+export function trivialVerifierDockerfile(dockerfile: string, image: string): boolean {
+  const lines = dockerfile
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'))
+  return (
+    lines.length > 0 &&
+    lines[0] === 'FROM ' + image &&
+    lines
+      .slice(1)
+      .every(
+        (line) =>
+          /^COPY\s+\S+\s+\/tests(?:\/\S*)?$/.test(line) ||
+          /^RUN\s+chmod\s+\+x\s+\/tests\/test\.sh$/.test(line),
+      )
+  )
+}
+
 export async function normalize(
   item: Dataset.Case,
   options: Options,
@@ -237,20 +255,29 @@ export async function normalize(
     ;({ convertMs, environment, packMs, reused } = converted)
     uploadMs += converted.uploadMs
     if (separate) {
-      const verifier = await convert(
-        item,
-        {
-          directory: 'tests',
-          ...(separate.dockerImage === undefined ? {} : { image: separate.dockerImage }),
-          storageMb: separate.storageMb,
-        },
-        options,
-      )
-      own = verifier.environment
-      convertMs += verifier.convertMs
-      packMs += verifier.packMs
-      reused &&= verifier.reused
-      uploadMs += verifier.uploadMs
+      if (
+        separate.dockerImage === undefined &&
+        task.environment.dockerImage !== undefined &&
+        verifierDockerfileText !== undefined &&
+        trivialVerifierDockerfile(verifierDockerfileText, task.environment.dockerImage)
+      ) {
+        own = environment
+      } else {
+        const verifier = await convert(
+          item,
+          {
+            directory: 'tests',
+            ...(separate.dockerImage === undefined ? {} : { image: separate.dockerImage }),
+            storageMb: separate.storageMb,
+          },
+          options,
+        )
+        own = verifier.environment
+        convertMs += verifier.convertMs
+        packMs += verifier.packMs
+        reused &&= verifier.reused
+        uploadMs += verifier.uploadMs
+      }
     }
     if (task.compose) {
       const services: Eval.Service[] = []
@@ -362,6 +389,7 @@ export async function normalize(
       environment,
       id: item.id,
       instruction: await upload(instruction),
+      ...(task.environment.mcpServers?.length ? { mcpServers: task.environment.mcpServers } : {}),
       name: task.name,
       network: {
         allowInternet: task.environment.allowInternet,
@@ -371,6 +399,8 @@ export async function normalize(
       },
       resources: {
         cpus: task.environment.cpus,
+        ...(task.environment.gpus ? { gpus: task.environment.gpus } : {}),
+        ...(task.environment.gpuTypes?.length ? { gpuTypes: task.environment.gpuTypes } : {}),
         memoryMb: task.environment.memoryMb,
         storageMb: task.environment.storageMb,
       },
@@ -400,6 +430,8 @@ export async function normalize(
                 ...(own ? { environment: own } : {}),
                 resources: {
                   cpus: separate.cpus,
+                  ...(separate.gpus ? { gpus: separate.gpus } : {}),
+                  ...(separate.gpuTypes?.length ? { gpuTypes: separate.gpuTypes } : {}),
                   memoryMb: separate.memoryMb,
                   storageMb: separate.storageMb,
                 },

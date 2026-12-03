@@ -1,6 +1,7 @@
 import * as Compose from './Compose.ts'
 import * as Bytes from './internal/Bytes.ts'
 import type * as Sql from './Sql.ts'
+import type * as TaskSpec from './Task.ts'
 
 export class InvalidError extends Error {
   override name = 'Eval.InvalidError'
@@ -39,7 +40,13 @@ export type Workspace = {
 
 export type Environment = Disk | Workspace | { files: Blob; kind: 'dir' }
 
-export type Resources = { cpus: number; memoryMb: number; storageMb: number }
+export type Resources = {
+  cpus: number
+  gpus?: number
+  gpuTypes?: readonly string[]
+  memoryMb: number
+  storageMb: number
+}
 
 export type Separate = {
   artifacts: readonly { exclude: readonly string[]; service?: string; source: string }[]
@@ -59,6 +66,7 @@ export type Task = {
   environment: Environment
   id: string
   instruction: Blob
+  mcpServers?: readonly TaskSpec.McpServer[]
   name: string
   network: { allowInternet: boolean; verifierInternet?: boolean }
   resources: Resources
@@ -209,11 +217,51 @@ function flag(value: unknown, name: string): true | undefined {
 function resources(value: Partial<Resources>, name: string): Resources {
   if (!Number.isSafeInteger(value.memoryMb) || !Number.isSafeInteger(value.storageMb))
     throw new InvalidError(name + ' needs memory and storage in whole MB')
+  const gpus =
+    value.gpus === undefined
+      ? 0
+      : (() => {
+          if (typeof value.gpus !== 'number' || !Number.isSafeInteger(value.gpus) || value.gpus < 0)
+            throw new InvalidError(name + '.gpus must be a whole number >= 0')
+          return value.gpus
+        })()
+  const gpuTypes =
+    value.gpuTypes === undefined ? undefined : strings(value.gpuTypes, name + '.gpuTypes')
   return {
     cpus: positive(value.cpus, name + '.cpus'),
+    ...(gpus > 0 ? { gpus } : {}),
+    ...(gpus > 0 && gpuTypes?.length ? { gpuTypes } : {}),
     memoryMb: positive(value.memoryMb, name + '.memoryMb'),
     storageMb: positive(value.storageMb, name + '.storageMb'),
   }
+}
+
+const mcpTransports = new Set(['http', 'sse', 'streamable-http'])
+
+function mcpServers(value: unknown, name: string): TaskSpec.McpServer[] {
+  if (!Array.isArray(value)) throw new InvalidError(name + ' must be a list')
+  return value.map((entry, index) => {
+    const server = entry as Partial<TaskSpec.McpServer>
+    if (
+      typeof server !== 'object' ||
+      server === null ||
+      typeof server.name !== 'string' ||
+      !server.name ||
+      typeof server.transport !== 'string' ||
+      !mcpTransports.has(server.transport) ||
+      typeof server.url !== 'string' ||
+      (!server.url.startsWith('http://') && !server.url.startsWith('https://'))
+    )
+      throw new InvalidError(name + '[' + index + '] is not a valid MCP server')
+    const headers =
+      server.headers === undefined ? undefined : variables(server.headers, name + '.headers')
+    return {
+      ...(headers && Object.keys(headers).length ? { headers } : {}),
+      name: server.name,
+      transport: server.transport,
+      url: server.url,
+    }
+  })
 }
 
 function separate(task: Task): Separate {
@@ -488,6 +536,7 @@ export function parse(value: unknown): Task {
     environment: environment(task.environment),
     id: task.id,
     instruction: blob(task.instruction, 'instruction'),
+    ...(task.mcpServers?.length ? { mcpServers: mcpServers(task.mcpServers, 'mcpServers') } : {}),
     name: task.name,
     network: {
       allowInternet,
@@ -495,11 +544,7 @@ export function parse(value: unknown): Task {
         ? {}
         : { verifierInternet }),
     },
-    resources: {
-      cpus: positive(limits.cpus, 'resources.cpus'),
-      memoryMb: positive(limits.memoryMb, 'resources.memoryMb'),
-      storageMb: positive(limits.storageMb, 'resources.storageMb'),
-    },
+    resources: resources(limits, 'resources'),
     ...(task.setupTimeoutSec === undefined
       ? {}
       : { setupTimeoutSec: positive(task.setupTimeoutSec, 'setupTimeoutSec') }),
@@ -575,10 +620,19 @@ export function disks(task: Task): { bytes: number; digest: string; storageMb: n
   ]
 }
 
-export function peak(task: Task): { cpus: number; memoryMb: number } {
+export function peak(task: Task): {
+  cpus: number
+  gpus?: number
+  gpuTypes?: readonly string[]
+  memoryMb: number
+} {
   const verifier = verifierResources(task)
+  const gpus = Math.max(task.resources.gpus ?? 0, verifier.gpus ?? 0)
+  const gpuTypes = [...new Set([...(task.resources.gpuTypes ?? []), ...(verifier.gpuTypes ?? [])])]
   return {
     cpus: Math.max(task.resources.cpus, verifier.cpus),
+    ...(gpus > 0 ? { gpus } : {}),
+    ...(gpus > 0 && gpuTypes.length ? { gpuTypes } : {}),
     memoryMb: Math.max(task.resources.memoryMb, verifier.memoryMb),
   }
 }

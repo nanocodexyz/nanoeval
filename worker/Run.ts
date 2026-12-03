@@ -4293,9 +4293,25 @@ export class Run extends DurableObject<Env> {
     const fits = this.fitting(record, now)
     const covers = this.covered(record, now)
     const pace = this.feeding(now)
+    const capabilities = record.capabilities
+      ? (JSON.parse(record.capabilities) as Sandbox.Capabilities)
+      : undefined
+    const gpuFits = (taskName: string) => {
+      const peak = Eval.peak(this.task(taskName))
+      const need = peak.gpus ?? 0
+      if (need === 0) return true
+      if ((capabilities?.gpus ?? 0) < need) return false
+      if (!peak.gpuTypes?.length) return true
+      const have = capabilities?.gpu_types ?? []
+      return peak.gpuTypes.some((kind) => have.includes(kind))
+    }
     const claimed = Ledger.claim(this.sql, {
       accepts: (row) =>
-        !this.isWorkspace(row) && fits(row.task) && pace.feeds(row) && covers(row.task),
+        !this.isWorkspace(row) &&
+        gpuFits(row.task) &&
+        fits(row.task) &&
+        pace.feeds(row) &&
+        covers(row.task),
       cpusOf: (task) => Math.ceil(Eval.peak(this.task(task)).cpus),
       ...(body.offer.disk ? { diskOf } : {}),
       leaseMs: config.limits.leaseSec * 1000,
@@ -4753,9 +4769,21 @@ export class Run extends DurableObject<Env> {
                   }),
                 }
               : {}),
-            prompt: agent.preflight
-              ? Preflight.prompt({ facts: body.facts!, instruction: body.instruction! })
-              : body.instruction!,
+            prompt: (() => {
+              const mcp = task.mcpServers?.length
+                ? '[MCP servers running in this environment: ' +
+                  task.mcpServers
+                    .map((s) => s.name + ' (' + s.transport + '): ' + s.url)
+                    .join('; ') +
+                  ']\n\n'
+                : ''
+              return (
+                mcp +
+                (agent.preflight
+                  ? Preflight.prompt({ facts: body.facts!, instruction: body.instruction! })
+                  : body.instruction!)
+              )
+            })(),
             requestId,
             session: name,
           })

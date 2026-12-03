@@ -1117,7 +1117,12 @@ async function attend(
       name: 'env' | 'solution.env' | 'verifier.env',
       env: Record<string, string>,
     ][] = [
-      ['env', task.env],
+      [
+        'env',
+        task.mcpServers?.length
+          ? { ...task.env, NANOEVAL_MCP_SERVERS: JSON.stringify(task.mcpServers) }
+          : task.env,
+      ],
       ['verifier.env', task.verifier.env],
       ['solution.env', item.row.agent.oracle ? (task.solution?.env ?? {}) : {}],
     ]

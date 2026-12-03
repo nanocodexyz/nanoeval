@@ -232,3 +232,28 @@ test('an import converts the image of a separate verifier beside the environment
   assert.equal(plain.tasks[0]!.verifier.separate!.environment, undefined)
   Fs.rmSync(made.root, { recursive: true })
 })
+
+test('a separate verifier whose Dockerfile only copies /tests onto the task image reuses its disk', async () => {
+  const base = await Import.readDirectory(greeting)
+  const item: Dataset.Case = {
+    ...base,
+    files: {
+      ...base.files,
+      'task.toml': Bytes.fromText(
+        Bytes.toText(base.files['task.toml']!) +
+          'docker_image = "agent:v1"\n[verifier.environment]\ncpus = 1\nmemory_mb = 128\nstorage_mb = 64\n',
+      ),
+      'tests/Dockerfile': Bytes.fromText(
+        '# trivial\nFROM agent:v1\nCOPY test.sh /tests/test.sh\nRUN chmod +x /tests/test.sh\n',
+      ),
+    },
+  }
+  async function* one(): AsyncIterable<Dataset.Case> {
+    yield item
+  }
+  const made = world()
+  const [task] = (await Import.cases(one(), made.options)).tasks
+  assert.deepEqual(made.seen.converted, ['agent:v1'])
+  assert.deepEqual(task!.verifier.separate!.environment, task!.environment)
+  Fs.rmSync(made.root, { recursive: true })
+})

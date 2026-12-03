@@ -1140,6 +1140,9 @@ separate() {
         fi
         rm -rf "$dir/io/artifact.$index"
       done 7<"$dir/separate/artifacts"
+      if ! vm "$dir" exec "${options[@]}" --user 0 -- test -f /tests/test.sh; then
+        guest_copy "$dir" tests "${options[@]}"
+      fi
       vm "$dir" exec "${options[@]}" --user 0 -- chmod +x /tests/test.sh
       if [ -f "$dir/verifier.env" ]; then options+=(--env-file "$dir/verifier.env"); fi
       (cd "$dir" && timeout -k 10 "$seconds" "$krun/nanoeval-krun" exec "${options[@]}" -- /tests/test.sh) || code=$?

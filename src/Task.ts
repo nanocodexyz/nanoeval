@@ -10,6 +10,13 @@ export class UnsupportedError extends Error {
   override name = 'Task.UnsupportedError'
 }
 
+export type McpServer = {
+  headers?: Record<string, string>
+  name: string
+  transport: 'http' | 'sse' | 'streamable-http'
+  url: string
+}
+
 export type Task = {
   agent: { timeoutSec: number }
   checksum: string
@@ -21,6 +28,9 @@ export type Task = {
     cpus: number
     dockerImage?: string
     env: Record<string, string>
+    gpus?: number
+    gpuTypes?: readonly string[]
+    mcpServers?: readonly McpServer[]
     memoryMb: number
     storageMb: number
   }
@@ -45,6 +55,8 @@ export type Separate = {
   collect: readonly { command: string; service?: string; timeoutSec: number }[]
   cpus: number
   dockerImage?: string
+  gpus?: number
+  gpuTypes?: readonly string[]
   memoryMb: number
   storageMb: number
 }
@@ -98,7 +110,8 @@ export async function load(source: Source, options: load.Options = {}): Promise<
 
   const composed = Compose.files.find((path) => path in source.files)
   const compose = composed === undefined ? undefined : services(source, composed)
-  if (number(environment, 'gpus', 0) > 0) throw new UnsupportedError('GPU tasks are not supported')
+  const envGpus = gpus(environment, 'environment.gpus')
+  const envGpuTypes = gpuTypes(environment, 'environment.gpu_types')
   const own = verifier['environment'] === undefined ? undefined : table(verifier, 'environment')
   const mode = verifier['environment_mode'] ?? (own ? 'separate' : 'shared')
   if (!['same', 'separate', 'shared'].includes(mode as string))
@@ -121,9 +134,7 @@ export async function load(source: Source, options: load.Options = {}): Promise<
   const verifierInternet =
     internet(verifier, 'verifier') ??
     (own ? (internet(own, 'verifier.environment') ?? own['allow_internet'] !== false) : baseline)
-  const servers = environment['mcp_servers']
-  if (servers !== undefined && !(Array.isArray(servers) && servers.length === 0))
-    throw new UnsupportedError('tasks with mcp_servers are not supported')
+  const mcp = mcpServers(environment, 'environment.mcp_servers')
 
   const image = environment['docker_image']
   if (image !== undefined && (typeof image !== 'string' || !image))
@@ -167,6 +178,9 @@ export async function load(source: Source, options: load.Options = {}): Promise<
       cpus: positive(environment, 'cpus'),
       ...(image === undefined ? {} : { dockerImage: image }),
       env: { ...compose?.env, ...strings(environment, 'env') },
+      ...(envGpus > 0 ? { gpus: envGpus } : {}),
+      ...(envGpus > 0 && envGpuTypes.length ? { gpuTypes: envGpuTypes } : {}),
+      ...(mcp.length ? { mcpServers: mcp } : {}),
       memoryMb: positive(environment, 'memory_mb'),
       storageMb: positive(environment, 'storage_mb'),
     },
@@ -266,7 +280,9 @@ function separateVerifier(
   if (verifier['user'] !== undefined) throw new UnsupportedError('verifier.user is not supported')
   if (Compose.files.some((path) => path.replace('environment/', 'tests/') in source.files))
     throw new UnsupportedError('a verifier with a Compose file of its own is not supported')
-  if (number(own, 'gpus', 0) > 0) throw new UnsupportedError('GPU tasks are not supported')
+  const ownGpus = gpus(own, 'verifier.environment.gpus')
+  const ownGpuTypes = gpuTypes(own, 'verifier.environment.gpu_types')
+  mcpServers(own, 'verifier.environment.mcp_servers')
   const image = own['docker_image']
   if (image !== undefined && (typeof image !== 'string' || !image))
     throw new InvalidError('verifier.environment.docker_image must be a nonempty string')
@@ -319,6 +335,8 @@ function separateVerifier(
     collect,
     cpus,
     ...(image === undefined ? {} : { dockerImage: image }),
+    ...(ownGpus > 0 ? { gpus: ownGpus } : {}),
+    ...(ownGpus > 0 && ownGpuTypes.length ? { gpuTypes: ownGpuTypes } : {}),
     memoryMb,
     storageMb: resource('storage_mb'),
   }
@@ -376,12 +394,51 @@ function internet(table: Record<string, unknown>, name: string): boolean | undef
   return mode === 'public'
 }
 
-function number(table: Record<string, unknown>, key: string, fallback: number): number {
-  const value = table[key]
-  if (value === undefined) return fallback
-  if (typeof value !== 'number' || !Number.isFinite(value))
-    throw new InvalidError(key + ' must be a number')
+function gpus(table: Record<string, unknown>, name: string): number {
+  const value = table['gpus']
+  if (value === undefined) return 0
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+    throw new InvalidError(name + ' must be a whole number >= 0')
   return value
+}
+
+function gpuTypes(table: Record<string, unknown>, name: string): string[] {
+  const value = table['gpu_types']
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || !plain(entry)))
+    throw new InvalidError(name + ' must be a list of nonempty strings')
+  return [...(value as string[])]
+}
+
+const mcpTransports = new Set(['http', 'sse', 'streamable-http'])
+
+function mcpServers(table: Record<string, unknown>, key: string): McpServer[] {
+  const entries = list(table['mcp_servers'], key)
+  return entries.map((entry, index) => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
+      throw new InvalidError(key + '[' + index + '] must be a table')
+    const server = entry as Record<string, unknown>
+    const name = string(server, 'name')
+    const transport = server['transport'] === undefined ? 'sse' : server['transport']
+    if (typeof transport !== 'string' || !mcpTransports.has(transport))
+      throw new UnsupportedError(
+        key +
+          '.' +
+          name +
+          ' transport must be one of http, sse, streamable-http, not ' +
+          String(transport),
+      )
+    const url = string(server, 'url')
+    if (!plain(url) || (!url.startsWith('http://') && !url.startsWith('https://')))
+      throw new InvalidError(key + '.' + name + '.url must be an http(s) URL')
+    const headers = server['headers'] === undefined ? undefined : strings(server, 'headers')
+    return {
+      ...(headers && Object.keys(headers).length ? { headers } : {}),
+      name,
+      transport: transport as McpServer['transport'],
+      url,
+    }
+  })
 }
 
 function positive(table: Record<string, unknown>, key: string): number {
