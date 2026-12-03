@@ -14,6 +14,7 @@ import * as Proxy from '../src/Proxy.ts'
 import * as Sql from '../src/Sql.ts'
 import * as Telemetry from '../src/Telemetry.ts'
 import * as Workspace from '../src/Workspace.ts'
+import * as WorkspacePython from '../src/WorkspacePython.ts'
 import { account, type Env } from './Env.ts'
 import * as Meter from './Meter.ts'
 import * as Relay from './Relay.ts'
@@ -298,6 +299,7 @@ export const workspaces = App.create<Env>({
   hands: 'attached',
   workspace: {
     cwd: Workspace.defaultWorkdir,
+    files: WorkspacePython.rawFiles(),
     pythonModule: unbound,
     pythonSci: (env) => python(env).sci,
   },

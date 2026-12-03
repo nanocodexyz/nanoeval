@@ -1,10 +1,12 @@
-import { Bash, type FileSystem, type Python } from 'nanocode-ts/bash'
+import { Bash, type FileSystem, MemoryFileSystem, type Python } from 'nanocode-ts/bash'
 import type * as Eval from './Eval.ts'
 import * as Bytes from './internal/Bytes.ts'
 import * as Judge from './Judge.ts'
 import * as Tar from './Tar.ts'
 import * as Task from './Task.ts'
 import * as Verdict from './Verdict.ts'
+import * as WorkspaceNode from './WorkspaceNode.ts'
+import * as WorkspacePython from './WorkspacePython.ts'
 
 export class InvalidError extends Error {
   override name = 'Workspace.InvalidError'
@@ -15,6 +17,10 @@ export type Exec = {
   cwd: string
   env: Record<string, string>
   files: readonly (readonly [path: string, base64: string])[]
+  isolate?: {
+    artifacts: readonly { exclude: readonly string[]; source: string }[]
+    collect: readonly { command: string; timeoutSec: number }[]
+  }
   offline?: boolean
   script: string
   timeoutMs: number
@@ -185,45 +191,45 @@ export function workdir(text: string | undefined): string {
 
 const nativePatterns: readonly [pattern: RegExp, label: string][] = [
   [/\b(cargo|rustc)\b/i, 'Rust toolchain'],
-  [/\b(gcc|g\+\+|clang|cmake|gfortran)\b/i, 'C/C++/Fortran compiler'],
+  [/\b(gcc|g\+\+|clang|cmake|gfortran|build-essential)\b/i, 'C/C++/Fortran compiler'],
   [/\b(golang|go\s+(build|test|run))\b/i, 'Go toolchain'],
   [/\b(coqc|opam)\b/i, 'Coq toolchain'],
   [/\b(elan|lake\s+(build|env|exe))\b/i, 'Lean toolchain'],
   [/\bfreecad\b/i, 'FreeCAD'],
-  [/\b(playwright|chromium|node|npm|pnpm|bun)\b/i, 'Node/browser runtime'],
+  [/\b(oven\/bun|pnpm\s+install|npm\s+(ci|install)|vite\.config)\b/i, 'bundled JS toolchain'],
   [/\b(nvidia|cuda|torch|pytorch|vllm|sglang)\b/i, 'GPU/ML runtime'],
   [/\b(pydrake|qemu|ovmf|edk2|verilator|iverilog|ngspice|kicad|Rscript)\b/i, 'native simulator'],
   [/\b(micromamba|conda|miniforge)\b/i, 'conda environment'],
   [/\b(openjdk|temurin|javac|scala|sbt)\b/i, 'JVM toolchain'],
   [/\btesseract\b/i, 'tesseract OCR'],
+  [/\bsqlite3\b/i, 'sqlite3 CLI'],
 ]
 
 export function eligible(input: {
   dockerfile?: string
   task: Task.Task
   tests?: string
+  verifierDockerfile?: string
 }): Eligibility {
   if (input.task.compose) return { ok: false, reason: 'uses Compose services' }
-  if (input.task.verifier.separate)
-    return { ok: false, reason: 'uses a separate verifier environment' }
-  let layout: Layout
   try {
-    layout = dockerfile(input.dockerfile)
+    dockerfile(input.dockerfile)
   } catch (error) {
     return { ok: false, reason: (error as Error).message }
   }
-  if (layout.workdir !== defaultWorkdir)
-    return { ok: false, reason: 'uses workdir ' + layout.workdir + ' instead of ' + defaultWorkdir }
   const combined =
     (input.task.environment.dockerImage ?? '') +
     '\n' +
     (input.dockerfile ?? '') +
     '\n' +
+    (input.verifierDockerfile ?? '') +
+    '\n' +
     (input.tests ?? '')
   for (const [pattern, label] of nativePatterns)
     if (pattern.test(combined)) return { ok: false, reason: 'requires ' + label }
-  if (input.dockerfile) {
-    for (const line of logicalLines(input.dockerfile)) {
+  for (const df of [input.dockerfile, input.verifierDockerfile]) {
+    if (!df) continue
+    for (const line of logicalLines(df)) {
       if (/^COPY\s+--from=/i.test(line) && !/ghcr\.io\/astral-sh\/uv/i.test(line))
         return { ok: false, reason: 'uses multi-stage container build' }
     }
@@ -311,6 +317,7 @@ export function verifier(input: {
 }): Exec {
   const envSpec = environment(input.task)
   const verifierInternet = input.task.network.verifierInternet ?? input.task.network.allowInternet
+  const separate = input.task.verifier.separate
   return {
     collect: logs,
     cwd: envSpec.workdir,
@@ -322,6 +329,7 @@ export function verifier(input: {
     },
     files: [
       ...placed(input.tests, { from: 'tests/', to: testsRoot }),
+      ...WorkspacePython.files(),
       ...(input.task.verifier.finalMessage
         ? [
             [
@@ -339,6 +347,17 @@ export function verifier(input: {
             ] as const,
           ]),
     ],
+    ...(separate
+      ? {
+          isolate: {
+            artifacts: separate.artifacts.map((a) => ({ exclude: a.exclude, source: a.source })),
+            collect: separate.collect.map((c) => ({
+              command: c.command,
+              timeoutSec: c.timeoutSec,
+            })),
+          },
+        }
+      : {}),
     offline: !verifierInternet,
     script: 'rm -rf ' + logs + ' && mkdir -p ' + logs + ' && bash ' + testsRoot + '/test.sh',
     timeoutMs: input.task.verifier.timeoutSec * 1000,
@@ -365,12 +384,90 @@ export function facts(ran: Ran): Verdict.Verifier {
   }
 }
 
+function globMatches(name: string, pattern: string): boolean {
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replaceAll('*', '.*')
+    .replaceAll('?', '.')
+  return new RegExp('^' + escaped + '$').test(name)
+}
+
+function excluded(rel: string, patterns: readonly string[]): boolean {
+  const parts = rel.split('/').filter(Boolean)
+  return patterns.some((pattern) => {
+    const clean = pattern.replace(/^\/+|\/+$/g, '')
+    if (!clean) return false
+    return globMatches(rel, clean) || parts.some((part) => globMatches(part, clean))
+  })
+}
+
+async function mkdirp(fs: FileSystem.FileSystem, path: string): Promise<void> {
+  const parts = normalize(path).split('/').filter(Boolean)
+  let cur = ''
+  for (const part of parts) {
+    cur += '/' + part
+    await fs.mkdir(cur).catch(() => {})
+  }
+}
+
+export async function isolateFs(
+  source: FileSystem.FileSystem,
+  artifacts: readonly { exclude: readonly string[]; source: string }[],
+): Promise<MemoryFileSystem.MemoryFileSystem> {
+  const clean = MemoryFileSystem.create()
+  const copyPath = async (
+    root: string,
+    current: string,
+    excludes: readonly string[],
+  ): Promise<void> => {
+    const stat = await source.stat(current).catch(() => undefined)
+    if (!stat) return
+    const rel = current === root ? '' : current.slice(root.length + 1)
+    if (rel && excluded(rel, excludes)) return
+    if (stat.kind === 'directory') {
+      await mkdirp(clean, current)
+      for (const name of (await source.list(current)).sort())
+        await copyPath(root, current === '/' ? '/' + name : current + '/' + name, excludes)
+    } else {
+      const parent = current.slice(0, current.lastIndexOf('/')) || '/'
+      await mkdirp(clean, parent)
+      await clean.write(current, await source.read(current))
+    }
+  }
+  for (const artifact of artifacts)
+    await copyPath(normalize(artifact.source), normalize(artifact.source), artifact.exclude)
+  return clean
+}
+
 export async function run(input: run.Input): Promise<Ran> {
   const { exec } = input
+  let targetFs: FileSystem.FileSystem = input.fs
+  const nodeCommands = WorkspaceNode.commands(exec.offline ? { fetch: denyFetch } : {})
+  if (exec.isolate) {
+    if (exec.isolate.collect.length) {
+      const collector = await Bash.create({
+        commands: nodeCommands,
+        cwd: exec.cwd,
+        ...(exec.offline ? { fetch: denyFetch } : {}),
+        fs: input.fs,
+        limits: { timeoutMs: exec.timeoutMs },
+        ...(input.python ? { python: input.python } : {}),
+      })
+      for (const hook of exec.isolate.collect)
+        await collector.exec(hook.command, {
+          cwd: exec.cwd,
+          env: exec.env,
+          timeoutMs: hook.timeoutSec * 1000,
+        })
+    }
+    targetFs = await isolateFs(input.fs, exec.isolate.artifacts)
+    await mkdirp(targetFs, exec.cwd)
+  }
   const shell = await Bash.create({
+    commands: nodeCommands,
     cwd: exec.cwd,
     ...(exec.offline ? { fetch: denyFetch } : {}),
-    fs: input.fs,
+    fs: targetFs,
     limits: { timeoutMs: exec.timeoutMs },
     ...(input.python ? { python: input.python } : {}),
   })
@@ -382,7 +479,7 @@ export async function run(input: run.Input): Promise<Ran> {
   })
   return {
     code: ran.exitCode,
-    collected: exec.collect === undefined ? [] : await gather(input.fs, exec.collect),
+    collected: exec.collect === undefined ? [] : await gather(targetFs, exec.collect),
     stderr: ran.stderr,
     stdout: ran.stdout,
   }

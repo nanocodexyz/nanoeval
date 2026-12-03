@@ -2256,6 +2256,7 @@ export class Run extends DurableObject<Env> {
       const seeded = Workspace.seed({ environment, task })
       if (
         seeded.files.length > 0 ||
+        task.environment.workdir !== Workspace.defaultWorkdir ||
         (task.environment.dirs?.length ?? 0) > 0 ||
         Object.keys(seeded.env).length > 0
       )
@@ -2263,7 +2264,11 @@ export class Run extends DurableObject<Env> {
     }
     let row = this.mine(claimed)
     if (row.phase === 'claimed' || row.phase === 'attach') {
-      const instruction = Bytes.toText(await this.blob(task.instruction))
+      const rawInstruction = Bytes.toText(await this.blob(task.instruction))
+      const instruction =
+        task.environment.workdir === Workspace.defaultWorkdir
+          ? rawInstruction
+          : '[Workspace working directory: ' + task.environment.workdir + ']\n\n' + rawInstruction
       await this.agent(row, oracle ? {} : { instruction })
       row = this.mine(row)
     }

@@ -192,6 +192,8 @@ export async function normalize(
   let compose: Eval.Task['compose']
   const dockerfileText =
     item.files['environment/Dockerfile'] && Bytes.toText(item.files['environment/Dockerfile'])
+  const verifierDockerfileText =
+    item.files['tests/Dockerfile'] && Bytes.toText(item.files['tests/Dockerfile'])
   const testText = item.files['tests/test.sh'] && Bytes.toText(item.files['tests/test.sh'])
   const chosen: Eval.Environment['kind'] =
     options.format === 'hybrid'
@@ -199,6 +201,9 @@ export async function normalize(
           ...(dockerfileText === undefined ? {} : { dockerfile: dockerfileText }),
           task,
           ...(testText === undefined ? {} : { tests: testText }),
+          ...(verifierDockerfileText === undefined
+            ? {}
+            : { verifierDockerfile: verifierDockerfileText }),
         }).ok
         ? 'workspace'
         : 'disk'

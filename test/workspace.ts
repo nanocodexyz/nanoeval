@@ -33,10 +33,16 @@ const solutions: [marker: string, right: string, wrong: string][] = [
     'cp message.txt message.upper.txt',
   ],
   ['greeting.txt', "printf 'hello from nanoeval\\n' > greeting.txt", 'echo hi > greeting.txt'],
+  ['count.txt', "wc -w < notes.txt | tr -d ' ' > count.txt", 'echo 0 > count.txt'],
   [
     'offline.txt',
     "out=$(curl -fsS https://93.184.216.34 2>&1 || true); case \"$out\" in *'network access is disabled'*) printf 'offline-ok\\n' > offline.txt ;; esac",
     'echo bad > offline.txt',
+  ],
+  [
+    'sanitizer.py',
+    "cat <<'PY' > sanitizer.py\nimport re\ndef clean(h): return re.sub(r'<script[^>]*>.*?</script>|\\son\\w+=(\"[^\"]*\"|\\'[^\\']*\\')', '', h, flags=re.I|re.S)\nPY",
+    "printf 'def clean(h): return h\\n' > sanitizer.py",
   ],
 ]
 const questions = new Map<string, { right: string; wrong: string }>()
@@ -174,7 +180,7 @@ function scripted(body: {
 }
 
 async function* cases(): AsyncIterable<Dataset.Case> {
-  for (const name of ['extract-todos', 'uppercase-message', 'write-greeting'])
+  for (const name of ['count-words', 'extract-todos', 'uppercase-message', 'write-greeting'])
     yield await Import.readDirectory(Path.join(root, 'tasks', name))
   const rows = Csv.parse(
     Fs.readFileSync(Path.join(root, 'test/fixtures/datasets/gpqa.csv'), 'utf8'),
@@ -215,6 +221,72 @@ async function* cases(): AsyncIterable<Dataset.Case> {
       ),
     },
     id: 'offline-check',
+  }
+  yield {
+    executable: ['solution/solve.sh', 'tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /app\n'),
+      'instruction.md': Bytes.fromText(
+        'Write /app/sanitizer.py defining clean(html) that strips script tags and inline event handlers.\n',
+      ),
+      'solution/solve.sh': Bytes.fromText(
+        "#!/bin/sh\ncat <<'PY' > /app/sanitizer.py\nimport re\ndef clean(h): return re.sub(r'<script[^>]*>.*?</script>|\\son\\w+=(\"[^\"]*\"|\\'[^\\']*\\')', '', h, flags=re.I|re.S)\nPY\n",
+      ),
+      'task.toml': Bytes.fromText(
+        [
+          'schema_version = "1.1"',
+          '[task]',
+          'name = "playwright-xss-check"',
+          'description = "verify Python playwright browser emulation and pytest --ctrf inside isolated verifier"',
+          '[agent]',
+          'timeout_sec = 60',
+          '[verifier]',
+          'timeout_sec = 60',
+          '[[artifacts]]',
+          'source = "/app/sanitizer.py"',
+          '[environment]',
+          'cpus = 1',
+          'memory_mb = 256',
+          'storage_mb = 256',
+        ].join('\n'),
+      ),
+      'tests/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /app\n'),
+      'tests/test_xss.py': Bytes.fromText(
+        [
+          'import sys',
+          'sys.path.insert(0, "/app")',
+          'import sanitizer',
+          'from playwright.sync_api import sync_playwright',
+          '',
+          'def test_blocks_xss_and_keeps_safe_dom():',
+          '    raw = "<div id=\\"msg\\">Hello</div><img src=x onerror=\\"window.pwned = true; alert(1)\\"><script>window.pwned = true</script>"',
+          '    cleaned = sanitizer.clean(raw)',
+          '    with sync_playwright() as p:',
+          '        browser = p.chromium.launch()',
+          '        page = browser.new_page()',
+          '        dialogs = []',
+          '        page.on("dialog", lambda d: dialogs.append(d.message))',
+          '        page.set_content(cleaned)',
+          '        assert page.locator("#msg").inner_text() == "Hello"',
+          '        assert not page.evaluate("window.pwned")',
+          '        assert dialogs == []',
+          '        png = page.screenshot()',
+          '        assert png[:4] == b"\\x89PNG"',
+          '        browser.close()',
+        ].join('\n'),
+      ),
+      'tests/test.sh': Bytes.fromText(
+        [
+          '#!/bin/sh',
+          'if python3 -I -m pytest --ctrf /logs/verifier/ctrf.json /tests/test_xss.py; then',
+          '  echo 1 > /logs/verifier/reward.txt',
+          'else',
+          '  echo 0 > /logs/verifier/reward.txt',
+          'fi',
+        ].join('\n'),
+      ),
+    },
+    id: 'playwright-xss-check',
   }
 }
 

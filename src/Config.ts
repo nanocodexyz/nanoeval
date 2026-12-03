@@ -12,7 +12,6 @@ import * as Price from './Price.ts'
 import type * as Protocol from './Protocol.ts'
 import type * as Sandbox from './Sandbox.ts'
 import * as Slot from './Slot.ts'
-import * as Workspace from './Workspace.ts'
 
 export class InvalidError extends Error {
   override name = 'Config.InvalidError'
@@ -516,22 +515,6 @@ export function rowSec(
     task.agent.timeoutSec +
     task.verifier.timeoutSec * (task.verifier.judge ? 3 : 1)
   )
-}
-
-function workspace(task: Eval.Task, fail: (message: string) => never): void {
-  if (task.verifier.separate)
-    fail(task.name + ' runs its verifier in an environment of its own, which a workspace has not')
-  if (
-    task.environment.kind === 'workspace' &&
-    task.environment.workdir !== Workspace.defaultWorkdir
-  )
-    fail(
-      task.name +
-        ' works in ' +
-        task.environment.workdir +
-        ', and a workspace session starts in ' +
-        Workspace.defaultWorkdir,
-    )
 }
 
 export function oracle(config: Pick<Config, 'agents'>): Agent | undefined {
@@ -1293,7 +1276,6 @@ export function check(config: Config, tasks: readonly Eval.Task[]): void {
               ? 'run it with --backend workspace or --backend hybrid, or import it again with the backend it runs on'
               : 'run it on krun or ns slots, or import it again with --backend dir'),
       )
-    if (inWorkspace) workspace(task, fail)
     if (solved && !task.solution) fail(task.name + ' carries no solution for the oracle')
     if (task.verifier.judge && !config.judge)
       fail(task.name + ' is graded by a model: the run must name a judge')

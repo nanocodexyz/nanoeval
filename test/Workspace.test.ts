@@ -189,13 +189,22 @@ test('a workspace run opens no sandbox and accepts judged and offline tasks whil
     () => Config.check(config(), [{ ...task, verifier: { ...task.verifier, judge: true } }]),
     /the run must name a judge/,
   )
-  assert.throws(
-    () =>
-      Config.check(config(), [
-        { ...task, environment: { ...(task.environment as Eval.Workspace), workdir: '/srv' } },
-      ]),
-    /works in \/srv, and a workspace session starts in \/app/,
-  )
+  Config.check(config(), [
+    { ...task, environment: { ...(task.environment as Eval.Workspace), workdir: '/srv' } },
+  ])
+  Config.check(config(), [
+    {
+      ...task,
+      verifier: {
+        ...task.verifier,
+        separate: {
+          artifacts: [{ exclude: [], source: '/app/greeting.txt' }],
+          collect: [],
+          resources: { cpus: 1, memoryMb: 512, storageMb: 512 },
+        },
+      },
+    },
+  ])
   assert.throws(
     () => Config.check(config(), [{ ...task, environment: { files: task.tests, kind: 'dir' } }]),
     /imported with a dir environment, and the workspace backend runs workspace environments/,
@@ -526,4 +535,140 @@ test('Workspace.eligible and hybrid import split pure workspace tasks from nativ
     'workspace',
   )
   assert.equal(imported.tasks.find((t) => t.name === 'rust-native')?.environment.kind, 'disk')
+})
+
+test('authored Node checks.mjs tasks run end-to-end in a virtual workspace without Docker', async () => {
+  const { options, read } = world()
+  const imported = await Import.cases(
+    Import.directories([Path.join(root, 'tasks/count-words')]),
+    options,
+  )
+  const [task] = imported.tasks
+  assert.equal(task!.environment.kind, 'workspace')
+  const solved = await attempt({ read, solve: true, task: task! })
+  assert.deepEqual(solved.verdict, { reward: 1 }, solved.log)
+  assert.ok(solved.facts.files.includes('checks.json'))
+  const unsolved = await attempt({ read, task: task! })
+  assert.deepEqual(unsolved.verdict, { reward: 0 }, unsolved.log)
+})
+
+test('virtual Node and Playwright emulate a headless browser with DOM, JS, events, XSS, and PNG screenshots', async () => {
+  const fs = MemoryFileSystem.create()
+  const html = [
+    '<html><head><title>App</title></head><body>',
+    '<input id="name" placeholder="Your name" />',
+    "<button id=\"go\" onclick=\"document.getElementById('out').textContent = 'Hi ' + document.getElementById('name').value; window.clicked = true\">Submit</button>",
+    '<div id="out" data-testid="result" style="width: 120px; height: 30px"></div>',
+    '<img src="x" onerror="window.xss = true; alert(\'boom\')" />',
+    '</body></html>',
+  ].join('')
+  const script = [
+    "import assert from 'node:assert/strict'",
+    "import * as Fs from 'node:fs'",
+    "import { chromium } from 'playwright'",
+    'const browser = await chromium.launch()',
+    'const page = await browser.newPage()',
+    'const dialogs = []',
+    "page.on('dialog', (d) => dialogs.push(d.message()))",
+    'await page.setContent(' + JSON.stringify(html) + ')',
+    "assert.equal(await page.title(), 'App')",
+    "assert.equal(await page.evaluate('window.xss'), true)",
+    "assert.deepEqual(dialogs, ['boom'])",
+    "await page.getByPlaceholder('Your name').fill('Ada')",
+    "await page.getByRole('button', { name: 'Submit' }).click()",
+    "assert.equal(await page.getByTestId('result').innerText(), 'Hi Ada')",
+    "assert.equal(await page.evaluate('window.clicked'), true)",
+    "const box = await page.locator('#out').boundingBox()",
+    'assert.equal(box.width, 120)',
+    'assert.equal(box.height, 30)',
+    "await page.screenshot({ path: '/app/shot.png' })",
+    "const png = Fs.readFileSync('/app/shot.png')",
+    'assert.equal(png[0], 137)',
+    'assert.equal(png[1], 80)',
+    "console.log('browser-ok')",
+  ].join('\n')
+  await fs.mkdir('/app')
+  await fs.write('/app/test-browser.mjs', Bytes.fromText(script))
+  const ran = await Workspace.run({
+    exec: {
+      cwd: '/app',
+      env: {},
+      files: [],
+      script: 'node /app/test-browser.mjs',
+      timeoutMs: 10_000,
+    },
+    fs,
+  })
+  assert.equal(ran.code, 0, Workspace.log(ran))
+  assert.match(ran.stdout, /browser-ok/)
+})
+
+test('two-workspace verifier.separate isolates artifacts, honors excludes, and runs collect hooks', async () => {
+  const { options, read } = world()
+  const sepCase: Dataset.Case = {
+    executable: ['tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /workspace\n'),
+      'instruction.md': Bytes.fromText('create keep.txt\n'),
+      'task.toml': Bytes.fromText(
+        [
+          'schema_version = "1.1"',
+          '[task]',
+          'name = "isolated-check"',
+          'description = "verify artifact isolation"',
+          '[agent]',
+          'timeout_sec = 60',
+          '[verifier]',
+          'environment_mode = "separate"',
+          'timeout_sec = 60',
+          '[[verifier.collect]]',
+          'command = "echo collected > /tmp/hook.txt"',
+          'timeout_sec = 10',
+          '[[artifacts]]',
+          'source = "/workspace/out"',
+          'exclude = ["node_modules", "*.pyc"]',
+          '[[artifacts]]',
+          'source = "/tmp/hook.txt"',
+          '[environment]',
+          'cpus = 1',
+          'memory_mb = 256',
+          'storage_mb = 256',
+        ].join('\n'),
+      ),
+      'tests/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /workspace\n'),
+      'tests/test.sh': Bytes.fromText(
+        [
+          '#!/bin/sh',
+          'set -e',
+          'test "$(cat /workspace/out/keep.txt)" = "good"',
+          'test "$(cat /tmp/hook.txt)" = "collected"',
+          'test ! -e /workspace/secret.txt',
+          'test ! -e /workspace/out/node_modules/bad.js',
+          'test ! -e /workspace/out/cache.pyc',
+          'echo 1 > /logs/verifier/reward.txt',
+        ].join('\n'),
+      ),
+    },
+    id: 'isolated-check',
+  }
+  async function* single() {
+    yield sepCase
+  }
+  const imported = await Import.cases(single(), options)
+  const [task] = imported.tasks
+  assert.equal((task!.environment as Eval.Workspace).workdir, '/workspace')
+  assert.ok(task!.verifier.separate)
+  const result = await attempt({
+    read,
+    task: task!,
+    work: async (fs) => {
+      await fs.mkdir('/workspace/out')
+      await fs.mkdir('/workspace/out/node_modules')
+      await fs.write('/workspace/out/keep.txt', Bytes.fromText('good\n'))
+      await fs.write('/workspace/out/node_modules/bad.js', Bytes.fromText('nope\n'))
+      await fs.write('/workspace/out/cache.pyc', Bytes.fromText('nope\n'))
+      await fs.write('/workspace/secret.txt', Bytes.fromText('do not leak\n'))
+    },
+  })
+  assert.deepEqual(result.verdict, { reward: 1 }, result.log)
 })
