@@ -3105,6 +3105,10 @@ async function main(): Promise<void> {
           'a run scaled with --max opens its sandboxes in waves',
         )
       assert.equal(errored, 0, 'no row of a scaled run errored')
+      assert.ok(
+        opened.every((sandbox) => sandbox.state === 'failed' || sandbox.state === 'closed'),
+        'every sandbox the scaled run started is closed when it finishes',
+      )
     }
     if (turnLost) {
       const after = (at: number | undefined) => (at === undefined ? 'never' : at - lostAt! + ' ms')
@@ -3703,7 +3707,7 @@ async function main(): Promise<void> {
           died.runner,
           'a row that was claimed again ends on another runner',
         )
-    } else {
+    } else if (!scaling) {
       const opened = (status['sandboxes'] as { state: string }[]).filter(
         (sandbox) => sandbox.state !== 'failed',
       )
@@ -6396,7 +6400,7 @@ async function main(): Promise<void> {
         )?.handle
         assert.deepEqual(
           leased.map((sandbox) => sandbox.ended),
-          capped || fleet
+          capped || fleet || scaling
             ? [...mock.sandboxes.keys()].map((id) => (id === died ? 'died' : 'terminated'))
             : sooner
               ? ['lapsed', 'terminated']
