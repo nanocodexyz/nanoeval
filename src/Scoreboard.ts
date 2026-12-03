@@ -1,0 +1,544 @@
+export type AttemptOutcome = 'active' | 'errored' | 'failed' | 'passed' | 'unclaimed'
+
+export type RunAttempt = {
+  agent: string
+  error?: string
+  failure?: {
+    kind: string
+    message: string
+  }
+  id: string
+  n: number
+  outcome: AttemptOutcome | null
+  phase?: string
+  reward: number | null
+  task: string
+}
+
+export type RunAgentSummary = {
+  attempts?: number
+  costUsd?: number | null
+  errored?: number
+  failed?: number
+  inputTokens?: number
+  outputTokens?: number
+  passed?: number
+  reasoningTokens?: number
+  routes?: readonly {
+    effort?: string
+    model?: string
+    payer?: string
+    provider?: string
+  }[]
+}
+
+export type RunSnapshot = {
+  agents: Record<string, RunAgentSummary>
+  attempts: readonly RunAttempt[]
+  counts?: {
+    active?: number
+    errored?: number
+    failed?: number
+    passed?: number
+    total?: number
+    unclaimed?: number
+  }
+  createdAt?: number
+  eval?: {
+    name: string
+    version: string
+  }
+  finishedAt?: number | null
+  id: string
+  name?: string
+  nanocode?: {
+    hands?: readonly string[]
+    harness?: string
+  }
+  rerunOf?: string | null
+  reruns?: readonly string[]
+  spend?: {
+    modelUsd?: number
+    sandboxUsd?: number
+    toolsUsd?: number
+  }
+  state?: string
+}
+
+export type ArmGroup = {
+  agent?: string
+  build?: string
+  effort: string
+  id: string
+  kind: 'baseline' | 'cost-sweep' | 'stock'
+  label: string
+  model: string
+  runIds: readonly string[]
+  suite: 'deep-swe' | 'terminal-bench'
+}
+
+export type TaskCounts = {
+  errored: number
+  failed: number
+  passed: number
+  scored: number
+  unclaimed: number
+}
+
+export type ErrorBreakdown = {
+  count: number
+  kind: string
+  sample: string
+}
+
+export type ScoreEntry = {
+  agentVersion: string | null
+  build: string | null
+  ci95: number
+  comparable: boolean
+  costPerPass: number | null
+  costPerTrial: number | null
+  effort: string
+  errored: number
+  errors: readonly ErrorBreakdown[]
+  failed: number
+  harness: string
+  id: string
+  kind: 'baseline' | 'competitor' | 'cost-sweep' | 'stock'
+  label: string
+  model: string
+  pareto: boolean
+  passed: number
+  perTask: Record<string, { passed: number; scored: number }>
+  pooledRate: number | null
+  runIds: readonly string[]
+  score: number
+  scored: number
+  source: 'harbor' | 'nanoeval'
+  state: string
+  tasksCovered: number
+  totalCostUsd: number | null
+  totalRows: number
+  unclaimed: number
+}
+
+export type PerTaskRow = {
+  bestEntries: readonly string[]
+  bestRate: number
+  category: 'cpu' | 'gpu' | 'mcp'
+  rates: Record<string, { passed: number; rate: number; scored: number }>
+  task: string
+}
+
+export type SameTaskComparison = {
+  ahead: number
+  armId: string
+  armLabel: string
+  armScore: number
+  baselineId: string
+  baselineLabel: string
+  baselineScore: number
+  behind: number
+  deltaPoints: number
+  overlapTasks: number
+  tied: number
+}
+
+export type SuiteScoreboard = {
+  comparisons: readonly SameTaskComparison[]
+  entries: readonly ScoreEntry[]
+  oracle: {
+    cheapestPassCoverage: number
+    costPerPass: number | null
+    score: number
+  }
+  perTask: readonly PerTaskRow[]
+  suite: 'deep-swe' | 'terminal-bench'
+  taskCount: number
+  tasks: readonly string[]
+  version: string
+}
+
+export const gpuTasks = new Set(['fp8-rmsnorm-gemm', 'jax-speedrun-gpu', 'math-eval-grader'])
+
+export const mcpTasks = new Set(['medical-claims-processing'])
+
+export function isComparableModel(model: string): boolean {
+  const normalized = model.trim().toLowerCase()
+  const isGpt = normalized.startsWith('gpt-') || normalized.startsWith('gpt ')
+  if (!isGpt) return true
+  return normalized.includes('6.2')
+}
+
+export function normalizeTaskName(raw: string): string {
+  const trimmed = raw.trim()
+  const slash = trimmed.lastIndexOf('/')
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed
+}
+
+export function taskCategory(task: string): 'cpu' | 'gpu' | 'mcp' {
+  if (gpuTasks.has(task)) return 'gpu'
+  if (mcpTasks.has(task)) return 'mcp'
+  return 'cpu'
+}
+
+export function computeTaskMean(
+  perTask: Readonly<Record<string, { passed: number; scored: number }>>,
+): {
+  ci95: number
+  passed: number
+  pooledRate: number | null
+  score: number
+  scored: number
+  tasksCovered: number
+} {
+  const tasks = Object.values(perTask).filter((item) => item.scored > 0)
+  if (tasks.length === 0)
+    return {
+      ci95: 0,
+      passed: 0,
+      pooledRate: null,
+      score: 0,
+      scored: 0,
+      tasksCovered: 0,
+    }
+  let rateSum = 0
+  let varianceSum = 0
+  let passed = 0
+  let scored = 0
+  for (const item of tasks) {
+    const rate = item.passed / item.scored
+    rateSum += rate
+    passed += item.passed
+    scored += item.scored
+    if (item.scored > 1) varianceSum += (rate * (1 - rate)) / (item.scored - 1)
+  }
+  const count = tasks.length
+  return {
+    ci95: (1.96 * Math.sqrt(varianceSum)) / count,
+    passed,
+    pooledRate: scored > 0 ? passed / scored : null,
+    score: rateSum / count,
+    scored,
+    tasksCovered: count,
+  }
+}
+
+export function normalizeErrorSample(message: string): string {
+  const singleLine = message.replace(/\s+/g, ' ').trim()
+  if (singleLine.includes('429')) return 'HTTP 429 rate/spend limit'
+  if (singleLine.includes('CERTIFICATE_VERIFY_FAILED'))
+    return 'Verifier SSL certificate verify failed'
+  if (singleLine.includes('sandbox of runner') && singleLine.includes('ended after'))
+    return 'Runner sandbox lease expired mid-attempt'
+  if (singleLine.includes('not set up for the krun backend'))
+    return 'Remote runner missing krun sandbox setup'
+  if (singleLine.includes('separate/up')) return 'krun slot boot ENOENT (separate/up)'
+  if (singleLine.includes('lost its runner')) return 'Runner lease lost during attempt'
+  if (singleLine.includes('530')) return 'HTTP 530 tunnel/origin error'
+  return singleLine.slice(0, 96)
+}
+
+function outcomePriority(outcome: AttemptOutcome | null): number {
+  if (outcome === 'passed' || outcome === 'failed') return 4
+  if (outcome === 'active') return 3
+  if (outcome === 'unclaimed') return 2
+  return 1
+}
+
+export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]): ScoreEntry {
+  const ordered = group.runIds
+    .map((id) => runs.find((run) => run.id === id || run.id.startsWith(id)))
+    .filter((run): run is RunSnapshot => run !== undefined)
+
+  const slots = new Map<string, RunAttempt>()
+  const errorCounts = new Map<string, { count: number; kind: string; sample: string }>()
+  let totalCostUsd = 0
+  let hasCost = false
+  let inferredBuild = group.build ?? null
+  let anyRunning = false
+
+  for (const run of ordered) {
+    if (run.state === 'running') anyRunning = true
+    if (!inferredBuild && run.nanocode?.harness) {
+      const match = /nanocode ([0-9a-f]{7,12})/.exec(run.nanocode.harness)
+      if (match) inferredBuild = match[1]!
+    }
+
+    const agentKeys = group.agent ? [group.agent] : Object.keys(run.agents)
+    let matchedAgentCost = false
+    for (const key of agentKeys) {
+      const summary = run.agents[key]
+      if (summary && typeof summary.costUsd === 'number' && Number.isFinite(summary.costUsd)) {
+        totalCostUsd += summary.costUsd
+        hasCost = true
+        matchedAgentCost = true
+      }
+    }
+    if (!matchedAgentCost && !group.agent && typeof run.spend?.modelUsd === 'number') {
+      totalCostUsd += run.spend.modelUsd
+      hasCost = true
+    }
+
+    for (const attempt of run.attempts) {
+      if (group.agent && attempt.agent !== group.agent) continue
+      const task = normalizeTaskName(attempt.task)
+      const slotKey = attempt.agent + '|' + task + '|' + attempt.n
+      const existing = slots.get(slotKey)
+      const nextOutcome = attempt.outcome ?? 'unclaimed'
+      const prevOutcome = existing?.outcome ?? null
+      if (!existing || outcomePriority(nextOutcome) >= outcomePriority(prevOutcome)) {
+        slots.set(slotKey, { ...attempt, outcome: nextOutcome, task })
+      }
+      if (nextOutcome === 'errored') {
+        const kind = attempt.failure?.kind ?? 'errored'
+        const rawMsg = attempt.failure?.message ?? attempt.error ?? 'unspecified error'
+        const sample = normalizeErrorSample(rawMsg)
+        const key = kind + '|' + sample
+        const entry = errorCounts.get(key)
+        if (entry) entry.count += 1
+        else errorCounts.set(key, { count: 1, kind, sample })
+      }
+    }
+  }
+
+  const perTask: Record<string, { passed: number; scored: number }> = {}
+  let errored = 0
+  let failed = 0
+  let passed = 0
+  let unclaimed = 0
+  let active = 0
+
+  for (const attempt of slots.values()) {
+    const task = attempt.task
+    if (attempt.outcome === 'passed' || attempt.outcome === 'failed') {
+      const bucket = perTask[task] ?? { passed: 0, scored: 0 }
+      bucket.scored += 1
+      if (attempt.outcome === 'passed') {
+        bucket.passed += 1
+        passed += 1
+      } else {
+        failed += 1
+      }
+      perTask[task] = bucket
+    } else if (attempt.outcome === 'errored') {
+      errored += 1
+    } else if (attempt.outcome === 'active') {
+      active += 1
+    } else {
+      unclaimed += 1
+    }
+  }
+
+  const stats = computeTaskMean(perTask)
+  const scored = passed + failed
+  const totalRows = slots.size
+  const cost = hasCost ? totalCostUsd : null
+  const costPerTrial = cost !== null && scored > 0 ? cost / scored : null
+  const costPerPass = cost !== null && passed > 0 ? cost / passed : null
+  const errors = [...errorCounts.values()].sort((left, right) => right.count - left.count)
+  const state = anyRunning || active > 0 || unclaimed > 0 ? 'running' : 'finished'
+
+  return {
+    agentVersion: inferredBuild ? 'nanocode ' + inferredBuild : null,
+    build: inferredBuild,
+    ci95: stats.ci95,
+    comparable: isComparableModel(group.model),
+    costPerPass,
+    costPerTrial,
+    effort: group.effort,
+    errored,
+    errors,
+    failed,
+    harness: 'nanocode',
+    id: group.id,
+    kind: group.kind,
+    label: group.label,
+    model: group.model,
+    pareto: false,
+    passed,
+    perTask,
+    pooledRate: stats.pooledRate,
+    runIds: ordered.map((run) => run.id),
+    score: stats.score,
+    scored,
+    source: 'nanoeval',
+    state,
+    tasksCovered: stats.tasksCovered,
+    totalCostUsd: cost,
+    totalRows,
+    unclaimed: unclaimed + active,
+  }
+}
+
+export function markPareto(entries: readonly ScoreEntry[], minTasks: number): ScoreEntry[] {
+  const eligible = entries.filter(
+    (entry) =>
+      entry.comparable &&
+      entry.costPerPass !== null &&
+      entry.costPerPass > 0 &&
+      entry.tasksCovered >= minTasks,
+  )
+  const paretoIds = new Set<string>()
+  for (const candidate of eligible) {
+    const dominated = eligible.some(
+      (other) =>
+        other.id !== candidate.id &&
+        other.score >= candidate.score &&
+        other.costPerPass! <= candidate.costPerPass! &&
+        (other.score > candidate.score || other.costPerPass! < candidate.costPerPass!),
+    )
+    if (!dominated) paretoIds.add(candidate.id)
+  }
+  return entries.map((entry) => ({ ...entry, pareto: paretoIds.has(entry.id) }))
+}
+
+export function buildPerTaskMatrix(input: {
+  entries: readonly ScoreEntry[]
+  tasks: readonly string[]
+}): {
+  oracle: {
+    cheapestPassCoverage: number
+    costPerPass: number | null
+    score: number
+  }
+  perTask: PerTaskRow[]
+} {
+  const comparable = input.entries.filter((entry) => entry.comparable)
+  const perTask: PerTaskRow[] = []
+  let bestRateSum = 0
+  let oracleCostNum = 0
+  let oracleCostDen = 0
+  let anyPassedTasks = 0
+
+  for (const task of input.tasks) {
+    const rates: Record<string, { passed: number; rate: number; scored: number }> = {}
+    let bestRate = 0
+    let bestEntries: string[] = []
+    let bestCostPerTrial: number | null = null
+    let taskPassedOnce = false
+
+    for (const entry of input.entries) {
+      const bucket = entry.perTask[task]
+      if (!bucket || bucket.scored === 0) continue
+      const rate = bucket.passed / bucket.scored
+      rates[entry.id] = { passed: bucket.passed, rate, scored: bucket.scored }
+    }
+
+    for (const entry of comparable) {
+      const bucket = entry.perTask[task]
+      if (!bucket || bucket.scored === 0) continue
+      const rate = bucket.passed / bucket.scored
+      if (bucket.passed > 0) taskPassedOnce = true
+      if (rate > bestRate + 1e-9) {
+        bestRate = rate
+        bestEntries = [entry.id]
+        bestCostPerTrial = entry.costPerTrial
+      } else if (Math.abs(rate - bestRate) <= 1e-9 && rate > 0) {
+        bestEntries.push(entry.id)
+        if (
+          entry.costPerTrial !== null &&
+          (bestCostPerTrial === null || entry.costPerTrial < bestCostPerTrial)
+        ) {
+          bestCostPerTrial = entry.costPerTrial
+        }
+      }
+    }
+
+    bestRateSum += bestRate
+    if (taskPassedOnce) anyPassedTasks += 1
+    if (bestCostPerTrial !== null && bestRate > 0) {
+      oracleCostNum += bestCostPerTrial
+      oracleCostDen += bestRate
+    }
+
+    perTask.push({
+      bestEntries,
+      bestRate,
+      category: taskCategory(task),
+      rates,
+      task,
+    })
+  }
+
+  const count = input.tasks.length || 1
+  return {
+    oracle: {
+      cheapestPassCoverage: anyPassedTasks / count,
+      costPerPass: oracleCostDen > 0 ? oracleCostNum / oracleCostDen : null,
+      score: bestRateSum / count,
+    },
+    perTask,
+  }
+}
+
+export function compareSameTasks(arm: ScoreEntry, baseline: ScoreEntry): SameTaskComparison {
+  const overlap = Object.keys(arm.perTask).filter(
+    (task) => (arm.perTask[task]?.scored ?? 0) > 0 && (baseline.perTask[task]?.scored ?? 0) > 0,
+  )
+  let armSum = 0
+  let baseSum = 0
+  let ahead = 0
+  let behind = 0
+  let tied = 0
+
+  for (const task of overlap) {
+    const armBucket = arm.perTask[task]!
+    const baseBucket = baseline.perTask[task]!
+    const armRate = armBucket.passed / armBucket.scored
+    const baseRate = baseBucket.passed / baseBucket.scored
+    armSum += armRate
+    baseSum += baseRate
+    if (armRate > baseRate + 1e-9) ahead += 1
+    else if (baseRate > armRate + 1e-9) behind += 1
+    else tied += 1
+  }
+
+  const count = overlap.length
+  const armScore = count > 0 ? armSum / count : 0
+  const baselineScore = count > 0 ? baseSum / count : 0
+  return {
+    ahead,
+    armId: arm.id,
+    armLabel: arm.label,
+    armScore,
+    baselineId: baseline.id,
+    baselineLabel: baseline.label,
+    baselineScore,
+    behind,
+    deltaPoints: (armScore - baselineScore) * 100,
+    overlapTasks: count,
+    tied,
+  }
+}
+
+export function assembleSuite(input: {
+  comparisons?: readonly { armId: string; baselineId: string }[]
+  entries: readonly ScoreEntry[]
+  suite: 'deep-swe' | 'terminal-bench'
+  tasks: readonly string[]
+  version: string
+}): SuiteScoreboard {
+  const minParetoTasks = Math.ceil(input.tasks.length * 0.95)
+  const marked = markPareto(input.entries, minParetoTasks).sort(
+    (left, right) => right.score - left.score,
+  )
+  const matrix = buildPerTaskMatrix({ entries: marked, tasks: input.tasks })
+  const byId = new Map(marked.map((entry) => [entry.id, entry]))
+  const comparisons: SameTaskComparison[] = []
+  for (const pair of input.comparisons ?? []) {
+    const arm = byId.get(pair.armId)
+    const baseline = byId.get(pair.baselineId)
+    if (arm && baseline) comparisons.push(compareSameTasks(arm, baseline))
+  }
+  return {
+    comparisons,
+    entries: marked,
+    oracle: matrix.oracle,
+    perTask: matrix.perTask,
+    suite: input.suite,
+    taskCount: input.tasks.length,
+    tasks: [...input.tasks],
+    version: input.version,
+  }
+}

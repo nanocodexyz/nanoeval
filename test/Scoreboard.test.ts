@@ -1,0 +1,208 @@
+import * as Assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import * as Scoreboard from '../src/Scoreboard.ts'
+
+describe('Scoreboard', () => {
+  it('flags GPT-6.2 models as comparable and older GPT versions as non-comparable', () => {
+    Assert.equal(Scoreboard.isComparableModel('GPT-6.2 Sol'), true)
+    Assert.equal(Scoreboard.isComparableModel('gpt-6.2-astra'), true)
+    Assert.equal(Scoreboard.isComparableModel('Claude Opus 5.5'), true)
+    Assert.equal(Scoreboard.isComparableModel('Gemini 4 Carbon'), true)
+    Assert.equal(Scoreboard.isComparableModel('GPT-6.1 Sol'), false)
+    Assert.equal(Scoreboard.isComparableModel('gpt-6-astra'), false)
+    Assert.equal(Scoreboard.isComparableModel('gpt-5.6-sol'), false)
+  })
+
+  it('computes tbench task-mean accuracy and 95% CI', () => {
+    const stats = Scoreboard.computeTaskMean({
+      a: { passed: 5, scored: 5 },
+      b: { passed: 0, scored: 5 },
+      c: { passed: 3, scored: 5 },
+      d: { passed: 2, scored: 5 },
+    })
+    Assert.equal(stats.tasksCovered, 4)
+    Assert.equal(stats.passed, 10)
+    Assert.equal(stats.scored, 20)
+    Assert.equal(Number(stats.score.toFixed(4)), 0.5)
+    Assert.ok(stats.ci95 > 0.14 && stats.ci95 < 0.19)
+  })
+
+  it('merges parent runs and reruns by (agent, task, n) preferring scored attempts', () => {
+    const parent: Scoreboard.RunSnapshot = {
+      agents: { 'nc-sol': { costUsd: 10 } },
+      attempts: [
+        {
+          agent: 'nc-sol',
+          id: 'a1',
+          n: 1,
+          outcome: 'passed',
+          reward: 1,
+          task: 'terminal-bench/t1',
+        },
+        {
+          agent: 'nc-sol',
+          failure: { kind: 'environment', message: 'HTTP 429 limit' },
+          id: 'a2',
+          n: 2,
+          outcome: 'errored',
+          reward: null,
+          task: 'terminal-bench/t1',
+        },
+        {
+          agent: 'nc-sol',
+          id: 'a3',
+          n: 1,
+          outcome: 'failed',
+          reward: 0,
+          task: 'terminal-bench/t2',
+        },
+      ],
+      id: 'run-parent-1',
+      nanocode: { harness: 'nanocode-ts abc on nanocode f3ae975a0cad' },
+      state: 'finished',
+    }
+    const rerun: Scoreboard.RunSnapshot = {
+      agents: { 'nc-sol': { costUsd: 5 } },
+      attempts: [
+        {
+          agent: 'nc-sol',
+          id: 'b1',
+          n: 2,
+          outcome: 'passed',
+          reward: 1,
+          task: 'terminal-bench/t1',
+        },
+      ],
+      id: 'run-rerun-2',
+      rerunOf: 'run-parent-1',
+      state: 'finished',
+    }
+
+    const merged = Scoreboard.mergeNanoevalGroup(
+      {
+        agent: 'nc-sol',
+        effort: 'max',
+        id: 'nc-sol-max',
+        kind: 'stock',
+        label: 'nanocode + GPT-6.2 Sol',
+        model: 'GPT-6.2 Sol',
+        runIds: ['run-parent-1', 'run-rerun-2'],
+        suite: 'terminal-bench',
+      },
+      [parent, rerun],
+    )
+
+    Assert.equal(merged.build, 'f3ae975a0cad')
+    Assert.equal(merged.passed, 2)
+    Assert.equal(merged.failed, 1)
+    Assert.equal(merged.errored, 0)
+    Assert.equal(merged.scored, 3)
+    Assert.equal(merged.totalCostUsd, 15)
+    Assert.equal(merged.costPerPass, 7.5)
+    Assert.equal(merged.score, 0.5)
+    Assert.equal(merged.errors.length, 1)
+    Assert.equal(merged.errors[0]?.sample, 'HTTP 429 rate/spend limit')
+
+    const pendingRerun: Scoreboard.RunSnapshot = {
+      agents: { 'nc-sol': { costUsd: 0 } },
+      attempts: [
+        {
+          agent: 'nc-sol',
+          id: 'c1',
+          n: 2,
+          outcome: 'unclaimed',
+          reward: null,
+          task: 'terminal-bench/t1',
+        },
+      ],
+      id: 'run-rerun-pending',
+      rerunOf: 'run-parent-1',
+      state: 'running',
+    }
+    const mergedPending = Scoreboard.mergeNanoevalGroup(
+      {
+        agent: 'nc-sol',
+        effort: 'max',
+        id: 'nc-sol-pending',
+        kind: 'cost-sweep',
+        label: 'nanocode pending',
+        model: 'GPT-6.2 Sol',
+        runIds: ['run-parent-1', 'run-rerun-pending'],
+        suite: 'terminal-bench',
+      },
+      [parent, pendingRerun],
+    )
+    Assert.equal(mergedPending.unclaimed, 1)
+    Assert.equal(mergedPending.errored, 0)
+    Assert.equal(mergedPending.state, 'running')
+  })
+
+  it('computes Pareto frontier and same-task comparisons over comparable entries only', () => {
+    const tasks = ['t1', 't2']
+    const makeEntry = (
+      id: string,
+      model: string,
+      score: number,
+      costPerPass: number,
+      t1Pass: number,
+      t2Pass: number,
+    ): Scoreboard.ScoreEntry => ({
+      agentVersion: null,
+      build: null,
+      ci95: 0,
+      comparable: Scoreboard.isComparableModel(model),
+      costPerPass,
+      costPerTrial: costPerPass * score,
+      effort: 'max',
+      errored: 0,
+      errors: [],
+      failed: 10 - t1Pass - t2Pass,
+      harness: 'test',
+      id,
+      kind: 'competitor',
+      label: id,
+      model,
+      pareto: false,
+      passed: t1Pass + t2Pass,
+      perTask: {
+        t1: { passed: t1Pass, scored: 5 },
+        t2: { passed: t2Pass, scored: 5 },
+      },
+      pooledRate: score,
+      runIds: [],
+      score,
+      scored: 10,
+      source: 'harbor',
+      state: 'finished',
+      tasksCovered: 2,
+      totalCostUsd: costPerPass * (t1Pass + t2Pass),
+      totalRows: 10,
+      unclaimed: 0,
+    })
+
+    const suite = Scoreboard.assembleSuite({
+      comparisons: [{ armId: 'nc', baselineId: 'codex' }],
+      entries: [
+        makeEntry('fusion', 'Copilot Fusion', 0.8, 8, 5, 3),
+        makeEntry('codex', 'GPT-6.2 Sol', 0.6, 2, 3, 3),
+        makeEntry('nc', 'GPT-6.2 Sol', 0.7, 3, 4, 3),
+        makeEntry('old-gpt', 'GPT-6.1 Sol', 0.9, 1, 5, 4),
+        makeEntry('dominated', 'Claude Opus 5.5', 0.7, 20, 4, 3),
+      ],
+      suite: 'terminal-bench',
+      tasks,
+      version: '4.1.0',
+    })
+
+    const byId = new Map(suite.entries.map((entry) => [entry.id, entry]))
+    Assert.equal(byId.get('fusion')?.pareto, true)
+    Assert.equal(byId.get('codex')?.pareto, true)
+    Assert.equal(byId.get('nc')?.pareto, true)
+    Assert.equal(byId.get('old-gpt')?.pareto, false)
+    Assert.equal(byId.get('dominated')?.pareto, false)
+    Assert.equal(suite.oracle.score, 0.8)
+    Assert.equal(suite.comparisons[0]?.ahead, 1)
+    Assert.equal(suite.comparisons[0]?.tied, 1)
+    Assert.equal(Number(suite.comparisons[0]?.deltaPoints.toFixed(4)), 10)
+  })
+})
