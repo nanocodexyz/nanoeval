@@ -205,4 +205,55 @@ describe('Scoreboard', () => {
     Assert.equal(suite.comparisons[0]?.tied, 1)
     Assert.equal(Number(suite.comparisons[0]?.deltaPoints.toFixed(4)), 10)
   })
+
+  it('preserves explicit Pi harness metadata without leaking nanocode build SHAs', () => {
+    Assert.equal(Scoreboard.isPiHarness('Pi'), true)
+    Assert.equal(Scoreboard.isPiHarness('pi-coding-agent'), true)
+    Assert.equal(Scoreboard.isPiHarness('nanocode'), false)
+    Assert.equal(Scoreboard.isPiHarness('GitHub Copilot'), false)
+
+    const piRun: Scoreboard.RunSnapshot = {
+      agents: { 'pi-sol': { costUsd: 4.5 } },
+      attempts: [
+        {
+          agent: 'pi-sol',
+          id: 'a1',
+          n: 1,
+          outcome: 'passed',
+          reward: 1,
+          task: 'terminal-bench/t1',
+        },
+        {
+          agent: 'pi-sol',
+          id: 'a2',
+          n: 1,
+          outcome: 'failed',
+          reward: 0,
+          task: 'terminal-bench/t2',
+        },
+      ],
+      id: 'run-pi-1',
+      nanocode: { harness: 'nanocode a648294' },
+      state: 'finished',
+    }
+    const entry = Scoreboard.mergeNanoevalGroup(
+      {
+        agent: 'pi-sol',
+        effort: 'max',
+        harness: 'Pi',
+        id: 'pi-sol-tb41',
+        kind: 'competitor',
+        label: 'Pi · GPT-6.2 Sol',
+        model: 'GPT-6.2 Sol',
+        runIds: ['run-pi-1'],
+        suite: 'terminal-bench',
+      },
+      [piRun],
+    )
+    Assert.equal(entry.harness, 'Pi')
+    Assert.equal(entry.build, null)
+    Assert.equal(entry.agentVersion, 'Pi')
+    Assert.equal(entry.score, 0.5)
+    Assert.equal(entry.costPerPass, 4.5)
+  })
 })

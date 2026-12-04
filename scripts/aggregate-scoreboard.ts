@@ -618,6 +618,7 @@ function fmtUsd(value: number | null | undefined): string {
 
 function seriesColor(entry: Scoreboard.ScoreEntry): string {
   if (entry.harness === 'nanocode') return '#0f766e'
+  if (Scoreboard.isPiHarness(entry.harness)) return '#d97706'
   const lower = entry.harness.toLowerCase()
   if (lower.includes('copilot')) return '#7c3aed'
   if (lower.includes('claude')) return '#c2410c'
@@ -735,7 +736,9 @@ function renderParetoSvg(tb41: Scoreboard.SuiteScoreboard): string {
   }
 
   const labelIds = new Set([
-    ...points.filter((p) => p.harness === 'nanocode').map((p) => p.id),
+    ...points
+      .filter((p) => p.harness === 'nanocode' || Scoreboard.isPiHarness(p.harness))
+      .map((p) => p.id),
     ...paretoPts.map((p) => p.id),
     'harbor-tb41-claude-code-opus-5-5-max',
     'harbor-tb41-claude-code-fable-5-2-max',
@@ -761,7 +764,9 @@ function renderParetoSvg(tb41: Scoreboard.SuiteScoreboard): string {
     const cy = yPos(pt.score)
     const color = seriesColor(pt)
     const isNc = pt.harness === 'nanocode'
-    const radius = isNc ? 6.5 : 4.5
+    const isPi = Scoreboard.isPiHarness(pt.harness)
+    const isFeatured = isNc || isPi
+    const radius = isNc ? 6.5 : isPi ? 6 : 4.5
     parts.push(
       '<circle cx="' +
         cx.toFixed(1) +
@@ -772,7 +777,7 @@ function renderParetoSvg(tb41: Scoreboard.SuiteScoreboard): string {
         '" fill="' +
         color +
         '" fill-opacity="' +
-        (isNc ? '0.95' : '0.78') +
+        (isFeatured ? '0.95' : '0.78') +
         '" stroke="#ffffff" stroke-width="1.2"><title>' +
         escapeHtml(
           pt.label +
@@ -796,8 +801,23 @@ function renderParetoSvg(tb41: Scoreboard.SuiteScoreboard): string {
             .replace(' (stock)', '')
             .replace(' (partial)', '*')
             .replace(' (08fde1c baseline)', ' 08fde')
-        : pt.model.replace('Copilot ', '') + (pt.harness === 'Codex' ? ' (Codex)' : '')
-      labels.push({ anchor, color, cx, cy, isNc, text: shortLabel, x: cx + dx, y: cy + 3.5 })
+        : isPi
+          ? pt.label
+              .replace(/^Pi · /i, 'Pi ')
+              .replace('Claude ', '')
+              .replace(' (stock)', '')
+              .replace(' (partial)', '*')
+          : pt.model.replace('Copilot ', '') + (pt.harness === 'Codex' ? ' (Codex)' : '')
+      labels.push({
+        anchor,
+        color,
+        cx,
+        cy,
+        isNc: isFeatured,
+        text: shortLabel,
+        x: cx + dx,
+        y: cy + 3.5,
+      })
     }
   }
   labels.sort((a, b) => a.y - b.y)
@@ -870,9 +890,15 @@ function renderCostSweepSvg(entries: readonly Scoreboard.ScoreEntry[]): string {
   entries.forEach((entry, index) => {
     const y = padT + index * rowH
     const barW = Math.max(2, Math.min(1, entry.score / 0.75) * plotW)
-    const color = entry.harness === 'nanocode' ? '#0f766e' : '#374151'
+    const color =
+      entry.harness === 'nanocode'
+        ? '#0f766e'
+        : Scoreboard.isPiHarness(entry.harness)
+          ? '#d97706'
+          : '#374151'
     const shortLabel = entry.label
       .replace('nanocode · GPT-6.2 Sol ', 'nc Sol ')
+      .replace(/^Pi · GPT-6\.2 Sol/i, 'Pi Sol')
       .replace('subagents off, ', 'nosub ')
       .replace('08fde1c baseline', '08fde1c')
       .replace('Codex · GPT-6.2 Sol · max', 'Codex 0.169 Sol (max)')
@@ -919,7 +945,9 @@ export function renderHtml(input: {
 }): string {
   const { costSweep, deepswe, generatedAt, tb41, title } = input
   const dateOnly = generatedAt.slice(0, 10)
-  const ncTb41 = tb41.entries.filter((entry) => entry.source === 'nanoeval')
+  const ncTb41 = tb41.entries.filter((entry) => entry.harness === 'nanocode')
+  const piTb41 = tb41.entries.filter((entry) => Scoreboard.isPiHarness(entry.harness))
+  const nanoevalTb41 = tb41.entries.filter((entry) => entry.source === 'nanoeval')
   const bestNc = [...ncTb41]
     .filter((entry) => entry.tasksCovered >= 40)
     .sort((a, b) => b.score - a.score)[0]
@@ -928,25 +956,42 @@ export function renderHtml(input: {
     .filter((entry) => entry.harness === 'nanocode' && entry.costPerPass !== null)
     .sort((a, b) => (a.costPerPass ?? 999) - (b.costPerPass ?? 999))[0]
   const topDeepSwe = deepswe.entries.find((entry) => entry.source === 'harbor' && entry.comparable)
-  const ncDeepSwe = deepswe.entries.filter((entry) => entry.source === 'nanoeval')
+  const ncDeepSwe = deepswe.entries.filter((entry) => entry.harness === 'nanocode')
+  const piDeepSwe = deepswe.entries.filter((entry) => Scoreboard.isPiHarness(entry.harness))
 
   const comparableTb41 = tb41.entries.filter(
     (entry) => entry.comparable && (entry.source === 'nanoeval' || entry.score >= 0.35),
   )
   const excludedTb41Count = tb41.entries.filter((entry) => !entry.comparable).length
 
+  const piMatrixCols = piTb41
+    .filter((entry) => entry.tasksCovered > 0)
+    .slice(0, 5)
+    .map((entry) => ({
+      id: entry.id,
+      label:
+        'Pi ' +
+        entry.model
+          .replace('GPT-6.2 ', '')
+          .replace('Claude ', '')
+          .replace(' 5.5', '')
+          .replace(' 5.2', ''),
+    }))
   const matrixCols: { id: string; label: string }[] = [
-    { id: 'harbor-tb41-github-copilot-copilot-fusion-max', label: 'Fusion' },
-    { id: 'harbor-tb41-claude-code-opus-5-5-max', label: 'CC Opus 5.5' },
-    { id: 'harbor-tb41-claude-code-fable-5-2-max', label: 'CC Fable 5.2' },
-    { id: 'harbor-tb41-claude-code-sonnet-5-5-max', label: 'CC Sonnet 5.5' },
-    { id: 'harbor-tb41-antigravity-cli-gemini-4-carbon-high', label: 'AG Carbon' },
-    { id: 'harbor-tb41-codex-gpt-6-2-astra-max', label: 'Codex Astra' },
-    { id: 'harbor-tb41-codex-gpt-6-2-sol-max', label: 'Codex Sol' },
-    { id: 'nc-astra-e978', label: 'nc Astra' },
-    { id: 'nc-sol-e978', label: 'nc Sol' },
-    { id: 'nc-opus-fccf16d', label: 'nc Opus' },
-  ].filter((col) => tb41.entries.some((entry) => entry.id === col.id))
+    ...[
+      { id: 'harbor-tb41-github-copilot-copilot-fusion-max', label: 'Fusion' },
+      { id: 'harbor-tb41-claude-code-opus-5-5-max', label: 'CC Opus 5.5' },
+      { id: 'harbor-tb41-claude-code-fable-5-2-max', label: 'CC Fable 5.2' },
+      { id: 'harbor-tb41-claude-code-sonnet-5-5-max', label: 'CC Sonnet 5.5' },
+      { id: 'harbor-tb41-antigravity-cli-gemini-4-carbon-high', label: 'AG Carbon' },
+      { id: 'harbor-tb41-codex-gpt-6-2-astra-max', label: 'Codex Astra' },
+      { id: 'harbor-tb41-codex-gpt-6-2-sol-max', label: 'Codex Sol' },
+      { id: 'nc-astra-e978', label: 'nc Astra' },
+      { id: 'nc-sol-e978', label: 'nc Sol' },
+      { id: 'nc-opus-fccf16d', label: 'nc Opus' },
+    ].filter((col) => tb41.entries.some((entry) => entry.id === col.id)),
+    ...piMatrixCols,
+  ]
 
   const standingRows = comparableTb41
     .map((entry) => {
@@ -1131,7 +1176,7 @@ export function renderHtml(input: {
     )
     .join('\n')
 
-  const errorRows = ncTb41
+  const errorRows = nanoevalTb41
     .filter((entry) => entry.errors.length > 0 || entry.errored > 0 || entry.unclaimed > 0)
     .map((entry) => {
       const top = entry.errors
@@ -1186,7 +1231,7 @@ export function renderHtml(input: {
     '</h1>\n' +
     '        <p class="dek">' +
     escapeHtml(
-      'Full 66-task Terminal-Bench 4.1 and 113-task DeepSWE v1.1 Harbor v4.1.0 baselines joined cleanly against all live nanocode arms and the GPT-6.2 Sol cost-per-pass effort sweep.',
+      'Full 66-task Terminal-Bench 4.1 and 113-task DeepSWE v1.1 Harbor v4.1.0 baselines joined cleanly against all live nanocode and Pi harness arms plus the GPT-6.2 Sol cost-per-pass effort sweep.',
     ) +
     '</p>\n' +
     '        <p class="byline">nanocode 1.0 Evals · <time datetime="' +
@@ -1197,7 +1242,7 @@ export function renderHtml(input: {
     '      </header>\n' +
     '      <article class="doc" data-template="brief">\n' +
     '        <h2 id="summary">Summary</h2>\n' +
-    '        <p>Every competitor entry in this report is pulled directly from Harbor Hub (69 Terminal-Bench 4.1 leaderboard rows covering all 22,770 trials across 66 tasks with zero missing joins, and all public DeepSWE v1.1 jobs across 113 tasks). No competitor harnesses were re-run. Older GPT releases prior to GPT-6.2 (' +
+    '        <p>Native competitor baselines (Copilot Fusion, Codex, Claude Code, Antigravity CLI) are pulled directly from Harbor Hub (69 Terminal-Bench 4.1 leaderboard rows covering all 22,770 trials across 66 tasks with zero missing joins, and all public DeepSWE v1.1 jobs across 113 tasks). Harbor Hub currently has zero public Pi Terminal-Bench 4.1 jobs (and one non-comparable DeepSWE job on GPT-6 Astra), so Pi comparison arms across GPT-6.2 and Claude are ingested live alongside nanocode as they land. Older GPT releases prior to GPT-6.2 (' +
     excludedTb41Count +
     ' Terminal-Bench entries) are excluded from Pareto and oracle comparisons.</p>\n' +
     '        <dl class="figures">\n' +
@@ -1259,9 +1304,10 @@ export function renderHtml(input: {
     ' (' +
     escapeHtml(fmtPct(tb41.oracle.cheapestPassCoverage)) +
     ' of tasks solved at least once).</p>\n' +
-    '        <figure class="chart l-page" data-series="5">\n' +
+    '        <figure class="chart l-page" data-series="6">\n' +
     '          <ul class="chart-key">\n' +
     '            <li><span class="swatch" aria-hidden="true"></span>nanocode</li>\n' +
+    '            <li><span class="swatch fill-line" aria-hidden="true"></span>Pi</li>\n' +
     '            <li><span class="swatch fill-quiet" aria-hidden="true"></span>Codex (GPT-6.2)</li>\n' +
     '            <li><span class="swatch fill-line" aria-hidden="true"></span>Claude Code</li>\n' +
     '            <li><span class="swatch fill-quiet" aria-hidden="true"></span>Antigravity CLI</li>\n' +
@@ -1283,11 +1329,11 @@ export function renderHtml(input: {
     standingRows +
     '\n          </tbody>\n' +
     '        </table>\n' +
-    '        <h3 id="h2h">Same-task head-to-head vs Harbor competitors</h3>\n' +
+    '        <h3 id="h2h">Same-task head-to-head across harnesses</h3>\n' +
     '        <table class="l-outset">\n' +
-    '          <caption>nanocode arms compared against same-model Harbor baselines on exact overlapping tasks.</caption>\n' +
+    '          <caption>nanocode and Pi arms compared against same-model native Harbor baselines (and nanocode vs Pi) on exact overlapping tasks.</caption>\n' +
     '          <thead>\n' +
-    '            <tr><th>nanocode arm</th><th>Harbor baseline</th><th class="n">Overlap</th><th class="n">nanocode</th><th class="n">Baseline</th><th class="n">Delta</th><th class="n">W / T / L</th></tr>\n' +
+    '            <tr><th>Arm</th><th>Comparison baseline</th><th class="n">Overlap</th><th class="n">nanocode</th><th class="n">Baseline</th><th class="n">Delta</th><th class="n">W / T / L</th></tr>\n' +
     '          </thead>\n' +
     '          <tbody>\n' +
     h2hRows +
@@ -1343,7 +1389,7 @@ export function renderHtml(input: {
     '\n          </tbody>\n' +
     '        </table>\n' +
     '        <h2 id="errors">Infrastructure errors and coverage gaps</h2>\n' +
-    '        <p>Tracked infrastructure errors across nanocode runs (never counted as model failures). Full 66/66 Terminal-Bench 4.1 coverage requires closing the 3 GPU tasks (<code>fp8-rmsnorm-gemm</code>, <code>jax-speedrun-gpu</code>, <code>math-eval-grader</code>) and the MCP task (<code>medical-claims-processing</code>), plus full 62-task CPU runs on current head across Astra, Sol, Opus 5.5, Sonnet 5.5, Fable 5.2, and Gemini 4 Carbon.</p>\n' +
+    '        <p>Tracked infrastructure errors across live runs (never counted as model failures). Full 66/66 Terminal-Bench 4.1 coverage requires closing the 3 GPU tasks (<code>fp8-rmsnorm-gemm</code>, <code>jax-speedrun-gpu</code>, <code>math-eval-grader</code>) and the MCP task (<code>medical-claims-processing</code>), plus full 62-task CPU runs across nanocode and Pi for GPT-6.2 Astra/Sol and Claude Opus 5.5, Sonnet 5.5, and Fable 5.2 (Gemini / Antigravity deferred for now).</p>\n' +
     '        <table class="l-page">\n' +
     '          <caption>Error counts and dominant failure classes per nanocode arm.</caption>\n' +
     '          <thead>\n' +
@@ -1367,6 +1413,11 @@ export function renderHtml(input: {
     ncTb41.length +
     ' TB 4.1 · ' +
     ncDeepSwe.length +
+    ' DeepSWE</dd></div>\n' +
+    '          <div><dt>Pi arms</dt><dd>' +
+    piTb41.length +
+    ' TB 4.1 · ' +
+    piDeepSwe.length +
     ' DeepSWE</dd></div>\n' +
     '        </dl>\n' +
     '        <nav aria-label="Contents">\n' +
@@ -1450,25 +1501,38 @@ async function main(): Promise<void> {
     ...ncEntries.filter((entry) => suiteById.get(entry.id) === 'deep-swe'),
   ]
 
+  const tb41PiEntries = tb41Entries.filter((entry) => Scoreboard.isPiHarness(entry.harness))
   const comparisons: { armId: string; baselineId: string }[] = []
+  const modelKey = (model: string): string | null => {
+    const lower = model.toLowerCase()
+    if (lower.includes('astra')) return 'astra'
+    if (lower.includes('sol')) return 'sol'
+    if (lower.includes('opus')) return 'opus'
+    if (lower.includes('sonnet')) return 'sonnet'
+    if (lower.includes('fable')) return 'fable'
+    if (lower.includes('carbon')) return 'carbon'
+    return null
+  }
+  const nativeBaselineByKey: Record<string, string> = {
+    astra: 'harbor-tb41-codex-gpt-6-2-astra-max',
+    carbon: 'harbor-tb41-antigravity-cli-gemini-4-carbon-high',
+    fable: 'harbor-tb41-claude-code-fable-5-2-max',
+    opus: 'harbor-tb41-claude-code-opus-5-5-max',
+    sol: 'harbor-tb41-codex-gpt-6-2-sol-max',
+    sonnet: 'harbor-tb41-claude-code-sonnet-5-5-max',
+  }
   for (const arm of ncEntries) {
     if (suiteById.get(arm.id) === 'deep-swe') continue
-    const lower = arm.model.toLowerCase()
-    if (lower.includes('astra'))
-      comparisons.push({ armId: arm.id, baselineId: 'harbor-tb41-codex-gpt-6-2-astra-max' })
-    else if (lower.includes('sol'))
-      comparisons.push({ armId: arm.id, baselineId: 'harbor-tb41-codex-gpt-6-2-sol-max' })
-    else if (lower.includes('opus'))
-      comparisons.push({ armId: arm.id, baselineId: 'harbor-tb41-claude-code-opus-5-5-max' })
-    else if (lower.includes('sonnet'))
-      comparisons.push({ armId: arm.id, baselineId: 'harbor-tb41-claude-code-sonnet-5-5-max' })
-    else if (lower.includes('fable'))
-      comparisons.push({ armId: arm.id, baselineId: 'harbor-tb41-claude-code-fable-5-2-max' })
-    else if (lower.includes('carbon'))
-      comparisons.push({
-        armId: arm.id,
-        baselineId: 'harbor-tb41-antigravity-cli-gemini-4-carbon-high',
-      })
+    const key = modelKey(arm.model)
+    if (!key) continue
+    const nativeId = nativeBaselineByKey[key]
+    if (nativeId) comparisons.push({ armId: arm.id, baselineId: nativeId })
+    if (arm.harness === 'nanocode') {
+      const piMatch = tb41PiEntries.find(
+        (entry) => modelKey(entry.model) === key && entry.tasksCovered > 0,
+      )
+      if (piMatch) comparisons.push({ armId: arm.id, baselineId: piMatch.id })
+    }
   }
 
   const tb41 = Scoreboard.assembleSuite({
@@ -1490,7 +1554,10 @@ async function main(): Promise<void> {
     ...ncEntries.filter(
       (e) =>
         e.kind === 'cost-sweep' ||
-        (suiteById.get(e.id) !== 'deep-swe' && e.id.startsWith('nc-sol-') && e.tasksCovered >= 20),
+        (suiteById.get(e.id) !== 'deep-swe' &&
+          e.tasksCovered >= 20 &&
+          (e.id.startsWith('nc-sol-') ||
+            (Scoreboard.isPiHarness(e.harness) && e.model.toLowerCase().includes('sol')))),
     ),
     ...(codexSol ? [codexSol] : []),
   ]

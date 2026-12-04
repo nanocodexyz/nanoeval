@@ -69,8 +69,9 @@ export type ArmGroup = {
   agent?: string
   build?: string
   effort: string
+  harness?: string
   id: string
-  kind: 'baseline' | 'cost-sweep' | 'stock'
+  kind: 'baseline' | 'competitor' | 'cost-sweep' | 'stock'
   label: string
   model: string
   runIds: readonly string[]
@@ -162,6 +163,16 @@ export type SuiteScoreboard = {
 export const gpuTasks = new Set(['fp8-rmsnorm-gemm', 'jax-speedrun-gpu', 'math-eval-grader'])
 
 export const mcpTasks = new Set(['medical-claims-processing'])
+
+export function isPiHarness(harness: string): boolean {
+  const lower = harness.trim().toLowerCase()
+  return (
+    lower === 'pi' ||
+    lower.startsWith('pi-') ||
+    lower.startsWith('pi ') ||
+    lower.includes('pi-coding')
+  )
+}
 
 export function isComparableModel(model: string): boolean {
   const normalized = model.trim().toLowerCase()
@@ -255,12 +266,14 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
   const errorCounts = new Map<string, { count: number; kind: string; sample: string }>()
   let totalCostUsd = 0
   let hasCost = false
+  const harness = group.harness ?? 'nanocode'
+  const isNanocode = harness === 'nanocode'
   let inferredBuild = group.build ?? null
   let anyRunning = false
 
   for (const run of ordered) {
     if (run.state === 'running') anyRunning = true
-    if (!inferredBuild && run.nanocode?.harness) {
+    if (isNanocode && !inferredBuild && run.nanocode?.harness) {
       const match = /nanocode ([0-9a-f]{7,12})/.exec(run.nanocode.harness)
       if (match) inferredBuild = match[1]!
     }
@@ -340,7 +353,7 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
   const state = anyRunning || active > 0 || unclaimed > 0 ? 'running' : 'finished'
 
   return {
-    agentVersion: inferredBuild ? 'nanocode ' + inferredBuild : null,
+    agentVersion: inferredBuild ? harness + ' ' + inferredBuild : isNanocode ? null : harness,
     build: inferredBuild,
     ci95: stats.ci95,
     comparable: isComparableModel(group.model),
@@ -350,7 +363,7 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
     errored,
     errors,
     failed,
-    harness: 'nanocode',
+    harness,
     id: group.id,
     kind: group.kind,
     label: group.label,
