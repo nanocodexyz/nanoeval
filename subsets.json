@@ -255,7 +255,8 @@
       "risk-scorer-replay",
       "session-window-debug",
       "shadow-relay",
-      "sound-change-cascade"
+      "sound-change-cascade",
+      "telecom-entity-resolution"
     ],
     "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"]
   },
@@ -297,7 +298,8 @@
       "risk-scorer-replay",
       "session-window-debug",
       "shadow-relay",
-      "sound-change-cascade"
+      "sound-change-cascade",
+      "telecom-entity-resolution"
     ],
     "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"]
   }
