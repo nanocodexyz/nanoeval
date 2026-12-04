@@ -124,3 +124,18 @@ test('the lists of this checkout name each task once, and five-minute holds task
     [],
   )
 })
+
+test('terminal-bench-4.1 sandboxless subsets are sorted and canary is a subset of sandboxless', async () => {
+  const file = Path.join(import.meta.dirname, '..', 'subsets.json')
+  const subsets = Subset.parse(await Fs.readFile(file, 'utf8'), file)
+  for (const evalName of ['terminal-bench-4.1', 'terminal-bench-4.1-workspace']) {
+    const full = new Set(Subset.named(subsets, { eval: evalName, file, names: ['sandboxless'] }))
+    const canary = Subset.named(subsets, { eval: evalName, file, names: ['sandboxless-canary'] })
+    assert.equal(full.size, 8)
+    assert.equal(canary.length, 3)
+    assert.deepEqual(
+      canary.filter((task) => !full.has(task)),
+      [],
+    )
+  }
+})

@@ -34,6 +34,7 @@
     { "tag": "v6", "new_sqlite_classes": ["RelayContainer"] },
   ],
   "ai": { "binding": "AI" },
+  "services": [{ "binding": "PYTHON", "service": "nanoeval-python" }],
   "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "nanoeval-blobs" }],
   "vars": {
     "CHATGPT_RELAY_INSTANCES": "4",

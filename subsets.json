@@ -216,5 +216,31 @@
       "pytorch-model-recovery",
       "raman-fitting"
     ]
+  },
+  "terminal-bench-4.1": {
+    "sandboxless": [
+      "cargo-flight-dispatch",
+      "fin-saccr-rwa",
+      "glycan-ms2-elucidation",
+      "html-js-filter",
+      "ontology-kg-querying",
+      "session-window-debug",
+      "sound-change-cascade",
+      "telecom-entity-resolution"
+    ],
+    "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"]
+  },
+  "terminal-bench-4.1-workspace": {
+    "sandboxless": [
+      "cargo-flight-dispatch",
+      "fin-saccr-rwa",
+      "glycan-ms2-elucidation",
+      "html-js-filter",
+      "ontology-kg-querying",
+      "session-window-debug",
+      "sound-change-cascade",
+      "telecom-entity-resolution"
+    ],
+    "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"]
   }
 }
