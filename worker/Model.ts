@@ -7,6 +7,7 @@ import * as Relay from './Relay.ts'
 import * as WorkersAi from './WorkersAi.ts'
 
 export type Variables = Logins.Variables &
+  Plans.VaultVariables &
   Proxy.Variables &
   Relay.Variables & {
     AI?: WorkersAi.Binding
@@ -104,8 +105,9 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
   const model = chat && named(chat)
   if (chat && model?.startsWith('@cf/'))
     return bound(env, { at, body: chat, hooks: input.hooks, model, request })
+  const planVault = provider === 'claude' && (await Plans.defaultClaudePlan(env))
   const held = credential(env, provider)
-  if (!held) {
+  if (!planVault && !held) {
     await input.hooks.settle({ at, ms: 0, status: 401 })
     return refuse(request, {
       message: 'the deployment has no ' + provider + ' credential',
@@ -114,7 +116,44 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
   }
   const raw = chat ?? (await request.arrayBuffer())
   const body =
-    held.kind === 'plan' ? Proxy.planBody({ body: raw, path: input.path, provider }) : raw
+    planVault || held?.kind === 'plan'
+      ? Proxy.planBody({ body: raw, path: input.path, provider })
+      : raw
+  if (planVault) {
+    const params = new URLSearchParams(input.search)
+    if (!params.has('beta')) params.set('beta', 'true')
+    const endpoint = 'https://api.anthropic.com/' + input.path + '?' + params.toString()
+    const headers: [string, string][] = []
+    request.headers.forEach((value, name) => headers.push([name, value]))
+    try {
+      return await Plans.send(Plans.vaultAccount(env.PLANS!), {
+        endpoint,
+        headers,
+        relay: (to) =>
+          Meter.relay({
+            body,
+            headers: to.headers,
+            hooks: Meter.rejecting(input.hooks),
+            method: request.method,
+            provider: 'claude',
+            url: to.url,
+          }),
+        ...(env.CLAUDE_PLAN_URL ? { url: env.CLAUDE_PLAN_URL } : {}),
+      })
+    } catch (error) {
+      if (error instanceof Plans.UnusableError) {
+        await input.hooks.settle({ at, ms: Date.now() - at, refusal: 'plan', status: 401 })
+        await input.hooks.refused?.({ kind: 'plan', text: error.message, tries: 0 })
+        return refuse(request, { message: error.message, status: 401 })
+      }
+      await input.hooks.settle({ at, ms: Date.now() - at, status: 502 })
+      return refuse(request, {
+        message: 'the model provider was not reached: ' + String(error),
+        status: 502,
+      })
+    }
+  }
+  const active = held!
   const relay = (credential: Proxy.Credential) => {
     const target = Proxy.forward({
       credential,
@@ -143,9 +182,9 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
     })
   }
   try {
-    if (held.kind === 'key') return await relay(held)
+    if (active.kind === 'key') return await relay(active)
     return await Logins.send({
-      attempt: (headers) => relay({ ...held, headers }),
+      attempt: (headers) => relay({ ...active, headers }),
       credential: (rejected) =>
         Logins.headers(env, { provider, ...(rejected === undefined ? {} : { rejected }) }),
     })

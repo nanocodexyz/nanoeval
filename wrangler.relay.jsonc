@@ -9,7 +9,7 @@
     {
       "name": "nanoeval-relaycontainer",
       "class_name": "RelayContainer",
-      "image": "./node_modules/nanocode-egress/relay.Dockerfile",
+      "image": "./node_modules/nanocode-ts/relay.Dockerfile",
       "instance_type": "lite",
       "max_instances": 8,
     },

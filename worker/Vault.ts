@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
-import { Egress } from 'nanocode-egress/cloudflare'
+import { Egress } from 'nanocode-ts/plans/cloudflare'
 import * as Plans from '../src/Plans.ts'
 import * as Sql from '../src/Sql.ts'
 import { account, type Env } from './Env.ts'
@@ -82,7 +82,7 @@ export async function route(
     return Storage.json(
       {
         error:
-          'a ChatGPT plan on a Worker needs the relay container of nanocode-egress, which this Worker does not run: nanoeval worker --codex-login runs a local Worker on one',
+          'a ChatGPT plan on a Worker needs the relay container of nanocode-ts, which this Worker does not run: nanoeval worker --codex-login runs a local Worker on one',
       },
       501,
     )

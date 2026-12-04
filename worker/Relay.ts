@@ -1,7 +1,7 @@
 import * as Proxy from '../src/Proxy.ts'
 
 /**
- * A deployment's own ChatGPT relay: the `RelayContainer` of nanocode-egress bound as `CHATGPT_RELAY`, so a Worker pays
+ * A deployment's own ChatGPT relay: the `RelayContainer` of nanocode-ts bound as `CHATGPT_RELAY`, so a Worker pays
  * codex sessions with a ChatGPT plan without a relay at a public URL. chatgpt.com refuses requests from the Workers
  * runtime; the container's are not. `CHATGPT_RELAY_INSTANCES` spreads requests over that many containers, named
  * `relay-0` and on, and `CHATGPT_RELAY_URL` still wins when both are set.
@@ -64,7 +64,7 @@ export function fetcher(
 
 /**
  * Returns the relay secret derived from `planSecret` with HKDF-SHA-256, as `secret` of
- * `nanocode-egress/cloudflare/container` derives it for the container.
+ * `nanocode-ts/plans/cloudflare/container` derives it for the container.
  */
 export async function secret(planSecret: string): Promise<string> {
   if (planSecret.length < 32) throw new Error('PLAN_SECRET needs at least 32 characters')

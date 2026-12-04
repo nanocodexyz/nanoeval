@@ -27,6 +27,7 @@ import * as Payment from '../src/Payment.ts'
 import * as Pins from '../src/Pins.ts'
 import * as Members from '../src/Pool.ts'
 import * as Picker from '../src/Picker.ts'
+import * as Plans from '../src/Plans.ts'
 import * as Preflight from '../src/Preflight.ts'
 import * as Price from '../src/Price.ts'
 import * as Protocol from '../src/Protocol.ts'
@@ -891,8 +892,9 @@ export class Run extends DurableObject<Env> {
     }
   }
 
-  private payer(provider: 'claude' | 'codex'): Config.Payer | undefined {
+  private async payer(provider: 'claude' | 'codex'): Promise<Config.Payer | undefined> {
     if (this.config().payer === 'plan') return 'plan'
+    if (provider === 'claude' && (await Plans.defaultClaudePlan(this.env))) return 'plan'
     return Logins.held(this.env, provider) ? undefined : 'deployment'
   }
 
@@ -2417,19 +2419,22 @@ export class Run extends DurableObject<Env> {
     return this.config().agents.find((candidate) => candidate.id === row.agent)!
   }
 
-  private route(
+  private async route(
     row: Ledger.Attempt,
     reported: ReturnType<typeof Route.reported>,
-  ): Route.Route | undefined {
+  ): Promise<Route.Route | undefined> {
     const agent = this.agentOf(row)
     if (agent.provider === 'oracle' || !['judge', 'run', 'verify'].includes(row.phase))
       return undefined
+    const provider = Installed.is(agent.provider)
+      ? Installed.provider(agent.provider, agent.api)
+      : agent.provider
     return {
       ...Model.paid(this.env, {
-        plan: this.config().payer === 'plan',
-        provider: Installed.is(agent.provider)
-          ? Installed.provider(agent.provider, agent.api)
-          : agent.provider,
+        plan:
+          this.config().payer === 'plan' ||
+          (provider === 'claude' && (await Plans.defaultClaudePlan(this.env))),
+        provider,
       }),
       ...reported,
     }
@@ -4474,11 +4479,9 @@ export class Run extends DurableObject<Env> {
     })
     if (deadline && !Cascade.on(agent)) this.warmed.set(session, { at: Date.now(), deadline })
     this.ctx.waitUntil(
-      Harness.warm(
-        this.sessions(row),
-        session,
-        this.turnOf(row, { branch, deadline, prompt: '', requestId: '' }),
-      ).catch(() => {}),
+      this.turnOf(row, { branch, deadline, prompt: '', requestId: '' })
+        .then((turn) => Harness.warm(this.sessions(row), session, turn))
+        .catch(() => {}),
     )
   }
 
@@ -4643,7 +4646,7 @@ export class Run extends DurableObject<Env> {
       ...(deadline ? { deadline } : {}),
       hand: Protocol.handName,
       model: Picker.model(agent),
-      payer: this.payer(provider),
+      payer: await this.payer(provider),
       prompt: input.prompt,
       provider,
       requestId: Picker.requestId,
@@ -4920,7 +4923,7 @@ export class Run extends DurableObject<Env> {
             : input.deadlineAt - now,
         now,
       })
-    const turn = this.turnOf(row, {
+    const turn = await this.turnOf(row, {
       ...(input.branch === undefined ? {} : { branch: input.branch }),
       deadline,
       prompt: input.prompt,
@@ -4941,10 +4944,10 @@ export class Run extends DurableObject<Env> {
     }
   }
 
-  private turnOf(
+  private async turnOf(
     row: Ledger.Attempt,
     input: { branch?: number; deadline: Turn.Turn['deadline']; prompt: string; requestId: string },
-  ): Turn.Turn {
+  ): Promise<Turn.Turn> {
     const agent = this.agentOf(row)
     const stage = Cascade.stage(agent, input.branch ?? 0)
     const deadline = input.deadline
@@ -4979,7 +4982,7 @@ export class Run extends DurableObject<Env> {
       ...(agent.minWaitMs === undefined ? {} : { minWaitMs: agent.minWaitMs }),
       model: stage.model,
       ...(agent.orchestration ? { orchestration: agent.orchestration } : {}),
-      payer: this.payer(stage.provider),
+      payer: await this.payer(stage.provider),
       ...(agent.persistFinish ? { persistFinish: true } : {}),
       prompt: input.prompt,
       ...(agent.promptVariant ? { promptVariant: agent.promptVariant } : {}),
@@ -5425,11 +5428,12 @@ export class Run extends DurableObject<Env> {
       this.keep(row, judgeRequest, body.request)
       try {
         this.mine(row)
+        const judgePayer = await this.payer(config.judge!.provider)
         await Promise.all(
           requests.map((entry, index) =>
             Harness.submit(this.env, row.session + '-judge-' + index, {
               model: config.judge!.model,
-              payer: this.payer(config.judge!.provider),
+              payer: judgePayer,
               prompt: entry.prompt,
               provider: config.judge!.provider,
               requestId: judgeRequestId,
@@ -5856,7 +5860,7 @@ export class Run extends DurableObject<Env> {
       if (log !== undefined) this.putArtifact(row.id, modelRequests, log)
     }
 
-    const route = this.route(row, reported)
+    const route = await this.route(row, reported)
     const waits = this.sql.all(
       'SELECT COUNT(*) AS count, COALESCE(SUM(wait), 0) AS ms FROM model_requests WHERE attempt = ? AND claim = ? AND wait IS NOT NULL',
       row.id,

@@ -4,6 +4,7 @@ import { planSummary } from '../cli/nanoeval.ts'
 import * as Config from '../src/Config.ts'
 import * as Plans from '../src/Plans.ts'
 import * as Sql from '../src/Sql.ts'
+import * as Model from '../worker/Model.ts'
 import * as Rows from './Rows.ts'
 
 const secret = 'a secret of the worker, 32 or more characters'
@@ -279,4 +280,102 @@ test('the state of the plan is printed with what to do next', () => {
     planSummary({ state: 'signed_out' }),
     'claude plan: signed_out: sign in with nanoeval plans sign-in claude',
   )
+})
+
+test('defaultClaudePlan prefers a signed-in PlanVault over static CLAUDE_CODE_OAUTH_TOKEN while respecting keys and local login services', async () => {
+  const sql = open()
+  const scripted = claude()
+  const plans = await signIn({ fetch: scripted.fetch, secret, sql })
+  const stub: Plans.VaultStub = {
+    complete: (options) => plans.complete(options),
+    inject: (provider) => plans.inject(provider),
+    rejected: (provider, options) => plans.rejected(provider, options),
+    signIn: (options) => plans.signIn(options),
+    signOut: (options) => plans.signOut(options),
+    signedIn: (provider) => plans.signedIn(provider),
+    status: () => plans.status(),
+    unusable: async () => {
+      try {
+        await plans.inject('claude')
+        return undefined
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error)
+      }
+    },
+  }
+  const namespace: Plans.VaultNamespace = {
+    get: () => stub,
+    idFromName: (name) => name,
+  }
+
+  assert.equal(await Plans.defaultClaudePlan({ PLAN_SECRET: secret, PLANS: namespace }), true)
+  assert.equal(
+    await Plans.defaultClaudePlan({
+      ANTHROPIC_API_KEY: 'sk-ant',
+      PLAN_SECRET: secret,
+      PLANS: namespace,
+    }),
+    false,
+  )
+  assert.equal(
+    await Plans.defaultClaudePlan({
+      CLAUDE_LOGIN_URL: 'http://127.0.0.1:9999',
+      PLAN_SECRET: secret,
+      PLANS: namespace,
+    }),
+    false,
+  )
+  assert.equal(
+    await Plans.defaultClaudePlan({
+      PLAN_SECRET: secret,
+      PLANS: namespace,
+      TEMPO_KEY: 'tempo-key',
+    }),
+    false,
+  )
+
+  // Model.forward routes through auto-refreshing PlanVault even when a stale CLAUDE_CODE_OAUTH_TOKEN is set
+  const Http = await import('node:http')
+  const authorizations: string[] = []
+  const server = Http.createServer((req, res) => {
+    authorizations.push(req.headers.authorization ?? '')
+    if (req.headers.authorization === 'Bearer access-1') {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      res.end('{"error":"expired"}')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":1}}')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = server.address() as { port: number }
+    const response = await Model.forward(
+      {
+        CLAUDE_CODE_OAUTH_TOKEN: 'stale-static-token',
+        CLAUDE_PLAN_URL: 'http://127.0.0.1:' + address.port,
+        PLAN_SECRET: secret,
+        PLANS: namespace,
+      },
+      {
+        hooks: { settle: () => {} },
+        path: 'v1/messages',
+        provider: 'claude',
+        request: new Request('https://run.example/model/row/v1/messages', {
+          body: JSON.stringify({
+            messages: [{ content: 'hi', role: 'user' }],
+            model: 'claude-sonnet-5-5',
+          }),
+          headers: { 'content-type': 'application/json' },
+          method: 'POST',
+        }),
+        search: '',
+      },
+    )
+    assert.equal(response.status, 200)
+    assert.deepEqual(authorizations, ['Bearer access-1', 'Bearer access-2'])
+    assert.deepEqual(scripted.seen.grants, ['authorization_code', 'refresh_token'])
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
 })

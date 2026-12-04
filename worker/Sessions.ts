@@ -65,7 +65,12 @@ const options: App.create.Options<Env> = {
         if (name === 'antigravity') return refuse('no ' + name + ' credential is set')
         const headers = new Headers(request.headers)
         const source = new URL(request.url)
-        const login = dispatch.subscription && dispatch.payer !== 'plan' && Logins.held(env, name)
+        const planVault =
+          dispatch.subscription &&
+          name === 'claude' &&
+          (dispatch.payer === 'plan' || (await Plans.defaultClaudePlan(env)))
+        const login =
+          dispatch.subscription && !planVault && dispatch.payer !== 'plan' && Logins.held(env, name)
         const signed = dispatch.subscription && !login
         let target = request.url
         const workersAi = Proxy.workersAi(request.url, env.WORKERS_AI_GATEWAY_URL)
@@ -263,8 +268,7 @@ const options: App.create.Options<Env> = {
   },
   subscription: async (_account, env, provider) =>
     provider !== 'antigravity' &&
-    (Logins.held(env, provider) ||
-      (provider === 'claude' && (await Vault.unusable(env)) === undefined)),
+    (Logins.held(env, provider) || (provider === 'claude' && (await Plans.ready(env)))),
 }
 
 const unbound = () =>

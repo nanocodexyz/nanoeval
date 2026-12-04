@@ -1,4 +1,5 @@
 import * as Protocol from '../src/Protocol.ts'
+import * as Plans from '../src/Plans.ts'
 import type * as Route from '../src/Route.ts'
 import type * as Runs from '../src/Runs.ts'
 import * as Blobs from './Blobs.ts'
@@ -36,11 +37,13 @@ export default {
         commit: env.COMMIT || null,
         protocol: Protocol.version,
       } satisfies Protocol.Version)
-    if (resource === 'routes')
+    if (resource === 'routes') {
+      const claudePlan = await Plans.defaultClaudePlan(env)
       return json({
-        claude: Model.paid(env, { plan: false, provider: 'claude' }) ?? null,
+        claude: Model.paid(env, { plan: claudePlan, provider: 'claude' }) ?? null,
         codex: Model.paid(env, { plan: false, provider: 'codex' }) ?? null,
       } satisfies Route.Deployment)
+    }
     if (resource === 'evals') return Evals.route(request, env, path)
     if (resource === 'blobs') return Blobs.route(request, env, path)
     if (resource === 'plans') return Vault.route(request, { env, path })

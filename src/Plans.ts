@@ -1,5 +1,6 @@
-import { Egress, Plans, type Store, Vault } from 'nanocode-egress'
+import { Egress, Plans, type Store, Vault } from 'nanocode-ts/plans'
 import { planSignIn } from './Config.ts'
+import * as Proxy from './Proxy.ts'
 import type * as Sql from './Sql.ts'
 
 export class UnusableError extends Error {
@@ -7,6 +8,63 @@ export class UnusableError extends Error {
 }
 
 export type Account = Plans.Account
+
+export type VaultStub = {
+  complete(options: Parameters<Account['complete']>[0]): ReturnType<Account['complete']>
+  inject(provider: Parameters<Account['inject']>[0]): ReturnType<Account['inject']>
+  rejected(
+    provider: Parameters<Account['rejected']>[0],
+    options: Parameters<Account['rejected']>[1],
+  ): ReturnType<Account['rejected']>
+  signIn(options: Parameters<Account['signIn']>[0]): ReturnType<Account['signIn']>
+  signOut(options: Parameters<Account['signOut']>[0]): ReturnType<Account['signOut']>
+  signedIn(provider: Parameters<Account['signedIn']>[0]): ReturnType<Account['signedIn']>
+  status(): ReturnType<Account['status']>
+  unusable(): Promise<string | undefined>
+}
+
+export type VaultNamespace = {
+  get(id: never): VaultStub
+  idFromName(name: string): unknown
+}
+
+export type VaultVariables = Proxy.Variables & {
+  CLAUDE_LOGIN_URL?: string
+  PLAN_SECRET?: string
+  PLANS?: VaultNamespace
+}
+
+export const defaultAccount = 'nanoeval'
+
+export function vaultAccount(namespace: VaultNamespace, name: string = defaultAccount): Account {
+  const stub = () => namespace.get(namespace.idFromName(name) as never)
+  return {
+    complete: (options) => stub().complete(options),
+    inject: (provider) => stub().inject(provider),
+    rejected: (provider, options) => stub().rejected(provider, options),
+    signIn: (options) => stub().signIn(options),
+    signOut: (options) => stub().signOut(options),
+    signedIn: (provider) => stub().signedIn(provider),
+    status: () => stub().status(),
+  }
+}
+
+export async function ready(
+  env: Pick<VaultVariables, 'PLAN_SECRET' | 'PLANS'>,
+  name: string = defaultAccount,
+): Promise<boolean> {
+  if (!env.PLAN_SECRET || !env.PLANS) return false
+  return (await env.PLANS.get(env.PLANS.idFromName(name) as never).unusable()) === undefined
+}
+
+export async function defaultClaudePlan(
+  env: VaultVariables,
+  name: string = defaultAccount,
+): Promise<boolean> {
+  if (env.CLAUDE_LOGIN_URL) return false
+  if (Proxy.key(env, 'claude')) return false
+  return ready(env, name)
+}
 
 export const tables = [
   `CREATE TABLE IF NOT EXISTS plan_records (

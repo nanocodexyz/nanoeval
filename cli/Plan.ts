@@ -3,7 +3,7 @@ import * as Crypto from 'node:crypto'
 import * as Fs from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import * as Path from 'node:path'
-import { Relay } from 'nanocode-egress/relay'
+import { Relay } from 'nanocode-ts/plans/relay'
 
 export class LoginError extends Error {
   override name = 'Plan.LoginError'
