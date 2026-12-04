@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import * as Atif from '../src/Atif.ts'
 
-function event(type: string, payload: Record<string, unknown>, requestId = 'attempt'): Atif.SessionEvent {
+function event(
+  type: string,
+  payload: Record<string, unknown>,
+  requestId = 'attempt',
+): Atif.SessionEvent {
   return {
     created_at: Date.now(),
     event: { event: { payload, type }, source: 'agent' },
@@ -43,12 +47,20 @@ test('usage sums input and output tokens from gate-log model.call.completed even
     event('model.call.completed', {
       call_index: 0,
       model: 'claude-haiku-5-5',
-      usage: { input_tokens: 100, output_tokens: 50, input_tokens_details: { cache_write_tokens: 10, cached_tokens: 20 } },
+      usage: {
+        input_tokens: 100,
+        output_tokens: 50,
+        input_tokens_details: { cache_write_tokens: 10, cached_tokens: 20 },
+      },
     }),
     event('model.call.completed', {
       call_index: 1,
       model: 'claude-haiku-5-5',
-      usage: { input_tokens: 200, output_tokens: 80, input_tokens_details: { cache_write_tokens: 5 } },
+      usage: {
+        input_tokens: 200,
+        output_tokens: 80,
+        input_tokens_details: { cache_write_tokens: 5 },
+      },
     }),
     event('run.completed', { request_id: 'attempt', status: 'completed' }),
   ]
@@ -101,10 +113,20 @@ test('tool.call and tool.result events produce tool_calls on a step', () => {
 test('context.notice events appear as system or user steps in the trajectory', () => {
   const events: Atif.SessionEvent[] = [
     event('input.accepted', { kind: 'prompt', request_id: 'attempt' }),
-    event('model.call.completed', { call_index: 0, usage: { input_tokens: 50, output_tokens: 25 } }),
+    event('model.call.completed', {
+      call_index: 0,
+      usage: { input_tokens: 50, output_tokens: 25 },
+    }),
     event('assistant.message', { text: 'thinking' }),
-    event('context.notice', { role: 'system', text: 'You have new instructions', after_model_call_index: 0 }),
-    event('model.call.completed', { call_index: 1, usage: { input_tokens: 60, output_tokens: 30 } }),
+    event('context.notice', {
+      role: 'system',
+      text: 'You have new instructions',
+      after_model_call_index: 0,
+    }),
+    event('model.call.completed', {
+      call_index: 1,
+      usage: { input_tokens: 60, output_tokens: 30 },
+    }),
     event('assistant.message', { text: 'done' }),
     event('run.completed', { request_id: 'attempt', status: 'completed' }),
   ]
