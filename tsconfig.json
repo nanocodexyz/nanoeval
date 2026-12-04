@@ -20,6 +20,7 @@
     "sandbox/*.ts",
     "scripts/*.ts",
     "src/**/*.ts",
-    "test/*.ts"
+    "test/*.ts",
+    "test/dst/**/*.ts"
   ]
 }

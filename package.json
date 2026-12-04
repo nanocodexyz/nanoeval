@@ -13,6 +13,7 @@
     "deploy:prod": "bash scripts/deploy-prod.sh",
     "dev": "wrangler dev",
     "dry-run": "wrangler deploy --dry-run --outdir output/deploy && npm run python-assets && wrangler deploy --dry-run -c wrangler.python.jsonc --outdir output/deploy-python",
+    "dst": "node test/dst/main.ts",
     "e2e": "node test/e2e.ts",
     "e2e:workspace": "node test/workspace.ts",
     "lint": "vp check",

@@ -274,7 +274,10 @@ function room(runner: RunnerRow): boolean {
   return !report?.offer || (report.offer.slots > 0 && !report.unfit)
 }
 
+const maxDrivesPerTick = 20
+
 export class Run extends DurableObject<Env> {
+  private alarmAt: number | undefined
   private attended = false
   private readonly blobCache = new Map<string, Uint8Array>()
   private blobCacheBytes = 0
@@ -290,6 +293,7 @@ export class Run extends DurableObject<Env> {
   >()
   private readonly holds = Hold.create()
   private readonly instance = secret()
+  private soon = false
   private readonly specs = new Map<string, Eval.Task>()
   private readonly sql: SqlSetup.Sql
   private readonly tally: Tally
@@ -392,7 +396,7 @@ export class Run extends DurableObject<Env> {
       }
       if (request.method === 'POST' && parts[0] === 'scale') {
         const scaled = await this.scale((await request.json().catch(() => ({}))) as Protocol.Scale)
-        this.ctx.waitUntil(this.tick())
+        await this.scheduleTick(0)
         return json(scaled)
       }
       if (request.method === 'POST' && parts[0] === 'runners')
@@ -400,7 +404,7 @@ export class Run extends DurableObject<Env> {
       if (request.method === 'POST' && parts[0] === 'cancel') {
         this.setMeta({ ...meta, cancelled: true })
         this.wake()
-        this.ctx.waitUntil(this.tick())
+        await this.scheduleTick(0)
         return json({ cancelled: true })
       }
       if (request.method === 'POST' && parts[0] === 'drain') {
@@ -481,6 +485,7 @@ export class Run extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
+    this.alarmAt = undefined
     await this.tick()
   }
 
@@ -687,7 +692,7 @@ export class Run extends DurableObject<Env> {
       name: config.name,
     } satisfies Runs.Entry)
     this.ctx.waitUntil(this.fundKey().then(() => this.readKey('start')))
-    this.ctx.waitUntil(this.tick())
+    await this.scheduleTick(0)
     return json(
       {
         attempts: seeds.length,
@@ -1135,7 +1140,7 @@ export class Run extends DurableObject<Env> {
         },
       })
       Timeline.add(this.sql, { at: now, name: 'model.refused' })
-      this.ctx.waitUntil(this.tick())
+      this.ctx.waitUntil(this.scheduleTick(0))
     }
     if (refused.kind === 'plan') return undefined
     return Payment.pause({
@@ -2044,6 +2049,14 @@ export class Run extends DurableObject<Env> {
     }
   }
 
+  private async scheduleTick(delayMs = 0): Promise<void> {
+    const at = Date.now() + Math.max(0, delayMs)
+    if (delayMs === 0) this.soon = true
+    if (this.alarmAt !== undefined && this.alarmAt <= at) return
+    this.alarmAt = at
+    await this.ctx.storage.setAlarm(at)
+  }
+
   private tick(): Promise<void> {
     this.ticking ??= this.step().finally(() => {
       this.ticking = undefined
@@ -2054,11 +2067,19 @@ export class Run extends DurableObject<Env> {
   private async step(): Promise<void> {
     const meta = this.meta()
     if (!meta || meta.finishedAt !== null) return
+    this.soon = false
 
     try {
       const provider = this.config().sandbox.max > 0 ? this.provider() : undefined
       const now = Date.now()
+      if (this.driving.size > 0) {
+        const leaseMs = this.config().limits.leaseSec * 1000
+        for (const row of this.rows())
+          if (Ledger.active(row) && this.driving.has(row.id))
+            Ledger.update(this.sql, row.id, { lease_until: now + leaseMs })
+      }
       for (const row of Ledger.expired(this.sql, now)) {
+        if (this.driving.has(row.id)) continue
         if (this.lapses(row, now)) continue
         Ledger.explain(this.sql, {
           claim: row.claim!,
@@ -2098,6 +2119,11 @@ export class Run extends DurableObject<Env> {
       }
       const finishedAt = Date.now()
       this.setMeta({ ...this.meta()!, finishedAt })
+      this.cursors.clear()
+      this.evidenced.clear()
+      this.warmed.clear()
+      this.alarmAt = undefined
+      await this.ctx.storage.deleteAlarm()
       const { errored, failed, passed } = this.counts()
       await this.list('runs/ended', {
         errored,
@@ -2108,7 +2134,13 @@ export class Run extends DurableObject<Env> {
       } satisfies Runs.Ended)
       return
     }
-    await this.ctx.storage.setAlarm(Date.now() + Number(this.env.TICK_MS))
+    if (this.soon) {
+      this.soon = false
+      await this.scheduleTick(0)
+    } else {
+      this.alarmAt = undefined
+      await this.scheduleTick(Number(this.env.TICK_MS))
+    }
   }
 
   private workspaced(): boolean {
@@ -2145,6 +2177,8 @@ export class Run extends DurableObject<Env> {
     if (!meta.cancelled && !(await this.overBudget()) && !this.held()) {
       const pace = this.feeding(now)
       const active = this.rows().filter((row) => Ledger.active(row) && this.isWorkspace(row)).length
+      const capacity = config.sandbox.slots === undefined ? Infinity : config.sandbox.slots - active
+      const budget = Math.max(0, Math.min(capacity, maxDrivesPerTick))
       const claimed = Ledger.claim(this.sql, {
         accepts: (row) => this.isWorkspace(row) && pace.feeds(row),
         cpusOf: () => 0,
@@ -2154,7 +2188,7 @@ export class Run extends DurableObject<Env> {
         offer: {
           capacityMb: 0,
           memoryMb: 0,
-          slots: config.sandbox.slots === undefined ? Infinity : config.sandbox.slots - active,
+          slots: budget,
         },
         run: meta.id,
         runner: Workspace.runner,
@@ -2168,13 +2202,25 @@ export class Run extends DurableObject<Env> {
           name: 'attempt.claimed',
           runner: Workspace.runner,
         })
+      if (
+        claimed.length > 0 &&
+        capacity > claimed.length &&
+        this.rows().some((row) => row.phase === 'unclaimed' && this.isWorkspace(row))
+      )
+        this.soon = true
     }
+    let launched = 0
     for (const row of this.rows())
       if (
         this.isWorkspace(row) &&
         ['attach', 'claimed', 'judge', 'run', 'verify'].includes(row.phase) &&
         !this.driving.has(row.id)
       ) {
+        if (launched >= maxDrivesPerTick) {
+          this.soon = true
+          break
+        }
+        launched++
         const flight = this.drive(row)
         this.driving.set(row.id, flight)
         this.ctx.waitUntil(flight)
@@ -2186,6 +2232,12 @@ export class Run extends DurableObject<Env> {
       await this.advance(row)
     } catch (error) {
       if (error instanceof Refusal && error.status === 410) return
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        (error as { retryable?: unknown }).retryable === true
+      )
+        return
       const current = Ledger.held(this.sql, { claim: row.claim!, id: row.id })
       if (!current) return
       await this.finish(current, {
@@ -2202,7 +2254,7 @@ export class Run extends DurableObject<Env> {
         (this.driving.size === 0 && this.rows().every((entry) => entry.phase === 'done')) ||
         this.rows().some((entry) => entry.phase === 'unclaimed' && this.isWorkspace(entry))
       )
-        this.ctx.waitUntil(this.tick())
+        this.ctx.waitUntil(this.scheduleTick(0))
     }
   }
 
@@ -2291,7 +2343,9 @@ export class Run extends DurableObject<Env> {
         this.verify(this.mine(row), { solve: { code: solved.code } })
       } else {
         const hold = Number(this.env.HOLD_MS)
+        const pollMs = Math.max(50, this.config().sandbox.pollMs)
         for (;;) {
+          const before = Date.now()
           const state = await this.agent(this.mine(row), { waitMs: hold })
           if (state.state === 'completed') said = state.message
           if (state.state === 'completed' || state.state === 'timeout') break
@@ -2299,6 +2353,8 @@ export class Run extends DurableObject<Env> {
             await this.finish(this.mine(row), { failure: { kind: 'agent', message: state.error } })
             return
           }
+          const spent = Date.now() - before
+          if (spent < pollMs) await new Promise((resolve) => setTimeout(resolve, pollMs - spent))
         }
         this.verify(this.mine(row), {})
       }
@@ -2690,7 +2746,11 @@ export class Run extends DurableObject<Env> {
       this.sql.run('DELETE FROM binary_artifacts WHERE attempt = ?', row.id)
       this.wake()
     }
-    for (const name of [...branches, ...verifiers]) this.cursors.delete(name)
+    for (const name of [...branches, ...verifiers, ...judges]) {
+      this.cursors.delete(name)
+      this.evidenced.delete(name)
+      this.warmed.delete(name)
+    }
     if (submitted && row.phase === 'run')
       for (const name of [...branches, ...verifiers]) await this.halt(name, this.sessions(row))
     if (submitted && row.claim) {
@@ -4402,7 +4462,7 @@ export class Run extends DurableObject<Env> {
     this.holds.end('claim:' + runner.id)
     for (const row of this.rows())
       if (row.runner === runner.id && Ledger.active(row)) await this.lose(row, 'released')
-    this.ctx.waitUntil(this.tick())
+    await this.scheduleTick(0)
     return { left: true }
   }
 
@@ -5656,7 +5716,7 @@ export class Run extends DurableObject<Env> {
     const needed = rows.some(
       (other) => other.phase !== 'done' && disk(other.task) === disk(row.task),
     )
-    if (rows.every((other) => other.phase === 'done')) this.ctx.waitUntil(this.tick())
+    if (rows.every((other) => other.phase === 'done')) await this.scheduleTick(0)
     return { evict: config.sandbox.disks === 'remove' && !needed }
   }
 
@@ -5737,6 +5797,11 @@ export class Run extends DurableObject<Env> {
       }
     }
     if (!Ledger.current(this.sql, row)) return false
+    for (const name of [...sessions, ...this.verifierSessions(row), ...judges]) {
+      this.cursors.delete(name)
+      this.evidenced.delete(name)
+      this.warmed.delete(name)
+    }
     for (const [name, body] of kept) this.putArtifact(row.id, name, body)
     if (requested !== undefined)
       Timeline.add(this.sql, { at: requested, attempt: row.id, name: 'attempt.model' })

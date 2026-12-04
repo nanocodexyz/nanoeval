@@ -56,202 +56,203 @@ async function agentOf(env: Env, session: Proxy.Session): Promise<Config.Agent> 
 export const revision =
   (bound as Env).NANOCODE_TS_REVISION || Pins.pinned(manifest.dependencies['nanocode-ts'])
 
-const options: App.create.Options<Env> = {
-  authenticate: async (request, env) => ((await authorized(request, env)) ? account : null),
-  egress: (env) =>
-    Forward.create({
-      fetch: async (request, dispatch) => {
-        const name = dispatch.provider ?? 'claude'
-        if (name === 'antigravity') return refuse('no ' + name + ' credential is set')
-        const headers = new Headers(request.headers)
-        const source = new URL(request.url)
-        const planVault =
-          dispatch.subscription &&
-          name === 'claude' &&
-          (dispatch.payer === 'plan' || (await Plans.defaultClaudePlan(env)))
-        const login =
-          dispatch.subscription && !planVault && dispatch.payer !== 'plan' && Logins.held(env, name)
-        const signed = dispatch.subscription && !login
-        let target = request.url
-        const workersAi = Proxy.workersAi(request.url, env.WORKERS_AI_GATEWAY_URL)
+export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
+  Forward.create({
+    fetch: async (request, dispatch) => {
+      const name = dispatch.provider ?? 'claude'
+      if (name === 'antigravity') return refuse('no ' + name + ' credential is set')
+      const headers = new Headers(request.headers)
+      const source = new URL(request.url)
+      const planOnly = dispatch.payer === 'plan'
+      const planVault =
+        name === 'claude' &&
+        (planOnly || (dispatch.subscription && (await Plans.defaultClaudePlan(env))))
+      const login = dispatch.subscription && !planVault && !planOnly && Logins.held(env, name)
+      const signed = planOnly || (dispatch.subscription && !login)
+      let target = request.url
+      const workersAi = Proxy.workersAi(request.url, env.WORKERS_AI_GATEWAY_URL)
 
-        const binding =
-          workersAi && !env.WORKERS_AI_TOKEN && env.AI
-            ? WorkersAi.fetcher(
-                env.AI,
-                env.WORKERS_AI_GATEWAY ? { gateway: env.WORKERS_AI_GATEWAY } : {},
-              )
-            : undefined
-
-        if (workersAi) {
-          if (env.WORKERS_AI_TOKEN)
-            Proxy.authorize(headers, { key: env.WORKERS_AI_TOKEN, kind: 'key', scheme: 'bearer' })
-          else if (!binding) return refuse('no Workers AI binding or credential is set')
-          target = workersAi
-        } else if (signed) {
-          if (name !== 'claude' || request.method !== 'POST')
-            return refuse('no ' + name + ' plan login is set')
-        } else if (login) {
-          headers.delete('x-api-key')
-          if (name === 'claude') target = Plans.target(request.url, env.CLAUDE_PLAN_URL)
-          if (name === 'codex' && env.CHATGPT_RELAY_URL) {
-            target = env.CHATGPT_RELAY_URL.replace(/\/+$/, '') + source.pathname + source.search
-            headers.set(Proxy.relaySecretHeader, env.CHATGPT_RELAY_SECRET ?? '')
-          } else if (name === 'codex' && Relay.bound(env))
-            target = Relay.origin + source.pathname + source.search
-        } else {
-          const held = Proxy.key(env, name)
-          if (!held) return refuse('no ' + name + ' credential is set')
-          Proxy.authorize(headers, held)
-          if (held.base) target = held.base.replace(/\/+$/, '') + source.pathname + source.search
-        }
-
-        const session = Proxy.session(dispatch.authority.session_name ?? '')
-        const relayed =
-          login && name === 'codex'
-            ? Relay.fetcher(env, dispatch.authority.session_name ?? crypto.randomUUID())
-            : undefined
-        const path =
-          (session?.judge !== undefined
-            ? 'judge/'
-            : session?.verifier !== undefined
-              ? Picker.path
-              : '') + new URL(target).pathname.replace(/^\/+/, '')
-        const tell = async (body: Record<string, unknown>): Promise<Meter.Admission> => {
-          const answer = await env.RUNS.get(env.RUNS.idFromName(session!.run)).fetch(
-            'https://run.internal/metered',
-            { body: JSON.stringify({ ...session, ...body }), method: 'POST' },
-          )
-          if (!answer.ok) throw new Error('the run answered ' + answer.status)
-          return (await answer.json()) as Meter.Admission
-        }
-        const hooks: Meter.Hooks = {
-          ...(session
-            ? {
-                admit: (waitedMs: number) => tell({ admit: { waitedMs } }).catch(() => ({})),
-                pace: () =>
-                  tell({ pace: true, path }).then(
-                    (answer) => answer.pauseMs,
-                    () => undefined,
-                  ),
-                refused: (refused: Meter.Refused) =>
-                  tell({ refused }).then(
-                    (answer) => answer.pauseMs,
-                    () => undefined,
-                  ),
-                release: (flight: number) =>
-                  tell({ released: flight }).then(
-                    () => {},
-                    () => {},
-                  ),
-              }
-            : {}),
-          settle: async (outcome) => {
-            if (session) await tell({ outcome, path, provider: name }).catch(() => {})
-          },
-        }
-        const unpaid = async (error: unknown): Promise<Response> => {
-          if (!(error instanceof Plans.UnusableError) && !(error instanceof Logins.RefusedError))
-            throw error
-          await hooks.settle({ at: Date.now(), ms: 0, refusal: 'plan', status: 401 })
-          await hooks.refused?.({ kind: 'plan', text: error.message, tries: 0 })
-          return refuse(error.message)
-        }
-        const credential = (rejected?: string) =>
-          Logins.headers(env, { provider: name, ...(rejected === undefined ? {} : { rejected }) })
-        const carrying = (held: Logins.Headers): Headers => {
-          const sent = new Headers(headers)
-          for (const [header, value] of Object.entries(held)) sent.set(header, value)
-          return sent
-        }
-        if (binding && (request.method !== 'POST' || headers.has('upgrade')))
-          return refuse('the Workers AI binding serves chat completions only')
-        if (request.method !== 'POST' || headers.has('upgrade')) {
-          const metered =
-            session && headers.get('upgrade')?.toLowerCase() === 'websocket'
-              ? signed || login
-                ? Meter.rejecting(hooks)
-                : hooks
-              : undefined
-          const plain = async (sent: Headers) => {
-            const upstream = await (relayed ?? fetch)(
-              new Request(target, {
-                method: request.method,
-                headers: sent,
-                body: request.body,
-                signal: request.signal,
-              }),
+      const binding =
+        workersAi && !env.WORKERS_AI_TOKEN && env.AI
+          ? WorkersAi.fetcher(
+              env.AI,
+              env.WORKERS_AI_GATEWAY ? { gateway: env.WORKERS_AI_GATEWAY } : {},
             )
-            return metered ? Meter.socket({ hooks: metered, provider: name, upstream }) : upstream
-          }
-          if (!login) return plain(headers)
-          try {
-            if (request.body) return await plain(carrying(await credential()))
-            return await Logins.send({ attempt: (held) => plain(carrying(held)), credential })
-          } catch (error) {
-            return unpaid(error)
-          }
-        }
-        let body = await request.arrayBuffer()
-        if (name === 'claude' && session && session.judge === undefined) {
-          let value: Record<string, unknown> | undefined
-          try {
-            const parsed = JSON.parse(new TextDecoder().decode(body)) as unknown
-            if (typeof parsed === 'object' && parsed !== null)
-              value = parsed as Record<string, unknown>
-          } catch {}
-          if (value && Blocklist.searches(value)) {
-            const held = (await agentOf(env, session)) as Config.Agent & {
-              webBlocklist?: Blocklist.List
+          : undefined
+
+      if (workersAi) {
+        if (env.WORKERS_AI_TOKEN)
+          Proxy.authorize(headers, { key: env.WORKERS_AI_TOKEN, kind: 'key', scheme: 'bearer' })
+        else if (!binding) return refuse('no Workers AI binding or credential is set')
+        target = workersAi
+      } else if (signed) {
+        if (name !== 'claude' || request.method !== 'POST')
+          return refuse('no ' + name + ' plan login is set')
+      } else if (login) {
+        headers.delete('x-api-key')
+        if (name === 'claude') target = Plans.target(request.url, env.CLAUDE_PLAN_URL)
+        if (name === 'codex' && env.CHATGPT_RELAY_URL) {
+          target = env.CHATGPT_RELAY_URL.replace(/\/+$/, '') + source.pathname + source.search
+          headers.set(Proxy.relaySecretHeader, env.CHATGPT_RELAY_SECRET ?? '')
+        } else if (name === 'codex' && Relay.bound(env))
+          target = Relay.origin + source.pathname + source.search
+      } else {
+        const held = Proxy.key(env, name)
+        if (!held) return refuse('no ' + name + ' credential is set')
+        Proxy.authorize(headers, held)
+        if (held.base) target = held.base.replace(/\/+$/, '') + source.pathname + source.search
+      }
+
+      const session = Proxy.session(dispatch.authority.session_name ?? '')
+      const relayed =
+        login && name === 'codex'
+          ? Relay.fetcher(env, dispatch.authority.session_name ?? crypto.randomUUID())
+          : undefined
+      const path =
+        (session?.judge !== undefined
+          ? 'judge/'
+          : session?.verifier !== undefined
+            ? Picker.path
+            : '') + new URL(target).pathname.replace(/^\/+/, '')
+      const tell = async (body: Record<string, unknown>): Promise<Meter.Admission> => {
+        const answer = await env.RUNS.get(env.RUNS.idFromName(session!.run)).fetch(
+          'https://run.internal/metered',
+          { body: JSON.stringify({ ...session, ...body }), method: 'POST' },
+        )
+        if (!answer.ok) throw new Error('the run answered ' + answer.status)
+        return (await answer.json()) as Meter.Admission
+      }
+      const hooks: Meter.Hooks = {
+        ...(session
+          ? {
+              admit: (waitedMs: number) => tell({ admit: { waitedMs } }).catch(() => ({})),
+              pace: () =>
+                tell({ pace: true, path }).then(
+                  (answer) => answer.pauseMs,
+                  () => undefined,
+                ),
+              refused: (refused: Meter.Refused) =>
+                tell({ refused }).then(
+                  (answer) => answer.pauseMs,
+                  () => undefined,
+                ),
+              release: (flight: number) =>
+                tell({ released: flight }).then(
+                  () => {},
+                  () => {},
+                ),
             }
-            if (held.webBlocklist) {
-              const filtered = Blocklist.anthropic(value, held.webBlocklist)
-              if ('refusal' in filtered)
-                return Response.json(
-                  {
-                    type: 'error',
-                    error: { type: 'invalid_request_error', message: filtered.refusal },
-                  },
-                  { status: 400 },
-                )
-              body = new TextEncoder().encode(JSON.stringify(filtered.body)).buffer as ArrayBuffer
-            }
-          }
+          : {}),
+        settle: async (outcome) => {
+          if (session) await tell({ outcome, path, provider: name }).catch(() => {})
+        },
+      }
+      const unpaid = async (error: unknown): Promise<Response> => {
+        if (!(error instanceof Plans.UnusableError) && !(error instanceof Logins.RefusedError))
+          throw error
+        await hooks.settle({ at: Date.now(), ms: 0, refusal: 'plan', status: 401 })
+        await hooks.refused?.({ kind: 'plan', text: error.message, tries: 0 })
+        return refuse(error.message)
+      }
+      const credential = (rejected?: string) =>
+        Logins.headers(env, { provider: name, ...(rejected === undefined ? {} : { rejected }) })
+      const carrying = (held: Logins.Headers): Headers => {
+        const sent = new Headers(headers)
+        for (const [header, value] of Object.entries(held)) sent.set(header, value)
+        return sent
+      }
+      if (binding && (request.method !== 'POST' || headers.has('upgrade')))
+        return refuse('the Workers AI binding serves chat completions only')
+      if (request.method !== 'POST' || headers.has('upgrade')) {
+        const metered =
+          session && headers.get('upgrade')?.toLowerCase() === 'websocket'
+            ? signed || login
+              ? Meter.rejecting(hooks)
+              : hooks
+            : undefined
+        const plain = async (sent: Headers) => {
+          const upstream = await (relayed ?? fetch)(
+            new Request(target, {
+              method: request.method,
+              headers: sent,
+              body: request.body,
+              signal: request.signal,
+            }),
+          )
+          return metered ? Meter.socket({ hooks: metered, provider: name, upstream }) : upstream
         }
-        const relay = (to: { headers: Headers; url: string }) =>
-          Meter.relay({
-            body,
-            ...(workersAi ? { cost: false as const } : {}),
-            ...(binding
-              ? { fetch: binding }
-              : relayed
-                ? { fetch: (url: string, init: RequestInit) => relayed(new Request(url, init)) }
-                : {}),
-            headers: to.headers,
-            hooks: signed || login ? Meter.rejecting(hooks) : hooks,
-            method: request.method,
-            provider: name,
-            signal: request.signal,
-            url: to.url,
-          })
-        if (!signed && !login) return relay({ headers, url: target })
+        if (!login) return plain(headers)
         try {
-          if (login)
-            return await Logins.send({
-              attempt: (held) => relay({ headers: carrying(held), url: target }),
-              credential,
-            })
-          return await Plans.send(Vault.vault(env), {
-            endpoint: request.url,
-            headers: dispatch.headers,
-            relay,
-            ...(env.CLAUDE_PLAN_URL ? { url: env.CLAUDE_PLAN_URL } : {}),
-          })
+          if (request.body) return await plain(carrying(await credential()))
+          return await Logins.send({ attempt: (held) => plain(carrying(held)), credential })
         } catch (error) {
           return unpaid(error)
         }
-      },
-    }),
+      }
+      let body = await request.arrayBuffer()
+      if (name === 'claude' && session && session.judge === undefined) {
+        let value: Record<string, unknown> | undefined
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(body)) as unknown
+          if (typeof parsed === 'object' && parsed !== null)
+            value = parsed as Record<string, unknown>
+        } catch {}
+        if (value && Blocklist.searches(value)) {
+          const held = (await agentOf(env, session)) as Config.Agent & {
+            webBlocklist?: Blocklist.List
+          }
+          if (held.webBlocklist) {
+            const filtered = Blocklist.anthropic(value, held.webBlocklist)
+            if ('refusal' in filtered)
+              return Response.json(
+                {
+                  type: 'error',
+                  error: { type: 'invalid_request_error', message: filtered.refusal },
+                },
+                { status: 400 },
+              )
+            body = new TextEncoder().encode(JSON.stringify(filtered.body)).buffer as ArrayBuffer
+          }
+        }
+      }
+      const relay = (to: { headers: Headers; url: string }) =>
+        Meter.relay({
+          body,
+          ...(workersAi ? { cost: false as const } : {}),
+          ...(binding
+            ? { fetch: binding }
+            : relayed
+              ? { fetch: (url: string, init: RequestInit) => relayed(new Request(url, init)) }
+              : {}),
+          headers: to.headers,
+          hooks: signed || login ? Meter.rejecting(hooks) : hooks,
+          method: request.method,
+          provider: name,
+          signal: request.signal,
+          url: to.url,
+        })
+      if (!signed && !login) return relay({ headers, url: target })
+      try {
+        if (login)
+          return await Logins.send({
+            attempt: (held) => relay({ headers: carrying(held), url: target }),
+            credential,
+          })
+        return await Plans.send(Vault.vault(env), {
+          endpoint: request.url,
+          headers: dispatch.headers,
+          relay,
+          ...(env.CLAUDE_PLAN_URL ? { url: env.CLAUDE_PLAN_URL } : {}),
+        })
+      } catch (error) {
+        return unpaid(error)
+      }
+    },
+  })
+
+const options: App.create.Options<Env> = {
+  authenticate: async (request, env) => ((await authorized(request, env)) ? account : null),
+  egress,
   headless: true,
   // No hedge for the app: a session runs the hedge policy nanocode defaults to, unless its agent
   // names hedgeCapPercent, which limits below gives to that agent's sessions alone.

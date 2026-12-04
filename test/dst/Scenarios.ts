@@ -1,0 +1,1628 @@
+import assert from 'node:assert/strict'
+import * as Zlib from 'node:zlib'
+import type * as Config from '../../src/Config.ts'
+import type * as Eval from '../../src/Eval.ts'
+import * as Plans from '../../src/Plans.ts'
+import type * as Protocol from '../../src/Protocol.ts'
+import type * as Result from '../../src/Result.ts'
+import * as Bytes from '../../src/internal/Bytes.ts'
+import * as Tar from '../../src/Tar.ts'
+import * as Model from '../../worker/Model.ts'
+import * as Relay from '../../worker/Relay.ts'
+import * as Clock from './Clock.ts'
+import * as Prng from './Prng.ts'
+import * as Runtime from './Runtime.ts'
+import * as SimSession from './SimSession.ts'
+
+export type ScenarioMetrics = {
+  apiKeyLeaks: number
+  attemptsCompleted: number
+  doEvictions: number
+  maxDepth: number
+  maxRunMemoryBytes: number
+  maxSubrequests: number
+  name: string
+  staleClaimsFenced: number
+}
+
+const accessToken = 'dst-access-token'
+const authHeaders = { authorization: 'Bearer ' + accessToken, 'content-type': 'application/json' }
+const planSecret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+const honeytraps = {
+  anthropic: 'sk-ant-HONEYTRAP-MUST-NEVER-LEAK',
+  openai: 'sk-openai-HONEYTRAP-MUST-NEVER-LEAK',
+  tempo: 'tempo-HONEYTRAP-MUST-NEVER-LEAK',
+}
+
+function gzipArchive(entries: Record<string, string>): Uint8Array {
+  const archived = Tar.pack(
+    Object.entries(entries).map(([path, text]) => ({ data: Bytes.fromText(text), path })),
+  )
+  return new Uint8Array(Zlib.gzipSync(archived))
+}
+
+async function buildTasks(
+  world: Runtime.World,
+  input: { count: number; kind: 'disk' | 'workspace' },
+): Promise<{ instructionText: string; tasks: Eval.Task[] }> {
+  const instructionText = 'Solve the DST task deterministically.\n'
+  const instructionBlob = await world.putBlob(Bytes.fromText(instructionText))
+  const envTar = await world.putBlob(gzipArchive({ 'notes.txt': 'hello dst\n' }))
+  const testsTar = await world.putBlob(
+    gzipArchive({ 'test.sh': '#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n' }),
+  )
+  const diskBlob = await world.putBlob(Bytes.fromText('sim-disk-image'))
+
+  const tasks: Eval.Task[] = []
+  for (let index = 0; index < input.count; index++) {
+    const name = 'task-' + String(index + 1).padStart(3, '0')
+    tasks.push({
+      agent: { timeoutSec: 120 },
+      checksum: 'chk-' + name,
+      description: 'DST task ' + name,
+      env: {},
+      environment:
+        input.kind === 'workspace'
+          ? { files: envTar, kind: 'workspace', workdir: '/app' }
+          : {
+              disk: diskBlob,
+              format: 'nkrdisk1',
+              kind: 'disk',
+              meta: {
+                architecture: 'amd64',
+                cmd: [],
+                digest: 'sha256:' + diskBlob.digest,
+                entrypoint: [],
+                env: ['PATH=/usr/bin:/bin'],
+                user: '',
+                workdir: '/app',
+              },
+              source: 'dockerfile:dst',
+            },
+      id: name,
+      instruction: instructionBlob,
+      name,
+      network: { allowInternet: true },
+      resources: { cpus: 1, memoryMb: 256, storageMb: 512 },
+      tests: testsTar,
+      verifier: { env: {}, timeoutSec: 60 },
+    })
+  }
+  return { instructionText, tasks }
+}
+
+async function apiJson<T>(
+  world: Runtime.World,
+  input: {
+    body?: unknown
+    env: Record<string, unknown>
+    headers?: Record<string, string>
+    method?: string
+    path: string
+    worker: Runtime.WorkerExports['default']
+  },
+): Promise<{ data: T; status: number }> {
+  const response = await world.fetchWorker(input.worker, {
+    env: input.env,
+    request: new Request('https://nanoeval.dst' + input.path, {
+      ...(input.body === undefined ? {} : { body: JSON.stringify(input.body) }),
+      headers: input.headers ?? authHeaders,
+      method: input.method ?? 'GET',
+    }),
+  })
+  const text = await response.text()
+  const data = (text ? JSON.parse(text) : {}) as T
+  return { data, status: response.status }
+}
+
+function assertRunInvariants(
+  world: Runtime.World,
+  input: {
+    allowErrored?: boolean
+    expectedCount: number
+    results: { attempts: Result.Attempt[]; state: string }
+    runId: string
+  },
+): { doEvictions: number; maxRunMemoryBytes: number } {
+  assert.deepEqual(
+    world.violations,
+    [],
+    'runtime invariant violations: ' + world.violations.join('; '),
+  )
+  assert.equal(input.results.state, 'finished', 'run must converge to finished')
+  assert.equal(
+    input.results.attempts.length,
+    input.expectedCount,
+    'every attempt must appear in results with zero data loss',
+  )
+  const seenIds = new Set<string>()
+  for (const attempt of input.results.attempts) {
+    assert.ok(!seenIds.has(attempt.id), 'duplicate attempt result for ' + attempt.id)
+    seenIds.add(attempt.id)
+    if (!input.allowErrored) {
+      assert.equal(
+        attempt.outcome,
+        'passed',
+        'attempt ' + attempt.id + ' errored: ' + JSON.stringify(attempt.failure),
+      )
+    }
+  }
+
+  const db = world.getDoDatabase('RUNS', input.runId)
+  assert.ok(db, 'Run DO SQLite database must exist')
+  const attempts = db.prepare('SELECT id, phase, claims FROM attempts').all() as {
+    claims: number
+    id: string
+    phase: string
+  }[]
+  assert.equal(attempts.length, input.expectedCount)
+  for (const row of attempts) {
+    assert.equal(row.phase, 'done', 'attempt ' + row.id + ' stuck in phase ' + row.phase)
+  }
+  const finishedClaims = db
+    .prepare(
+      "SELECT attempt, COUNT(*) AS count FROM claims WHERE ending = 'finished' GROUP BY attempt",
+    )
+    .all() as { attempt: string; count: number }[]
+  for (const row of finishedClaims) {
+    assert.ok(row.count <= 1, 'attempt ' + row.attempt + ' double-scored: ' + row.count)
+  }
+  const openClaims = db.prepare('SELECT id, attempt FROM claims WHERE ended_at IS NULL').all() as {
+    attempt: string
+    id: string
+  }[]
+  assert.equal(openClaims.length, 0, 'leaked open claims: ' + JSON.stringify(openClaims))
+
+  const runStats = world.getStats('RUNS')
+  for (const stat of runStats) {
+    assert.equal(stat.wasmInstantiations, 0, 'Run DO must never instantiate WASM runtimes')
+    assert.ok(
+      stat.peakMemoryBytes < Runtime.maxIsolateBytes,
+      'Run DO exceeded 128 MiB: ' + stat.peakMemoryBytes,
+    )
+  }
+
+  const runInstance = world.getDoInstance('RUNS', input.runId) as
+    | Record<string, unknown>
+    | undefined
+  if (runInstance) {
+    for (const field of ['cursors', 'driving', 'evidenced', 'warmed']) {
+      const mapValue: unknown = runInstance[field]
+      if (mapValue instanceof Map) {
+        assert.equal(
+          mapValue.size,
+          0,
+          'Run DO leaked ' + mapValue.size + ' entries in ' + field + ' after finish',
+        )
+      }
+    }
+  }
+
+  const maxRunMemoryBytes = runStats.reduce((max, stat) => Math.max(max, stat.peakMemoryBytes), 0)
+  const doEvictions = world.getStats().reduce((sum, stat) => sum + stat.evictions, 0)
+  return { doEvictions, maxRunMemoryBytes }
+}
+
+export async function runWorkspaceStorm(
+  seed: number,
+  options: { count?: number; name?: string } = {},
+): Promise<ScenarioMetrics> {
+  const { worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed)
+  const clock = Clock.create(1_730_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallFetch = world.installFetch(async (request) => {
+    throw new Error('unexpected external fetch in workspaceStorm: ' + request.url)
+  })
+  const origError = console.error
+  console.error = () => {}
+
+  try {
+    const sessionFaults: SimSession.SessionFaults = {
+      corruptSseProbability: 0.15,
+      dropSseProbability: 0.25,
+      events503Probability: 0.2,
+      handsAsObjects: prng.bool(0.5),
+      midStreamResetProbability: 0.15,
+      turnDurationMs: [60, 220],
+      workspaceExecErrorProbability: 0,
+    }
+    const env = world.createEnv({
+      EVALS: world.namespace('EVALS', worker.Evals),
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RUNS: world.namespace('RUNS', worker.Run),
+      SESSIONS: world.namespace(
+        'SESSIONS',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+      ),
+      TICK_MS: '150',
+      WORKSPACES: world.namespace(
+        'WORKSPACES',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+      ),
+    })
+
+    const count = options.count ?? prng.int(16, 30)
+    const { tasks } = await buildTasks(world, { count, kind: 'workspace' })
+    const uploaded = await apiJson<{ version: { digest: string } }>(world, {
+      body: { dataset: 'dst-workspace', source: {}, tasks },
+      env,
+      method: 'POST',
+      path: '/v1/evals/dst-workspace',
+      worker: worker.default,
+    })
+    assert.equal(uploaded.status, 201, 'upload failed: ' + JSON.stringify(uploaded.data))
+
+    const slots = options.count ? prng.pick([24, undefined]) : prng.pick([4, 8, 12, undefined])
+    const config: Config.Config = {
+      agents: [{ id: 'agent-ws', model: 'claude-haiku-4-5', provider: 'claude' }],
+      attempts: 1,
+      budget: { modelUsd: 50, sandboxUsd: 0 },
+      eval: { name: 'dst-workspace', version: uploaded.data.version.digest },
+      limits: { attachSec: 60, claims: 4, leaseSec: 15, setupSec: 300, stepRetries: 3 },
+      name: options.name ?? 'dst-workspace-storm',
+      sandbox: {
+        backend: 'workspace',
+        disks: 'keep',
+        max: 0,
+        network: 'host',
+        pollMs: 50,
+        provider: 'local',
+        ...(slots === undefined ? {} : { slots }),
+      },
+    }
+
+    const created = await apiJson<{ attempts: number; id: string }>(world, {
+      body: config,
+      env,
+      method: 'POST',
+      path: '/v1/runs',
+      worker: worker.default,
+    })
+    assert.equal(created.status, 201, 'create failed: ' + JSON.stringify(created.data))
+    assert.equal(created.data.attempts, count)
+    const runId = created.data.id
+
+    let finished = false
+    let results: { attempts: Result.Attempt[]; state: string } = { attempts: [], state: 'running' }
+    let steps = 0
+    let healed = false
+    const healAtStep = prng.int(15, 35)
+    let evictionsLeft = prng.int(2, 5)
+    const usePartition = prng.bool(0.5)
+    const partitionStart = prng.int(4, 10)
+    const partitionEnd = partitionStart + prng.int(3, 6)
+
+    const converged = await clock.runUntil(() => finished, {
+      maxMs: 600_000,
+      maxSteps: 120_000,
+      onStep: async () => {
+        steps++
+        if (usePartition && steps === partitionStart) {
+          world.setFaults({
+            partition: (from, to) => from.startsWith('RUNS/') && to.startsWith('WORKSPACES/'),
+          })
+        }
+        if (usePartition && steps === partitionEnd) {
+          world.setFaults({ partition: undefined })
+        }
+        if (!healed && evictionsLeft > 0 && steps % 6 === 0 && prng.bool(0.4)) {
+          world.evict('RUNS', runId)
+          evictionsLeft--
+        }
+        if (!healed && steps >= healAtStep) {
+          healed = true
+          sessionFaults.corruptSseProbability = 0
+          sessionFaults.dropSseProbability = 0
+          sessionFaults.events503Probability = 0
+          sessionFaults.midStreamResetProbability = 0
+          world.setFaults({ evictProbability: 0, partition: undefined })
+        }
+        if (steps % 4 === 0 || world.violations.length > 0) {
+          if (world.violations.length > 0) {
+            finished = true
+            return
+          }
+          const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+            env,
+            path: '/v1/runs/' + runId + '/results',
+            worker: worker.default,
+          })
+          if (polled.data.state === 'finished') {
+            results = polled.data
+            finished = true
+          }
+        }
+      },
+    })
+    if (!finished) {
+      const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+        env,
+        path: '/v1/runs/' + runId + '/results',
+        worker: worker.default,
+      })
+      results = polled.data
+      finished = polled.data.state === 'finished'
+    }
+    await world.waitPending()
+    assert.ok(converged || finished, 'workspaceStorm did not converge (seed ' + seed + ')')
+
+    const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
+      expectedCount: count,
+      results,
+      runId,
+    })
+
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: count,
+      doEvictions,
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes,
+      maxSubrequests: world.maxSubrequests(),
+      name: options.name ?? 'workspace-storm',
+      staleClaimsFenced: 0,
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallClock()
+  }
+}
+
+type SimRunnerState = {
+  crashed: boolean
+  held: Map<
+    string,
+    {
+      claim: string
+      claimedAt: number
+      phase: 'agent' | 'finish' | 'session' | 'verify'
+      task: string
+    }
+  >
+  id: number
+  left: boolean
+  staleQueue: Array<{ attempt: string; claim: string }>
+}
+
+export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
+  const { harness, worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed)
+  const clock = Clock.create(1_740_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallFetch = world.installFetch(async (request) => {
+    throw new Error('unexpected external fetch in runnerChaos: ' + request.url)
+  })
+  const origError = console.error
+  console.error = () => {}
+
+  try {
+    const handsAsObjects = prng.bool(0.5)
+    const sessionFaults: SimSession.SessionFaults = {
+      corruptSseProbability: 0.2,
+      dropSseProbability: 0.25,
+      events503Probability: 0.15,
+      forgottenProbability: 0.08,
+      handsAsObjects,
+      midStreamResetProbability: 0.15,
+      slowHandAttachMs: prng.pick([0, 30, 80]),
+      turnDurationMs: [50, 180],
+    }
+    const env = world.createEnv({
+      EVALS: world.namespace('EVALS', worker.Evals),
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RUNS: world.namespace('RUNS', worker.Run),
+      SESSIONS: world.namespace(
+        'SESSIONS',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+      ),
+      TICK_MS: '200',
+      WORKSPACES: world.namespace(
+        'WORKSPACES',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+      ),
+    })
+
+    const count = prng.int(8, 16)
+    const { instructionText, tasks } = await buildTasks(world, { count, kind: 'disk' })
+    const uploaded = await apiJson<{ version: { digest: string } }>(world, {
+      body: { dataset: 'dst-runner', source: {}, tasks },
+      env,
+      method: 'POST',
+      path: '/v1/evals/dst-runner',
+      worker: worker.default,
+    })
+    assert.equal(uploaded.status, 201, 'runner upload failed: ' + JSON.stringify(uploaded.data))
+
+    const config: Config.Config = {
+      agents: [{ id: 'agent-session', model: 'claude-haiku-4-5', provider: 'claude' }],
+      attempts: 1,
+      budget: { modelUsd: 50, sandboxUsd: 0 },
+      eval: { name: 'dst-runner', version: uploaded.data.version.digest },
+      limits: { attachSec: 30, claims: 12, leaseSec: 4, setupSec: 120, stepRetries: 3 },
+      name: 'dst-runner-chaos',
+      sandbox: {
+        backend: 'krun',
+        disks: 'keep',
+        max: 0,
+        network: 'host',
+        pollMs: 50,
+        provider: 'local',
+        slots: 6,
+      },
+    }
+
+    const created = await apiJson<{ attempts: number; id: string }>(world, {
+      body: config,
+      env,
+      method: 'POST',
+      path: '/v1/runs',
+      worker: worker.default,
+    })
+    assert.equal(created.status, 201, 'runner create failed: ' + JSON.stringify(created.data))
+    const runId = created.data.id
+
+    const runnerCount = prng.int(2, 4)
+    const runners: SimRunnerState[] = []
+    let runnerToken = ''
+    for (let index = 0; index < runnerCount; index++) {
+      const joined = await apiJson<Config.Runner>(world, {
+        body: {},
+        env,
+        method: 'POST',
+        path: '/v1/runs/' + runId + '/runners',
+        worker: worker.default,
+      })
+      assert.equal(joined.status, 201)
+      runnerToken = joined.data.token
+      const hello = await apiJson<Config.Runner>(world, {
+        body: {
+          capabilities: {
+            backend: 'krun',
+            cpus: 8,
+            diskMb: 50_000,
+            fork: true,
+            fork_live: true,
+            krun: true,
+            memoryMb: 16_384,
+            network: 'host',
+            picker: true,
+            slots: 6,
+          },
+          runner: joined.data.runner,
+        },
+        env,
+        headers: { authorization: 'Bearer ' + runnerToken, 'content-type': 'application/json' },
+        method: 'POST',
+        path: '/v1/runs/' + runId + '/runner/hello',
+        worker: worker.default,
+      })
+      assert.equal(hello.status, 200)
+      runners.push({
+        crashed: false,
+        held: new Map(),
+        id: joined.data.runner,
+        left: false,
+        staleQueue: [],
+      })
+    }
+
+    const runnerHeaders = {
+      authorization: 'Bearer ' + runnerToken,
+      'content-type': 'application/json',
+    }
+
+    let staleClaimsFenced = 0
+    let crashInjected = false
+    let leaveInjected = false
+    let handsShapeChecked = false
+    let faultsActive = true
+
+    const exerciseStaleWrites = async (attempt: string, staleClaim: string): Promise<void> => {
+      const checks = [
+        world.fetchWorker(worker.default, {
+          env,
+          request: new Request(
+            'https://nanoeval.dst/v1/runs/' +
+              runId +
+              '/runner/rows/' +
+              attempt +
+              '/artifacts/stale.txt?claim=' +
+              encodeURIComponent(staleClaim),
+            {
+              body: 'stale artifact',
+              headers: { authorization: 'Bearer ' + runnerToken },
+              method: 'PUT',
+            },
+          ),
+        }),
+        world.fetchWorker(worker.default, {
+          env,
+          request: new Request(
+            'https://nanoeval.dst/v1/runs/' + runId + '/runner/rows/' + attempt + '/agent',
+            {
+              body: JSON.stringify({ claim: staleClaim, waitMs: 0 }),
+              headers: runnerHeaders,
+              method: 'POST',
+            },
+          ),
+        }),
+        world.fetchWorker(worker.default, {
+          env,
+          request: new Request(
+            'https://nanoeval.dst/v1/runs/' + runId + '/runner/rows/' + attempt + '/verify',
+            {
+              body: JSON.stringify({ claim: staleClaim }),
+              headers: runnerHeaders,
+              method: 'POST',
+            },
+          ),
+        }),
+        world.fetchWorker(worker.default, {
+          env,
+          request: new Request(
+            'https://nanoeval.dst/v1/runs/' + runId + '/runner/rows/' + attempt + '/finish',
+            {
+              body: JSON.stringify({
+                claim: staleClaim,
+                verifier: { code: 0, files: ['reward.txt'], reward: 1 },
+              }),
+              headers: runnerHeaders,
+              method: 'POST',
+            },
+          ),
+        }),
+      ]
+      const responses = await Promise.all(checks)
+      const labels = ['PUT artifact', 'POST agent', 'POST verify', 'POST finish']
+      for (let index = 0; index < responses.length; index++) {
+        const response = responses[index]!
+        assert.equal(
+          response.status,
+          410,
+          'stale claim ' +
+            labels[index] +
+            ' on ' +
+            attempt +
+            ' must be fenced with 410, got ' +
+            response.status +
+            ' row=' +
+            JSON.stringify(
+              world
+                .getDoDatabase('RUNS', runId)
+                ?.prepare('SELECT id,phase,runner,lease_until FROM attempts WHERE id=?')
+                .all(attempt),
+            ) +
+            ' runners=' +
+            JSON.stringify(
+              world
+                .getDoDatabase('RUNS', runId)
+                ?.prepare('SELECT id,state,seen_at,report FROM runners')
+                .all(),
+            ) +
+            ' now=' +
+            clock.now(),
+        )
+        await response.body?.cancel()
+        staleClaimsFenced++
+      }
+    }
+
+    let finished = false
+    let results: { attempts: Result.Attempt[]; state: string } = { attempts: [], state: 'running' }
+
+    for (let round = 0; round < 200 && !finished; round++) {
+      if (round === 15) {
+        faultsActive = false
+        sessionFaults.corruptSseProbability = 0
+        sessionFaults.dropSseProbability = 0
+        sessionFaults.events503Probability = 0
+        sessionFaults.forgottenProbability = 0
+        sessionFaults.midStreamResetProbability = 0
+        for (const runner of runners) {
+          if (runner.crashed && !runner.left) runner.crashed = false
+        }
+      }
+
+      if (faultsActive && round % 7 === 0 && prng.bool(0.35)) {
+        world.evict('RUNS', runId)
+      }
+
+      const activeOrder = prng.shuffle(runners)
+      for (const runner of activeOrder) {
+        if (runner.left) continue
+
+        if (runner.crashed) {
+          if (runner.staleQueue.length > 0 && clock.now() > 0) {
+            const stale = runner.staleQueue.shift()!
+            await exerciseStaleWrites(stale.attempt, stale.claim)
+          }
+          continue
+        }
+
+        if (runner.held.size < 2) {
+          const claimCalls = prng.bool(0.25) ? 2 : 1
+          const claimedLists = await Promise.all(
+            Array.from({ length: claimCalls }, () =>
+              apiJson<Protocol.ClaimResponse>(world, {
+                body: {
+                  offer: { capacityMb: 16_384, memoryMb: 8_192, slots: 2 - runner.held.size },
+                  report: { freeDiskMb: 50_000, memoryMb: 256, running: runner.held.size },
+                  runner: runner.id,
+                  waitMs: 0,
+                },
+                env,
+                headers: runnerHeaders,
+                method: 'POST',
+                path: '/v1/runs/' + runId + '/runner/claims',
+                worker: worker.default,
+              }),
+            ),
+          )
+          for (const response of claimedLists) {
+            if (response.status !== 200) continue
+            for (const row of response.data.rows) {
+              assert.ok(
+                !runner.held.has(row.id),
+                'duplicate claim granted to same runner for ' + row.id,
+              )
+              runner.held.set(row.id, {
+                claim: row.claim,
+                claimedAt: clock.now(),
+                phase: 'session',
+                task: row.task.name,
+              })
+            }
+          }
+        }
+
+        if (
+          faultsActive &&
+          !crashInjected &&
+          runner.id === runners[0]!.id &&
+          runner.held.size > 0
+        ) {
+          crashInjected = true
+          runner.crashed = true
+          for (const [attempt, entry] of runner.held) {
+            runner.staleQueue.push({ attempt, claim: entry.claim })
+          }
+          runner.held.clear()
+          for (let step = 0; step < 6; step++) {
+            await clock.advance(1_000)
+            for (const peer of runners) {
+              if (peer.id === runner.id || peer.left || peer.crashed) continue
+              await apiJson<Protocol.HeartbeatResponse>(world, {
+                body: {
+                  held: [...peer.held.entries()].map(([id, entry]) => ({
+                    claim: entry.claim,
+                    id,
+                  })),
+                  report: {
+                    freeDiskMb: 50_000,
+                    memoryMb: 256,
+                    offer: { capacityMb: 16_384, memoryMb: 8_192, slots: 6 - peer.held.size },
+                    running: peer.held.size,
+                  },
+                  runner: peer.id,
+                },
+                env,
+                headers: runnerHeaders,
+                method: 'POST',
+                path: '/v1/runs/' + runId + '/runner/heartbeat',
+                worker: worker.default,
+              })
+            }
+          }
+          continue
+        }
+
+        if (
+          faultsActive &&
+          !leaveInjected &&
+          runners.length >= 3 &&
+          runner.id === runners[1]!.id &&
+          runner.held.size > 0 &&
+          round >= 6
+        ) {
+          leaveInjected = true
+          runner.left = true
+          const leftClaims = [...runner.held.entries()].map(([attempt, entry]) => ({
+            attempt,
+            claim: entry.claim,
+          }))
+          runner.held.clear()
+          const leftResponse = await apiJson<{ left: boolean }>(world, {
+            body: { runner: runner.id },
+            env,
+            headers: runnerHeaders,
+            method: 'POST',
+            path: '/v1/runs/' + runId + '/runner/leave',
+            worker: worker.default,
+          })
+          assert.equal(leftResponse.status, 200)
+          for (const stale of leftClaims) await exerciseStaleWrites(stale.attempt, stale.claim)
+          continue
+        }
+
+        if (runner.held.size > 0) {
+          const hb = await apiJson<Protocol.HeartbeatResponse>(world, {
+            body: {
+              held: [...runner.held.entries()].map(([id, entry]) => ({
+                claim: entry.claim,
+                id,
+              })),
+              report: { freeDiskMb: 50_000, memoryMb: 512, running: runner.held.size },
+              runner: runner.id,
+            },
+            env,
+            headers: runnerHeaders,
+            method: 'POST',
+            path: '/v1/runs/' + runId + '/runner/heartbeat',
+            worker: worker.default,
+          })
+          if (hb.status === 200) {
+            for (const lostId of hb.data.lost) {
+              const entry = runner.held.get(lostId)
+              if (entry) {
+                runner.held.delete(lostId)
+                await exerciseStaleWrites(lostId, entry.claim)
+              }
+            }
+          }
+        }
+
+        for (const [attemptId, entry] of Array.from(runner.held.entries())) {
+          if (entry.phase === 'session') {
+            const sessionRes = await apiJson<Protocol.Session>(world, {
+              body: { claim: entry.claim },
+              env,
+              headers: runnerHeaders,
+              method: 'POST',
+              path: '/v1/runs/' + runId + '/runner/rows/' + attemptId + '/session',
+              worker: worker.default,
+            })
+            if (sessionRes.status === 410) {
+              runner.held.delete(attemptId)
+              staleClaimsFenced++
+              continue
+            }
+            assert.equal(sessionRes.status, 200)
+            if (!handsShapeChecked) {
+              const sessionName = decodeURIComponent(
+                new URL(sessionRes.data.url.replace(/^ws/, 'http')).pathname.split('/')[2]!,
+              )
+              const listed = await harness.hands(env, sessionName)
+              assert.ok(
+                Array.isArray(listed) && listed.every((item) => typeof item === 'string'),
+                'Harness.hands must normalize both string[] and {name}[] shapes',
+              )
+              handsShapeChecked = true
+            }
+            entry.phase = 'agent'
+          } else if (entry.phase === 'agent') {
+            const agentRes = await apiJson<Protocol.Agent>(world, {
+              body: { claim: entry.claim, instruction: instructionText, waitMs: 250 },
+              env,
+              headers: runnerHeaders,
+              method: 'POST',
+              path: '/v1/runs/' + runId + '/runner/rows/' + attemptId + '/agent',
+              worker: worker.default,
+            })
+            if (agentRes.status === 410) {
+              runner.held.delete(attemptId)
+              staleClaimsFenced++
+              continue
+            }
+            assert.equal(
+              agentRes.status,
+              200,
+              'agent poll failed with ' + agentRes.status + ': ' + JSON.stringify(agentRes.data),
+            )
+            if (agentRes.data.state === 'completed' || agentRes.data.state === 'timeout') {
+              entry.phase = 'verify'
+            }
+          } else if (entry.phase === 'verify') {
+            const verifyRes = await apiJson<{ ok: boolean }>(world, {
+              body: { claim: entry.claim },
+              env,
+              headers: runnerHeaders,
+              method: 'POST',
+              path: '/v1/runs/' + runId + '/runner/rows/' + attemptId + '/verify',
+              worker: worker.default,
+            })
+            if (verifyRes.status === 410) {
+              runner.held.delete(attemptId)
+              staleClaimsFenced++
+              continue
+            }
+            assert.equal(verifyRes.status, 200)
+            entry.phase = 'finish'
+          } else if (entry.phase === 'finish') {
+            const finishRes = await apiJson<{ finished: boolean }>(world, {
+              body: {
+                claim: entry.claim,
+                verifier: { code: 0, files: ['reward.txt'], reward: 1 },
+              },
+              env,
+              headers: runnerHeaders,
+              method: 'POST',
+              path: '/v1/runs/' + runId + '/runner/rows/' + attemptId + '/finish',
+              worker: worker.default,
+            })
+            if (finishRes.status === 410) {
+              runner.held.delete(attemptId)
+              staleClaimsFenced++
+              continue
+            }
+            assert.equal(finishRes.status, 200)
+            runner.held.delete(attemptId)
+            await exerciseStaleWrites(attemptId, entry.claim)
+          }
+        }
+      }
+
+      await clock.advance(300)
+      const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+        env,
+        path: '/v1/runs/' + runId + '/results',
+        worker: worker.default,
+      })
+      if (polled.data.state === 'finished') {
+        results = polled.data
+        finished = true
+      }
+    }
+
+    await world.waitPending()
+    assert.ok(finished, 'runnerChaos did not converge (seed ' + seed + ')')
+    assert.ok(staleClaimsFenced > 0, 'runnerChaos must exercise stale-claim 410 fencing')
+
+    const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
+      expectedCount: count,
+      results,
+      runId,
+    })
+
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: count,
+      doEvictions,
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'runner-chaos',
+      staleClaimsFenced,
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallClock()
+  }
+}
+
+type SimContainerMode =
+  | 'accept-timeout'
+  | 'container-429'
+  | 'hang'
+  | 'healthy'
+  | 'throw'
+  | 'unavailable-503'
+
+export async function runRelayChaos(seed: number): Promise<ScenarioMetrics> {
+  const prng = Prng.create(seed)
+  const clock = Clock.create(1_750_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+
+  try {
+    const relayCount = 4
+    const brokenCount = prng.int(1, 3)
+    const failModes: SimContainerMode[] = [
+      'accept-timeout',
+      'container-429',
+      'hang',
+      'throw',
+      'unavailable-503',
+    ]
+    const brokenIndexes = new Set(prng.shuffle([0, 1, 2, 3]).slice(0, brokenCount))
+    const firstBroken = [...brokenIndexes][0]!
+
+    type ContainerNode = {
+      activeCalls: number
+      destroyCalls: number
+      guarded: ReturnType<typeof Relay.guardian>
+      mode: SimContainerMode
+      name: string
+      requests: number
+    }
+
+    const containers: ContainerNode[] = Array.from({ length: relayCount }, (_, index) => {
+      const node: ContainerNode = {
+        activeCalls: 0,
+        destroyCalls: 0,
+        guarded: undefined as never,
+        mode:
+          index === firstBroken
+            ? prng.pick(['accept-timeout', 'throw'] as const)
+            : brokenIndexes.has(index)
+              ? prng.pick(failModes)
+              : 'healthy',
+        name: 'relay-' + index,
+        requests: 0,
+      }
+      node.guarded = Relay.guardian({
+        cooldownMs: 5_000,
+        destroy: async () => {
+          node.destroyCalls++
+          await new Promise<void>((resolve) => setTimeout(resolve, 100))
+        },
+        now: () => clock.now(),
+        waitUntil: (promise) => void promise.catch(() => undefined),
+      })
+      return node
+    })
+
+    const namespace: Relay.Namespace = {
+      get(id: never) {
+        const name = String(id)
+        const node = containers.find((item) => item.name === name)!
+        return {
+          fetch: (request) =>
+            node.guarded(request, async (forwarded) => {
+              node.requests++
+              node.activeCalls++
+              try {
+                const kind = forwarded.headers.get('x-dst-kind') ?? 'normal'
+                if (node.mode === 'healthy') {
+                  if (kind === 'upstream-401') return new Response('unauthorized', { status: 401 })
+                  if (kind === 'upstream-429') return new Response('rate limited', { status: 429 })
+                  if (kind === 'abortable') {
+                    return new Promise<Response>((resolve, reject) => {
+                      forwarded.signal.addEventListener(
+                        'abort',
+                        () => reject(new DOMException('aborted', 'AbortError')),
+                        { once: true },
+                      )
+                      setTimeout(() => resolve(new Response('slow ok', { status: 200 })), 1_000)
+                    })
+                  }
+                  return Response.json({ body: await forwarded.text(), relay: node.name })
+                }
+                if (node.mode === 'accept-timeout') {
+                  return new Response('container is taking too long to accept the connection', {
+                    status: 500,
+                  })
+                }
+                if (node.mode === 'unavailable-503') {
+                  return new Response('no container available', { status: 503 })
+                }
+                if (node.mode === 'container-429') {
+                  return new Response('container overloaded', {
+                    headers: { [Relay.errorHeader]: 'container' },
+                    status: 429,
+                  })
+                }
+                if (node.mode === 'throw') {
+                  throw new Error('container socket reset')
+                }
+                return new Promise<Response>((_resolve, reject) => {
+                  forwarded.signal.addEventListener(
+                    'abort',
+                    () => reject(new DOMException('timed out', 'AbortError')),
+                    { once: true },
+                  )
+                })
+              } finally {
+                node.activeCalls--
+              }
+            }),
+        }
+      },
+      idFromName(name: string) {
+        return name
+      },
+    }
+
+    const pool = new Map<string, Relay.Health>()
+    let liveListeners = 0
+    const trackRequestSignal = (request: Request): Request => {
+      const real = request.signal
+      const origAdd = real.addEventListener.bind(real)
+      const origRemove = real.removeEventListener.bind(real)
+      real.addEventListener = ((
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        opts?: boolean | AddEventListenerOptions,
+      ) => {
+        if (type === 'abort') liveListeners++
+        return origAdd(type, listener, opts)
+      }) as typeof real.addEventListener
+      real.removeEventListener = ((
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        opts?: boolean | EventListenerOptions,
+      ) => {
+        if (type === 'abort') liveListeners = Math.max(0, liveListeners - 1)
+        return origRemove(type, listener, opts)
+      }) as typeof real.removeEventListener
+      return request
+    }
+
+    const callRelay = async (input: {
+      body?: string
+      headers?: Record<string, string>
+      key: string
+      signal?: AbortSignal
+    }): Promise<Response> => {
+      const fetcher = Relay.create({
+        baseBackoffMs: 1_000,
+        env: {
+          CHATGPT_RELAY: namespace,
+          CHATGPT_RELAY_INSTANCES: String(relayCount),
+          PLAN_SECRET: planSecret,
+        },
+        key: input.key,
+        maxBackoffMs: 16_000,
+        now: () => clock.now(),
+        pool,
+        timeoutMs: 300,
+      })!
+      let result: Response | undefined
+      let failure: unknown
+      let settled = false
+      const request = trackRequestSignal(
+        new Request('https://chatgpt.com/backend-api/codex/responses', {
+          body: input.body ?? '{"ok":true}',
+          headers: input.headers ?? {},
+          method: 'POST',
+          ...(input.signal ? { signal: input.signal } : {}),
+        }),
+      )
+      const promise = fetcher(request).then(
+        (res) => {
+          result = res
+          settled = true
+        },
+        (err) => {
+          failure = err
+          settled = true
+        },
+      )
+      void promise
+      await clock.runUntil(() => settled, { maxMs: 60_000 })
+      assert.ok(
+        settled,
+        'callRelay did not settle for key=' + input.key + ' pending=' + clock.pending(),
+      )
+      if (failure !== undefined) throw failure
+      return result!
+    }
+
+    const totalRequests = prng.int(16, 28)
+    for (let index = 0; index < totalRequests; index++) {
+      const controller = new AbortController()
+      const response = await callRelay({
+        body: 'payload-' + index,
+        key: 'session-' + prng.int(0, 1000),
+        signal: controller.signal,
+      })
+      assert.equal(
+        response.status,
+        200,
+        'relay failover must succeed whenever >=1 container is healthy',
+      )
+      const parsed = (await response.json()) as { body: string; relay: string }
+      assert.equal(parsed.body, 'payload-' + index)
+    }
+    assert.equal(
+      liveListeners,
+      0,
+      'Relay.create leaked ' + liveListeners + ' AbortSignal listener(s) on completed requests',
+    )
+
+    const upstream401 = await callRelay({
+      headers: { 'x-dst-kind': 'upstream-401' },
+      key: 'upstream-401-key',
+    })
+    assert.equal(upstream401.status, 401)
+    const upstream429 = await callRelay({
+      headers: { 'x-dst-kind': 'upstream-429' },
+      key: 'upstream-429-key',
+    })
+    assert.equal(upstream429.status, 429)
+    for (const node of containers) {
+      if (node.mode === 'healthy') {
+        assert.equal(
+          pool.get(node.name),
+          undefined,
+          'upstream 401/429 must never poison healthy container ' + node.name,
+        )
+      }
+    }
+
+    const abortController = new AbortController()
+    const abortFetcher = Relay.create({
+      baseBackoffMs: 1_000,
+      env: {
+        CHATGPT_RELAY: namespace,
+        CHATGPT_RELAY_INSTANCES: String(relayCount),
+        PLAN_SECRET: planSecret,
+      },
+      key: 'abort-key',
+      now: () => clock.now(),
+      pool,
+      timeoutMs: 5_000,
+    })!
+    const abortReq = trackRequestSignal(
+      new Request('https://chatgpt.com/backend-api/codex/responses', {
+        body: 'abort',
+        headers: { 'x-dst-kind': 'abortable' },
+        method: 'POST',
+        signal: abortController.signal,
+      }),
+    )
+    const abortPromise = abortFetcher(abortReq).then(
+      () => 'ok',
+      (error) => (error instanceof Error ? error.name : String(error)),
+    )
+    clock.schedule(clock.now() + 50, { callback: () => abortController.abort() })
+    await clock.advance(200)
+    assert.equal(await abortPromise, 'AbortError')
+    for (const node of containers) {
+      if (node.mode === 'healthy') {
+        assert.equal(pool.get(node.name), undefined, 'caller abort must never poison relay health')
+      }
+    }
+
+    for (const node of containers) node.mode = 'unavailable-503'
+    const blackout = await callRelay({ key: 'blackout-key' })
+    assert.equal(blackout.status, 503)
+
+    const healedIndex = prng.int(0, relayCount - 1)
+    containers[healedIndex]!.mode = 'healthy'
+    await clock.advance(2_000)
+    const recovered = await callRelay({ key: 'recovery-key' })
+    assert.equal(recovered.status, 200, 'relay pool must recover after total blackout heals')
+
+    const destroyedAny = containers.some((node) => node.destroyCalls > 0)
+    if (containers[firstBroken]!.requests > 0) {
+      assert.ok(destroyedAny, 'Relay.guardian must recycle failing containers')
+    }
+
+    for (const node of containers) node.mode = 'healthy'
+    const probeKey = 'probe-key-' + seed
+    const probeTargetName = Relay.name({ CHATGPT_RELAY_INSTANCES: String(relayCount) }, probeKey)
+    pool.clear()
+    pool.set(probeTargetName, { failures: 1, probing: false, unhealthyUntil: clock.now() })
+    let maxProbeConcurrency = 0
+    let activeProbes = 0
+    const slowProbeNs: Relay.Namespace = {
+      get(id: never) {
+        const name = String(id)
+        return {
+          async fetch() {
+            const halfOpen = name === probeTargetName && pool.has(probeTargetName)
+            if (halfOpen) {
+              activeProbes++
+              maxProbeConcurrency = Math.max(maxProbeConcurrency, activeProbes)
+              await new Promise<void>((resolve) => setTimeout(resolve, 100))
+              activeProbes--
+            }
+            return Response.json({ relay: name })
+          },
+        }
+      },
+      idFromName(name: string) {
+        return name
+      },
+    }
+    let probeDone = 0
+    const probeWave = Array.from({ length: 6 }, () => {
+      const fn = Relay.create({
+        env: {
+          CHATGPT_RELAY: slowProbeNs,
+          CHATGPT_RELAY_INSTANCES: String(relayCount),
+          PLAN_SECRET: planSecret,
+        },
+        key: probeKey,
+        now: () => clock.now(),
+        pool,
+        timeoutMs: 1_000,
+      })!
+      return fn(
+        new Request('https://chatgpt.com/backend-api/codex/responses', {
+          body: '{}',
+          method: 'POST',
+        }),
+      ).finally(() => {
+        probeDone++
+      })
+    })
+    await clock.runUntil(() => probeDone === 6, { maxMs: 10_000 })
+    const probeResponses = await Promise.all(probeWave)
+    for (const response of probeResponses) assert.equal(response.status, 200)
+    assert.ok(
+      maxProbeConcurrency <= 1,
+      'half-open probe concurrency must be <= 1, saw ' + maxProbeConcurrency,
+    )
+
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: totalRequests + 4,
+      doEvictions: 0,
+      maxDepth: 1,
+      maxRunMemoryBytes: 0,
+      maxSubrequests: totalRequests,
+      name: 'relay-chaos',
+      staleClaimsFenced: 0,
+    }
+  } finally {
+    uninstallClock()
+  }
+}
+
+export async function runPlanVaultAuth(seed: number): Promise<ScenarioMetrics> {
+  const { sessions, worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed)
+  const clock = Clock.create(1_760_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+
+  let apiKeyLeaks = 0
+  let tokenVersion = 0
+  let activeAccessToken = ''
+  let refreshTokenCalls = 0
+  let oauthMode: 'healthy' | 'invalid-grant' | 'transient-503' = 'healthy'
+
+  const checkLeaks = (request: Request): void => {
+    const auth = request.headers.get('authorization') ?? ''
+    const apiKey = request.headers.get('x-api-key') ?? ''
+    const combined = request.url + ' ' + auth + ' ' + apiKey
+    for (const trap of Object.values(honeytraps)) {
+      if (combined.includes(trap)) {
+        apiKeyLeaks++
+        world.recordViolation('API key leaked to ' + request.url + ': ' + trap)
+      }
+    }
+  }
+
+  const uninstallFetch = world.installFetch(async (request) => {
+    checkLeaks(request)
+    const url = new URL(request.url)
+
+    if (url.pathname === '/v1/oauth/token') {
+      const body = JSON.parse(await request.text()) as { grant_type: string }
+      if (body.grant_type === 'refresh_token') refreshTokenCalls++
+      if (oauthMode === 'transient-503') {
+        return Response.json({ error: 'temporarily_unavailable' }, { status: 503 })
+      }
+      if (oauthMode === 'invalid-grant') {
+        return Response.json({ error: 'invalid_grant' }, { status: 400 })
+      }
+      tokenVersion++
+      activeAccessToken = 'oauth-access-' + seed + '-' + tokenVersion
+      return Response.json({
+        access_token: activeAccessToken,
+        account: { uuid: 'acct-dst' },
+        expires_in: 3600,
+        organization: { uuid: 'org-dst' },
+        refresh_token: 'oauth-refresh-' + seed + '-' + tokenVersion,
+        scope: 'user:profile user:inference',
+        token_type: 'Bearer',
+      })
+    }
+
+    if (url.pathname === '/api/oauth/profile') {
+      if (request.headers.get('authorization') === 'Bearer ' + activeAccessToken) {
+        return Response.json({
+          account: { uuid: 'acct-dst' },
+          organization: { uuid: 'org-dst' },
+        })
+      }
+      return Response.json({ error: 'unauthorized' }, { status: 401 })
+    }
+
+    if (url.pathname === '/v1/messages') {
+      const auth = request.headers.get('authorization') ?? ''
+      if (auth !== 'Bearer ' + activeAccessToken) {
+        return Response.json(
+          { error: { message: 'token expired', type: 'authentication_error' } },
+          { status: 401 },
+        )
+      }
+      return Response.json({
+        content: [{ text: 'ok', type: 'text' }],
+        id: 'msg_dst',
+        model: 'claude-haiku-4-5',
+        role: 'assistant',
+        type: 'message',
+        usage: { input_tokens: 10, output_tokens: 5 },
+      })
+    }
+
+    return Response.json({ error: 'unexpected url ' + request.url }, { status: 500 })
+  })
+
+  try {
+    const plansNs = world.namespace('PLANS', worker.PlanVault)
+    const env = world.createEnv({
+      ANTHROPIC_API_KEY: honeytraps.anthropic,
+      OPENAI_API_KEY: honeytraps.openai,
+      PLANS: plansNs,
+      PLAN_SECRET: planSecret,
+      TEMPO_KEY: honeytraps.tempo,
+    })
+
+    const vaultStub = (
+      plansNs['get'] as (id: unknown) => {
+        complete(input: { code: string }): Promise<unknown>
+        inject(provider: 'claude'): Promise<{ generation: string; headers: Record<string, string> }>
+        signIn(input: { provider: 'claude' }): Promise<{ authorization_url: string }>
+        status(): Promise<{ claude: { state: string } }>
+        unusable(): Promise<string | undefined>
+      }
+    )((plansNs['idFromName'] as (name: string) => unknown)(Plans.defaultAccount))
+
+    const started = await vaultStub.signIn({ provider: 'claude' })
+    const stateParam = new URL(started.authorization_url).searchParams.get('state')!
+    await vaultStub.complete({ code: 'auth-code#' + stateParam })
+    assert.equal((await vaultStub.status()).claude.state, 'authenticated')
+
+    const vaultDb = world.getDoDatabase('PLANS', Plans.defaultAccount)
+    assert.ok(vaultDb)
+    const sealedDump = JSON.stringify(
+      vaultDb.prepare('SELECT key, payload FROM plan_records').all(),
+    )
+    assert.ok(
+      !sealedDump.includes(activeAccessToken) && !sealedDump.includes('oauth-refresh-'),
+      'PlanVault SQLite must keep credentials sealed',
+    )
+
+    const stormSize = prng.int(12, 24)
+    activeAccessToken = 'rotated-by-upstream-triggering-401-storm'
+    const refreshesBefore = refreshTokenCalls
+    const stormResponses = await Promise.all(
+      Array.from({ length: stormSize }, (_, index) =>
+        Model.forward(env as never, {
+          hooks: {
+            admit: async () => ({}),
+            settle: async () => {},
+          },
+          path: 'v1/messages',
+          plan: true,
+          provider: 'claude',
+          request: new Request('https://run.internal/v1/messages', {
+            body: JSON.stringify({
+              messages: [{ content: 'storm-' + index, role: 'user' }],
+              model: 'claude-haiku-4-5',
+            }),
+            headers: { 'content-type': 'application/json' },
+            method: 'POST',
+          }),
+          search: '?beta=true',
+        }),
+      ),
+    )
+    for (const response of stormResponses) {
+      const bodyText = await response.text()
+      assert.equal(
+        response.status,
+        200,
+        '401 storm request must succeed after coalesced refresh: ' + bodyText,
+      )
+    }
+    assert.equal(
+      refreshTokenCalls - refreshesBefore,
+      1,
+      '401 storm of ' +
+        stormSize +
+        ' concurrent calls must coalesce into 1 refresh, saw ' +
+        (refreshTokenCalls - refreshesBefore),
+    )
+
+    world.evict('PLANS', Plans.defaultAccount)
+    const afterEvict = await Model.forward(env as never, {
+      hooks: {
+        admit: async () => ({}),
+        settle: async () => {},
+      },
+      path: 'v1/messages',
+      plan: true,
+      provider: 'claude',
+      request: new Request('https://run.internal/v1/messages', {
+        body: JSON.stringify({
+          messages: [{ content: 'after-evict', role: 'user' }],
+          model: 'claude-haiku-4-5',
+        }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      }),
+      search: '?beta=true',
+    })
+    assert.equal(afterEvict.status, 200)
+    await afterEvict.body?.cancel()
+
+    oauthMode = 'transient-503'
+    activeAccessToken = 'expired-during-503'
+    const during503 = await Model.forward(env as never, {
+      hooks: {
+        admit: async () => ({}),
+        settle: async () => {},
+      },
+      path: 'v1/messages',
+      plan: true,
+      provider: 'claude',
+      request: new Request('https://run.internal/v1/messages', {
+        body: JSON.stringify({
+          messages: [{ content: 'transient-503', role: 'user' }],
+          model: 'claude-haiku-4-5',
+        }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      }),
+      search: '?beta=true',
+    })
+    assert.ok(during503.status >= 400, 'transient OAuth 503 must fail cleanly, never leak API key')
+    await during503.body?.cancel()
+
+    oauthMode = 'invalid-grant'
+    const duringRevoke = await Model.forward(env as never, {
+      hooks: {
+        admit: async () => ({}),
+        settle: async () => {},
+      },
+      path: 'v1/messages',
+      plan: true,
+      provider: 'claude',
+      request: new Request('https://run.internal/v1/messages', {
+        body: JSON.stringify({
+          messages: [{ content: 'revoked', role: 'user' }],
+          model: 'claude-haiku-4-5',
+        }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      }),
+      search: '?beta=true',
+    })
+    assert.equal(duringRevoke.status, 401)
+    await duringRevoke.body?.cancel()
+
+    const nonClaudePlan = await Model.forward(env as never, {
+      hooks: {
+        admit: async () => ({}),
+        settle: async () => {},
+      },
+      path: 'responses',
+      plan: true,
+      provider: 'codex',
+      request: new Request('https://run.internal/responses', {
+        body: JSON.stringify({ input: 'hi', model: 'gpt-5' }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      }),
+      search: '',
+    })
+    assert.equal(
+      nonClaudePlan.status,
+      401,
+      'plan: true for codex must refuse, never use OPENAI_API_KEY',
+    )
+    await nonClaudePlan.body?.cancel()
+
+    if (sessions.egress) {
+      const egress = sessions.egress(env)
+      for (const subscription of [true, false]) {
+        for (const provider of ['claude', 'codex'] as const) {
+          const endpoint =
+            provider === 'claude'
+              ? 'https://api.anthropic.com/v1/messages?beta=true'
+              : 'https://api.openai.com/v1/responses'
+          const response = await egress.fetch(
+            new Request('https://egress.internal/model', {
+              body: JSON.stringify({ messages: [{ content: 'hi', role: 'user' }], model: 'm' }),
+              headers: {
+                'content-type': 'application/json',
+                'x-nanocode-model': JSON.stringify({
+                  authority: { account_id: 'owner', session_id: 's1', session_name: 's1' },
+                  endpoint,
+                  headers: [['content-type', 'application/json']],
+                  origin: null,
+                  payer: 'plan',
+                  provider,
+                  subagent: null,
+                  subscription,
+                }),
+              },
+              method: 'POST',
+            }),
+          )
+          assert.ok(
+            response.status === 401,
+            'Sessions.egress with payer=plan subscription=' +
+              String(subscription) +
+              ' provider=' +
+              provider +
+              ' must refuse with 401 when plan is unusable, got ' +
+              response.status,
+          )
+          await response.body?.cancel()
+        }
+      }
+    }
+
+    oauthMode = 'healthy'
+    const restarted = await vaultStub.signIn({ provider: 'claude' })
+    const restartedState = new URL(restarted.authorization_url).searchParams.get('state')!
+    await vaultStub.complete({ code: 'auth-code-2#' + restartedState })
+    const healedRes = await Model.forward(env as never, {
+      hooks: {
+        admit: async () => ({}),
+        settle: async () => {},
+      },
+      path: 'v1/messages',
+      plan: true,
+      provider: 'claude',
+      request: new Request('https://run.internal/v1/messages', {
+        body: JSON.stringify({
+          messages: [{ content: 'healed', role: 'user' }],
+          model: 'claude-haiku-4-5',
+        }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      }),
+      search: '?beta=true',
+    })
+    assert.equal(healedRes.status, 200)
+    await healedRes.body?.cancel()
+
+    assert.equal(
+      await Plans.defaultClaudePlan({ PLANS: plansNs as never, PLAN_SECRET: planSecret }),
+      true,
+      'defaultClaudePlan must be true when PlanVault is signed in and no key/login URL is set',
+    )
+    assert.equal(
+      await Plans.defaultClaudePlan({
+        ANTHROPIC_API_KEY: honeytraps.anthropic,
+        PLANS: plansNs as never,
+        PLAN_SECRET: planSecret,
+      }),
+      false,
+      'defaultClaudePlan must be false when ANTHROPIC_API_KEY is present',
+    )
+    assert.equal(
+      await Plans.defaultClaudePlan({
+        CLAUDE_LOGIN_URL: 'https://login.example/claude',
+        PLANS: plansNs as never,
+        PLAN_SECRET: planSecret,
+      }),
+      false,
+      'defaultClaudePlan must be false when CLAUDE_LOGIN_URL is present',
+    )
+
+    assert.equal(apiKeyLeaks, 0, 'API key leaked ' + apiKeyLeaks + ' time(s)')
+    assert.deepEqual(world.violations, [], 'violations: ' + world.violations.join('; '))
+
+    return {
+      apiKeyLeaks,
+      attemptsCompleted: stormSize + 6,
+      doEvictions: world.getStats('PLANS').reduce((sum, stat) => sum + stat.evictions, 0),
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes: 0,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'planvault-auth',
+      staleClaimsFenced: 0,
+    }
+  } finally {
+    uninstallFetch()
+    uninstallClock()
+  }
+}
+
+export async function runScale200(seed: number): Promise<ScenarioMetrics> {
+  return runWorkspaceStorm(seed, { count: 200, name: 'scale-200' })
+}

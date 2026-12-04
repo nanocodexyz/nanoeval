@@ -170,13 +170,23 @@ export async function watch(env: Env, name: string, input: watch.Input): Promise
   })
   try {
     for (;;) {
-      const chunk = await Promise.race([reader.read(), input.released, expired])
+      let chunk: ReadableStreamReadResult<Uint8Array> | undefined
+      try {
+        chunk = await Promise.race([reader.read(), input.released, expired])
+      } catch {
+        return { cursor }
+      }
       if (!chunk || chunk.done) return { cursor }
       const parsed = Sse.parse(rest + decoder.decode(chunk.value, { stream: true }))
       rest = parsed.rest
       for (const message of parsed.messages) {
         if (message.data === undefined || message.event !== undefined) continue
-        const event = JSON.parse(message.data) as Atif.SessionEvent
+        let event: Atif.SessionEvent
+        try {
+          event = JSON.parse(message.data) as Atif.SessionEvent
+        } catch {
+          continue
+        }
         cursor = Math.max(cursor, event.seq)
         const type = event.event.type
         if (

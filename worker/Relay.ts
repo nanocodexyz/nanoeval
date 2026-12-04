@@ -269,7 +269,7 @@ async function sendAttempt(input: {
     return await namespace.get(namespace.idFromName(target) as never).fetch(forwarded)
   } finally {
     if (timer !== undefined) clearTimeout(timer)
-    if (signal && onAbort && attemptSignal?.aborted) signal.removeEventListener('abort', onAbort)
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -296,6 +296,7 @@ export function create(options: Options): ((request: Request) => Promise<Respons
     for (let position = 0; position < candidates.length; position++) {
       const target = candidates[position]!
       const existing = pool.get(target)
+      if (existing?.probing && position < candidates.length - 1) continue
       let probed: Health | undefined
       if (existing && clock() >= existing.unhealthyUntil && !existing.probing) {
         existing.probing = true

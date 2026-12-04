@@ -107,6 +107,12 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
     return bound(env, { at, body: chat, hooks: input.hooks, model, request })
   const planVault =
     provider === 'claude' && (Boolean(input.plan) || (await Plans.defaultClaudePlan(env)))
+  if (input.plan && !planVault) {
+    const message = 'no ' + provider + ' plan vault is configured'
+    await input.hooks.settle({ at, ms: Date.now() - at, refusal: 'plan', status: 401 })
+    await input.hooks.refused?.({ kind: 'plan', text: message, tries: 0 })
+    return refuse(request, { message, status: 401 })
+  }
   const held = credential(env, provider)
   if (!planVault && !held) {
     await input.hooks.settle({ at, ms: 0, status: 401 })
