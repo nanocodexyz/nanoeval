@@ -362,3 +362,68 @@ test('every other request of an installed agent goes to the credential of the Wo
     await provider.close()
   }
 })
+
+test('a Claude or Codex plan request of an installed agent adapts non-native envelopes without altering native or key requests', async () => {
+  const provider = await upstream()
+  const claudePlan = {
+    CLAUDE_CODE_OAUTH_TOKEN: 'claude-plan-token',
+    CLAUDE_PLAN_URL: provider.url,
+  }
+  const codexPlan = {
+    CHATGPT_ACCESS_TOKEN: 'login-access',
+    CHATGPT_ACCOUNT_ID: 'login-account',
+    CHATGPT_RELAY_SECRET: 'relay-secret',
+    CHATGPT_RELAY_URL: provider.url,
+  }
+  try {
+    const piMessages = JSON.stringify({
+      messages: [{ content: 'hi', role: 'user' }],
+      model: 'claude-sonnet-5-5',
+      system: [{ text: 'You are pi.', type: 'text' }],
+    })
+    const nativeMessages = JSON.stringify({
+      messages: [{ content: 'hi', role: 'user' }],
+      model: 'claude-sonnet-5-5',
+      system: [{ text: Proxy.claudePlanIdentity, type: 'text' }],
+    })
+    const piResponses = JSON.stringify({
+      input: [
+        { content: 'You are pi.', role: 'developer' },
+        { content: 'Say OK', role: 'user' },
+      ],
+      max_output_tokens: 65536,
+      model: 'gpt-6.2-sol',
+      store: true,
+      stream: true,
+    })
+    const nativeResponses = JSON.stringify({
+      input: [{ content: 'Say OK', role: 'user' }],
+      instructions: 'You are codex.',
+      model: 'gpt-6.2-sol',
+      store: false,
+      stream: true,
+    })
+
+    await send(claudePlan, { body: piMessages, path: 'v1/messages', provider: 'claude' })
+    await send(claudePlan, { body: nativeMessages, path: 'v1/messages', provider: 'claude' })
+    await send(codexPlan, { body: piResponses, path: 'responses', provider: 'codex' })
+    await send(codexPlan, { body: nativeResponses, path: 'responses', provider: 'codex' })
+
+    assert.equal(provider.seen.length, 4)
+    assert.deepEqual(JSON.parse(provider.seen[0]!.body).system, [
+      { text: Proxy.claudePlanIdentity, type: 'text' },
+      { text: 'You are pi.', type: 'text' },
+    ])
+    assert.equal(provider.seen[1]!.body, nativeMessages)
+    assert.deepEqual(JSON.parse(provider.seen[2]!.body), {
+      input: [{ content: 'Say OK', role: 'user' }],
+      instructions: 'You are pi.',
+      model: 'gpt-6.2-sol',
+      store: false,
+      stream: true,
+    })
+    assert.equal(provider.seen[3]!.body, nativeResponses)
+  } finally {
+    await provider.close()
+  }
+})

@@ -72,7 +72,7 @@ const codex = 'https://github.com/openai/codex/releases/download/rust-v0.166.0'
 const fx = 'https://github.com/vercel-labs/fx/releases/download/v0.0.17'
 const goose = 'https://github.com/block/goose/releases/download/v1.59.2'
 const opencode = 'https://github.com/sst/opencode/releases/download/v1.19.5'
-const pi = 'https://github.com/badlogic/pi-mono/releases/download/v1.5.2'
+const pi = 'https://github.com/badlogic/pi-mono/releases/download/v1.8.0'
 const leaderboardClaude =
   'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.300'
 const leaderboardCodex = 'https://github.com/openai/codex/releases/download/rust-v0.162.1'
@@ -253,13 +253,13 @@ export const releases: Record<Kind, Release> = {
       {
         arch: 'aarch64',
         libc: 'gnu',
-        sha256: '42805cd5615952fcbbfc9c56b04f8feb84395134952e169a6cdc8d7676975666',
+        sha256: '028f26cc2d025091b994193660d5dc08ad50a71b4ec14928661ae3c9ab6e2f9e',
         url: pi + '/pi-linux-arm64.tar.gz',
       },
       {
         arch: 'x86_64',
         libc: 'gnu',
-        sha256: '811c6f2c9e7aaee252b5404252e556fb713aa209c1f7f924226aa77d4ef70cb5',
+        sha256: 'acb943e33e71fe6f4db786f869724d3f43fa20dccac5d6b6b7e0d7461831a2f0',
         url: pi + '/pi-linux-x64.tar.gz',
       },
     ],
@@ -267,7 +267,7 @@ export const releases: Record<Kind, Release> = {
     format: 'tar.gz',
     provider: 'api',
     source: 'release',
-    version: '1.5.2',
+    version: '1.8.0',
   },
   'stock-claude': {
     binaries: [
@@ -604,7 +604,15 @@ function piPrint(agent: Agent, url: string): string {
             id: agent.model,
             ...(contextWindow(agent.model) ? { contextWindow: contextWindow(agent.model) } : {}),
             maxTokens: leaderboard.replyLimit,
-            ...(agent.thinking ? { ...api.thinking, reasoning: true } : {}),
+            ...(agent.thinking
+              ? {
+                  ...api.thinking,
+                  reasoning: true,
+                  ...(agent.thinking === 'max' || agent.thinking === 'xhigh'
+                    ? { thinkingLevelMap: { [agent.thinking]: agent.thinking } }
+                    : {}),
+                }
+              : {}),
           },
         ],
       },

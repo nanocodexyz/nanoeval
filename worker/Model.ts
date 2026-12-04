@@ -112,7 +112,9 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
       status: 401,
     })
   }
-  const body = chat ?? (await request.arrayBuffer())
+  const raw = chat ?? (await request.arrayBuffer())
+  const body =
+    held.kind === 'plan' ? Proxy.planBody({ body: raw, path: input.path, provider }) : raw
   const relay = (credential: Proxy.Credential) => {
     const target = Proxy.forward({
       credential,

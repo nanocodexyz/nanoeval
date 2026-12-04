@@ -53,6 +53,7 @@ export type Session = {
   verifier?: number
 }
 
+export const claudePlanIdentity = "You are Claude Code, Anthropic's official CLI for Claude."
 export const oauthBeta = 'oauth-2025-04-20'
 export const relaySecretHeader = 'x-nanocode-relay-secret'
 
@@ -212,6 +213,87 @@ export declare namespace forward {
     path: string
     provider: Provider
     search: string
+  }
+}
+
+function itemText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part
+      if (
+        typeof part === 'object' &&
+        part !== null &&
+        typeof (part as { text?: unknown }).text === 'string'
+      )
+        return (part as { text: string }).text
+      return ''
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
+export function planBody(input: planBody.Input): ArrayBuffer {
+  const { body, path, provider } = input
+  if (
+    !(provider === 'claude' && path === 'v1/messages') &&
+    !(provider === 'codex' && path === 'responses')
+  )
+    return body
+  let parsed: Record<string, unknown>
+  try {
+    const value = JSON.parse(new TextDecoder().decode(body)) as unknown
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return body
+    parsed = value as Record<string, unknown>
+  } catch {
+    return body
+  }
+  if (provider === 'claude') {
+    const system = parsed['system']
+    if (typeof system === 'string' && system.startsWith(claudePlanIdentity)) return body
+    if (
+      Array.isArray(system) &&
+      typeof (system[0] as { text?: unknown } | undefined)?.text === 'string' &&
+      (system[0] as { text: string }).text.startsWith(claudePlanIdentity)
+    )
+      return body
+    const block = { text: claudePlanIdentity, type: 'text' }
+    parsed['system'] = Array.isArray(system)
+      ? [block, ...system]
+      : typeof system === 'string' && system
+        ? [block, { text: system, type: 'text' }]
+        : [block]
+    return new TextEncoder().encode(JSON.stringify(parsed)).buffer as ArrayBuffer
+  }
+  if (typeof parsed['instructions'] === 'string' || !Array.isArray(parsed['input'])) return body
+  const lines: string[] = []
+  const rest: unknown[] = []
+  let leading = true
+  for (const item of parsed['input']) {
+    const role =
+      typeof item === 'object' && item !== null ? (item as { role?: unknown }).role : undefined
+    if (leading && (role === 'developer' || role === 'system')) {
+      const text = itemText((item as { content?: unknown }).content)
+      if (text) lines.push(text)
+    } else {
+      leading = false
+      rest.push(item)
+    }
+  }
+  if (!lines.length) return body
+  parsed['instructions'] = lines.join('\n\n')
+  parsed['input'] = rest
+  parsed['store'] = false
+  delete parsed['max_output_tokens']
+  return new TextEncoder().encode(JSON.stringify(parsed)).buffer as ArrayBuffer
+}
+
+export declare namespace planBody {
+  type Input = {
+    body: ArrayBuffer
+    path: string
+    provider: Provider
   }
 }
 

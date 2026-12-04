@@ -885,6 +885,24 @@ test('the command of pi is its glibc build and names the endpoint in its models 
       .nanoeval.models,
     [{ id: 'open-model', maxTokens: Installed.leaderboard.replyLimit }],
   )
+  run(
+    { api: 'messages', kind: 'pi', model: 'claude-opus-5-5', thinking: 'max' },
+    install('pi', 'any'),
+  )
+  assert.deepEqual(
+    JSON.parse(Fs.readFileSync(Path.join(root, 'home-pi', 'pi', 'models.json'), 'utf8')).providers
+      .nanoeval.models[0]?.thinkingLevelMap,
+    { max: 'max' },
+  )
+  run(
+    { api: 'responses', kind: 'pi', model: 'gpt-6.2-sol', thinking: 'xhigh' },
+    install('pi', 'any'),
+  )
+  assert.deepEqual(
+    JSON.parse(Fs.readFileSync(Path.join(root, 'home-pi', 'pi', 'models.json'), 'utf8')).providers
+      .nanoeval.models[0]?.thinkingLevelMap,
+    { xhigh: 'xhigh' },
+  )
   assert.doesNotMatch(
     Installed.script({ api: 'chat', kind: 'pi', model: 'm' }, { url }),
     /ld-musl/,
@@ -937,7 +955,7 @@ test('the event stream of pi gives the final message, the tool calls, an error i
   const trajectory = Installed.trajectory(
     'pi',
     { instruction: 'Write the file.', stream: piStream, usage },
-    { model: 'open-model', name: 'pi', session: 'fallback', version: '1.5.2' },
+    { model: 'open-model', name: 'pi', session: 'fallback', version: '1.8.0' },
   )
   assert.equal(trajectory.session_id, 'session-pi')
   assert.deepEqual(
@@ -971,7 +989,7 @@ test('the event stream of pi gives the final message, the tool calls, an error i
     Installed.trajectory(
       'pi',
       { stream: piUnreached, usage },
-      { model: 'open-model', name: 'pi', session: 'fallback', version: '1.5.2' },
+      { model: 'open-model', name: 'pi', session: 'fallback', version: '1.8.0' },
     ).steps.map((step) => [step.source, step.message]),
     [['system', 'error: Connection error.']],
   )
