@@ -5,7 +5,7 @@ import * as HarborHub from '../datasets/HarborHub.ts'
 import * as Scoreboard from '../src/Scoreboard.ts'
 
 export const usage = `aggregate-scoreboard [--cache DIR] [--out DIR] [--runs-json FILE]...
-  [--groups FILE] [--worker URL] [--token-env VAR] [--offline] [--title TEXT]
+  [--groups FILE] [--lanes-json FILE] [--font FILE] [--worker URL] [--token-env VAR] [--offline] [--title TEXT]
 
 Fetch Harbor v4.1.0 Terminal-Bench 4.1 (66 tasks) and DeepSWE v1.1 (113 tasks)
 competitor baselines directly from Harbor Hub, merge nanoeval runs and reruns,
@@ -22,7 +22,6 @@ export class FetchError extends Error {
 const tb41DatasetVersionId = '753d0cbf-a35c-4f27-8f78-c25a843f1c69'
 const tb41LeaderboardId = '947c0b13-1d0f-43e0-bd7b-7e5d8c16187a'
 const deepSweDatasetVersionId = '81974e60-7712-41ec-9503-fa9c85084c2a'
-const dsVersion = '9.1.20261203212211'
 
 type HarborTb41Cache = {
   entries: readonly {
@@ -632,6 +631,26 @@ async function loadRunsFromWorker(options: {
   })
 }
 
+export type LiveLane = {
+  active: number | null
+  asOf: string
+  backend: string
+  errored: number | null
+  failed: number | null
+  harness: string
+  id: string
+  lane: string
+  models: string
+  note?: string
+  passed: number | null
+  runIds: readonly string[]
+  scored: number | null
+  status: 'blocked' | 'done' | 'running' | 'stalled'
+  suite: string
+  total: number
+  unclaimed: number | null
+}
+
 function escapeHtml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -640,933 +659,1306 @@ function escapeHtml(value: string): string {
     .replaceAll('"', '&quot;')
 }
 
-function fmtPct(value: number | null | undefined, digits = 1): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '–'
-  return (value * 100).toFixed(digits) + '%'
+function safeJson(value: unknown): string {
+  return JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')
 }
 
-function fmtUsd(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '–'
-  return '$' + value.toFixed(2)
-}
-
-function fmtSec(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '–'
-  if (value < 60) return value.toFixed(1) + 's'
-  const mins = Math.floor(value / 60)
-  const rem = Math.round(value % 60)
-  return mins + 'm ' + String(rem).padStart(2, '0') + 's'
-}
-
-function seriesColor(entry: Scoreboard.ScoreEntry): string {
-  if (entry.harness === 'nanocode' && entry.executionMode === 'sandboxless') return '#0284c7'
-  if (entry.harness === 'nanocode') return '#0f766e'
-  if (Scoreboard.isPiHarness(entry.harness)) return '#d97706'
-  const lower = entry.harness.toLowerCase()
-  if (lower.includes('copilot')) return '#7c3aed'
-  if (lower.includes('claude')) return '#c2410c'
-  if (lower.includes('antigravity')) return '#2563eb'
-  if (lower.includes('codex')) return '#111827'
-  return '#6b7280'
-}
-
-function renderParetoSvg(tb41: Scoreboard.SuiteScoreboard): string {
-  const width = 820
-  const height = 380
-  const padL = 64
-  const padR = 28
-  const padT = 24
-  const padB = 48
-  const plotW = width - padL - padR
-  const plotH = height - padT - padB
-
-  const points = tb41.entries.filter(
-    (entry) =>
-      entry.comparable &&
-      entry.costPerPass !== null &&
-      entry.costPerPass > 0 &&
-      entry.score >= 0.3 &&
-      entry.tasksCovered >= 20,
-  )
-
-  const minLogX = Math.log10(0.8)
-  const maxLogX = Math.log10(100)
-  const minY = 0.3
-  const maxY = 0.78
-  const xPos = (cpp: number) =>
-    padL + ((Math.log10(Math.max(0.8, Math.min(100, cpp))) - minLogX) / (maxLogX - minLogX)) * plotW
-  const yPos = (score: number) =>
-    padT + (1 - (Math.max(minY, Math.min(maxY, score)) - minY) / (maxY - minY)) * plotH
-
-  const paretoPts = points
-    .filter((entry) => entry.pareto)
-    .sort((a, b) => (a.costPerPass ?? 0) - (b.costPerPass ?? 0))
-
-  const parts: string[] = []
-  parts.push(
-    '<svg viewBox="0 0 ' +
-      width +
-      ' ' +
-      height +
-      '" role="img" aria-label="Terminal-Bench 4.1 score versus cost per pass Pareto frontier">',
-  )
-
-  for (const yTick of [0.35, 0.45, 0.55, 0.65, 0.75]) {
-    const y = yPos(yTick).toFixed(1)
-    parts.push(
-      '<line x1="' +
-        padL +
-        '" y1="' +
-        y +
-        '" x2="' +
-        (width - padR) +
-        '" y2="' +
-        y +
-        '" stroke="currentColor" stroke-opacity="0.12" stroke-width="1"/>',
-    )
-    parts.push(
-      '<text x="' +
-        (padL - 8) +
-        '" y="' +
-        (Number(y) + 4).toFixed(1) +
-        '" text-anchor="end" font-size="11" fill="currentColor" fill-opacity="0.65">' +
-        Math.round(yTick * 100) +
-        '%</text>',
-    )
-  }
-
-  for (const xTick of [1, 2, 5, 10, 20, 50, 80]) {
-    const x = xPos(xTick).toFixed(1)
-    parts.push(
-      '<line x1="' +
-        x +
-        '" y1="' +
-        padT +
-        '" x2="' +
-        x +
-        '" y2="' +
-        (height - padB) +
-        '" stroke="currentColor" stroke-opacity="0.1" stroke-width="1"/>',
-    )
-    parts.push(
-      '<text x="' +
-        x +
-        '" y="' +
-        (height - padB + 18) +
-        '" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.65">$' +
-        xTick +
-        '</text>',
-    )
-  }
-
-  parts.push(
-    '<text x="' +
-      (padL + plotW / 2) +
-      '" y="' +
-      (height - 8) +
-      '" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">Cost per pass (USD, log scale)</text>',
-  )
-
-  if (paretoPts.length >= 2) {
-    const poly = paretoPts
-      .map((p) => xPos(p.costPerPass!).toFixed(1) + ',' + yPos(p.score).toFixed(1))
-      .join(' ')
-    parts.push(
-      '<polyline fill="none" stroke="#0f766e" stroke-width="1.5" stroke-dasharray="4 3" points="' +
-        poly +
-        '"/>',
-    )
-  }
-
-  const labelIds = new Set([
-    ...points
-      .filter((p) => p.harness === 'nanocode' || Scoreboard.isPiHarness(p.harness))
-      .map((p) => p.id),
-    ...paretoPts.map((p) => p.id),
-    'harbor-tb41-claude-code-opus-5-5-max',
-    'harbor-tb41-claude-code-fable-5-2-max',
-    'harbor-tb41-claude-code-sonnet-5-5-max',
-    'harbor-tb41-codex-gpt-6-2-astra-max',
-    'harbor-tb41-codex-gpt-6-2-sol-max',
-    'harbor-tb41-antigravity-cli-gemini-4-carbon-high',
-    'harbor-tb41-github-copilot-copilot-fusion-max',
-  ])
-
-  const labels: {
-    anchor: 'end' | 'start'
-    color: string
-    cx: number
-    cy: number
-    isNc: boolean
-    text: string
-    x: number
-    y: number
-  }[] = []
-  for (const pt of points) {
-    const cx = xPos(pt.costPerPass!)
-    const cy = yPos(pt.score)
-    const color = seriesColor(pt)
-    const isNc = pt.harness === 'nanocode'
-    const isPi = Scoreboard.isPiHarness(pt.harness)
-    const isFeatured = isNc || isPi
-    const radius = isNc ? 6.5 : isPi ? 6 : 4.5
-    parts.push(
-      '<circle cx="' +
-        cx.toFixed(1) +
-        '" cy="' +
-        cy.toFixed(1) +
-        '" r="' +
-        radius +
-        '" fill="' +
-        color +
-        '" fill-opacity="' +
-        (isFeatured ? '0.95' : '0.78') +
-        '" stroke="#ffffff" stroke-width="1.2"><title>' +
-        escapeHtml(
-          pt.label +
-            ': ' +
-            fmtPct(pt.score) +
-            ' at ' +
-            fmtUsd(pt.costPerPass) +
-            '/pass (' +
-            pt.tasksCovered +
-            ' tasks)',
-        ) +
-        '</title></circle>',
-    )
-    if (labelIds.has(pt.id)) {
-      const anchor: 'end' | 'start' = cx > width - 190 ? 'end' : 'start'
-      const dx = anchor === 'end' ? -10 : 10
-      const shortLabel = isNc
-        ? pt.label
-            .replace('nanocode · ', 'nc ')
-            .replace('Claude ', '')
-            .replace(' (stock)', '')
-            .replace(' (partial)', '*')
-            .replace(' (08fde1c baseline)', ' 08fde')
-        : isPi
-          ? pt.label
-              .replace(/^Pi · /i, 'Pi ')
-              .replace('Claude ', '')
-              .replace(' (stock)', '')
-              .replace(' (partial)', '*')
-          : pt.model.replace('Copilot ', '') + (pt.harness === 'Codex' ? ' (Codex)' : '')
-      labels.push({
-        anchor,
-        color,
-        cx,
-        cy,
-        isNc: isFeatured,
-        text: shortLabel,
-        x: cx + dx,
-        y: cy + 3.5,
-      })
-    }
-  }
-  labels.sort((a, b) => a.y - b.y)
-  for (let pass = 0; pass < 16; pass++) {
-    for (let i = 0; i < labels.length; i++) {
-      for (let j = i + 1; j < labels.length; j++) {
-        const a = labels[i]!
-        const b = labels[j]!
-        if (Math.abs(a.x - b.x) < 135 && Math.abs(a.y - b.y) < 14) {
-          const shift = (14 - Math.abs(a.y - b.y)) / 2 + 0.5
-          a.y = Math.max(padT + 10, a.y - shift)
-          b.y = Math.min(height - padB - 6, b.y + shift)
-        }
-      }
-    }
-  }
-  for (const lbl of labels) {
-    if (Math.abs(lbl.y - (lbl.cy + 3.5)) > 5) {
-      parts.push(
-        '<line x1="' +
-          lbl.cx.toFixed(1) +
-          '" y1="' +
-          lbl.cy.toFixed(1) +
-          '" x2="' +
-          (lbl.x + (lbl.anchor === 'end' ? 3 : -3)).toFixed(1) +
-          '" y2="' +
-          (lbl.y - 3).toFixed(1) +
-          '" stroke="' +
-          lbl.color +
-          '" stroke-opacity="0.35" stroke-width="0.8"/>',
-      )
-    }
-    parts.push(
-      '<text x="' +
-        lbl.x.toFixed(1) +
-        '" y="' +
-        lbl.y.toFixed(1) +
-        '" text-anchor="' +
-        lbl.anchor +
-        '" font-size="10.5" font-weight="' +
-        (lbl.isNc ? '600' : '400') +
-        '" fill="' +
-        lbl.color +
-        '">' +
-        escapeHtml(lbl.text) +
-        '</text>',
-    )
-  }
-
-  parts.push('</svg>')
-  return parts.join('')
-}
-
-function renderCostSweepSvg(entries: readonly Scoreboard.ScoreEntry[]): string {
-  const width = 720
-  const height = 220
-  const padL = 210
-  const padR = 130
-  const padT = 18
-  const rowH = 34
-  const plotW = width - padL - padR
-  const parts: string[] = []
-  parts.push(
-    '<svg viewBox="0 0 ' +
-      width +
-      ' ' +
-      Math.max(height, padT + entries.length * rowH + 24) +
-      '" role="img" aria-label="GPT-6.2 Sol effort sweep score and cost per pass">',
-  )
-  entries.forEach((entry, index) => {
-    const y = padT + index * rowH
-    const barW = Math.max(2, Math.min(1, entry.score / 0.75) * plotW)
-    const color =
-      entry.harness === 'nanocode'
-        ? '#0f766e'
-        : Scoreboard.isPiHarness(entry.harness)
-          ? '#d97706'
-          : '#374151'
-    const shortLabel = entry.label
-      .replace('nanocode · GPT-6.2 Sol ', 'nc Sol ')
-      .replace(/^Pi · GPT-6\.2 Sol/i, 'Pi Sol')
-      .replace('subagents off, ', 'nosub ')
-      .replace('08fde1c baseline', '08fde1c')
-      .replace('Codex · GPT-6.2 Sol · max', 'Codex 0.169 Sol (max)')
-    parts.push(
-      '<text x="' +
-        (padL - 10) +
-        '" y="' +
-        (y + 18) +
-        '" text-anchor="end" font-size="11.5" fill="currentColor">' +
-        escapeHtml(shortLabel) +
-        '</text>',
-    )
-    parts.push(
-      '<rect x="' +
-        padL +
-        '" y="' +
-        (y + 5) +
-        '" width="' +
-        barW.toFixed(1) +
-        '" height="18" rx="2" fill="' +
-        color +
-        '" fill-opacity="0.88"/>',
-    )
-    parts.push(
-      '<text x="' +
-        (padL + barW + 8).toFixed(1) +
-        '" y="' +
-        (y + 18) +
-        '" font-size="11" fill="currentColor">' +
-        escapeHtml(fmtPct(entry.score) + ' · ' + fmtUsd(entry.costPerPass) + '/pass') +
-        '</text>',
-    )
+function formatPstStamp(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso.slice(0, 16)
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    day: 'numeric',
+    hour: '2-digit',
+    hour12: false,
+    minute: '2-digit',
+    month: 'short',
+    timeZone: 'America/Los_Angeles',
+    timeZoneName: 'short',
+    year: 'numeric',
   })
-  parts.push('</svg>')
-  return parts.join('')
+  return fmt.format(date)
 }
 
 export function renderHtml(input: {
   costSweep: readonly Scoreboard.ScoreEntry[]
   deepswe: Scoreboard.SuiteScoreboard
   generatedAt: string
+  lanes?: readonly LiveLane[]
   tb41: Scoreboard.SuiteScoreboard
   title: string
 }): string {
-  const { costSweep, deepswe, generatedAt, tb41, title } = input
-  const dateOnly = generatedAt.slice(0, 10)
-  const ncTb41 = tb41.entries.filter((entry) => entry.harness === 'nanocode')
-  const ncSandboxlessTb41 = ncTb41.filter((entry) => entry.executionMode === 'sandboxless')
-  const piTb41 = tb41.entries.filter((entry) => Scoreboard.isPiHarness(entry.harness))
-  const nanoevalTb41 = tb41.entries.filter((entry) => entry.source === 'nanoeval')
-  const bestNc = [...ncTb41]
-    .filter((entry) => entry.tasksCovered >= 40)
-    .sort((a, b) => b.score - a.score)[0]
-  const topHarbor = tb41.entries.find((entry) => entry.source === 'harbor' && entry.comparable)
-  const cheapestNc = [...costSweep]
-    .filter((entry) => entry.harness === 'nanocode' && entry.costPerPass !== null)
-    .sort((a, b) => (a.costPerPass ?? 999) - (b.costPerPass ?? 999))[0]
-  const topDeepSwe = deepswe.entries.find((entry) => entry.source === 'harbor' && entry.comparable)
-  const ncDeepSwe = deepswe.entries.filter((entry) => entry.harness === 'nanocode')
-  const piDeepSwe = deepswe.entries.filter((entry) => Scoreboard.isPiHarness(entry.harness))
+  const { costSweep, deepswe, generatedAt, lanes = [], tb41, title } = input
+  const stamp = formatPstStamp(generatedAt)
+  const payload = {
+    costSweep,
+    deepswe,
+    generatedAt,
+    lanes,
+    tb41,
+  }
 
-  const comparableTb41 = tb41.entries.filter(
-    (entry) => entry.comparable && (entry.source === 'nanoeval' || entry.score >= 0.35),
-  )
-  const excludedTb41Count = tb41.entries.filter((entry) => !entry.comparable).length
+  return `<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)}</title>
+<style>
+@font-face {
+  font-family: "CommitMono";
+  src: url("./fonts/CommitMono-VF.woff2") format("woff2");
+  font-weight: 200 700;
+  font-style: normal;
+  font-display: swap;
+}
 
-  const piMatrixCols = piTb41
-    .filter((entry) => entry.tasksCovered > 0)
-    .slice(0, 5)
-    .map((entry) => ({
-      id: entry.id,
-      label:
-        'Pi ' +
-        entry.model
-          .replace('GPT-6.2 ', '')
-          .replace('Claude ', '')
-          .replace(' 5.5', '')
-          .replace(' 5.2', ''),
-    }))
-  const matrixCols: { id: string; label: string }[] = [
-    ...[
-      { id: 'harbor-tb41-github-copilot-copilot-fusion-max', label: 'Fusion' },
-      { id: 'harbor-tb41-claude-code-opus-5-5-max', label: 'CC Opus 5.5' },
-      { id: 'harbor-tb41-claude-code-fable-5-2-max', label: 'CC Fable 5.2' },
-      { id: 'harbor-tb41-claude-code-sonnet-5-5-max', label: 'CC Sonnet 5.5' },
-      { id: 'harbor-tb41-antigravity-cli-gemini-4-carbon-high', label: 'AG Carbon' },
-      { id: 'harbor-tb41-codex-gpt-6-2-astra-max', label: 'Codex Astra' },
-      { id: 'harbor-tb41-codex-gpt-6-2-sol-max', label: 'Codex Sol' },
-      { id: 'nc-astra-e978', label: 'nc Astra' },
-      { id: 'nc-sol-e978', label: 'nc Sol' },
-      { id: 'nc-opus-fccf16d', label: 'nc Opus' },
-    ].filter((col) => tb41.entries.some((entry) => entry.id === col.id)),
-    ...piMatrixCols,
-  ]
+:root {
+  --z-bg: #f1efe8;
+  --z-surface: #e7e4db;
+  --z-rule: #cdc9bd;
+  --z-text: #141414;
+  --z-middle: #6f6c64;
+  --z-accent: #ea4c0a;
+  --z-agent: #0a7c8c;
+  --z-on-accent: #ffffff;
+  --z-highlight: color-mix(in srgb, var(--z-accent) 14%, transparent);
+  --z-agent-wash: color-mix(in srgb, var(--z-agent) 13%, transparent);
+  --z-bad-wash: color-mix(in srgb, #b91c1c 11%, transparent);
 
-  const standingRows = comparableTb41
-    .map((entry) => {
-      const statusText =
-        entry.source === 'harbor'
-          ? 'Harbor'
-          : entry.unclaimed > 0
-            ? 'Running'
-            : entry.errored > 20
-              ? 'Partial'
-              : 'Complete'
-      const coverage =
-        entry.source === 'harbor'
-          ? entry.tasksCovered + '/66 (' + entry.scored + ')'
-          : entry.tasksCovered +
-            '/66 (' +
-            entry.scored +
-            '/' +
-            entry.totalRows +
-            (entry.unclaimed > 0 ? ', ' + entry.unclaimed + ' open' : '') +
-            ')'
-      return (
-        '<tr>' +
-        '<td>' +
-        escapeHtml(entry.harness) +
-        (entry.build ? ' <code>' + escapeHtml(entry.build.slice(0, 7)) + '</code>' : '') +
-        (entry.source === 'nanoeval' && entry.backend
-          ? ' <code>' + escapeHtml(entry.backend) + '</code>'
-          : '') +
-        '</td>' +
-        '<td>' +
-        escapeHtml(entry.model) +
-        '</td>' +
-        '<td>' +
-        escapeHtml(entry.effort || '–') +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtPct(entry.score) + ' ±' + (entry.ci95 * 100).toFixed(1)) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(coverage) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtUsd(entry.costPerTrial)) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtUsd(entry.costPerPass)) +
-        '</td>' +
-        '<td class="outcome">' +
-        (entry.pareto ? 'Pareto' : statusText) +
-        '</td>' +
-        '</tr>'
-      )
-    })
-    .join('\n')
+  --nc: var(--z-accent);
+  --nc-alt: var(--z-agent);
+  --pi: #5e5088;
+  --claude: #8b5a2b;
+  --codex: #2f6b55;
+  --other: #6f6c64;
+  --bad: #b91c1c;
+  color-scheme: light;
+}
 
-  const h2hRows = tb41.comparisons
-    .map(
-      (cmp) =>
-        '<tr>' +
-        '<td>' +
-        escapeHtml(cmp.armLabel) +
-        '</td>' +
-        '<td>' +
-        escapeHtml(cmp.baselineLabel) +
-        '</td>' +
-        '<td class="n">' +
-        cmp.overlapTasks +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtPct(cmp.armScore)) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtPct(cmp.baselineScore)) +
-        '</td>' +
-        '<td class="n">' +
-        (cmp.deltaPoints >= 0 ? '+' : '') +
-        cmp.deltaPoints.toFixed(1) +
-        ' pp</td>' +
-        '<td class="n">' +
-        cmp.ahead +
-        ' / ' +
-        cmp.tied +
-        ' / ' +
-        cmp.behind +
-        '</td>' +
-        '</tr>',
-    )
-    .join('\n')
+[data-theme="dark"] {
+  --z-bg: #0c0c0d;
+  --z-surface: #151517;
+  --z-rule: #2b2a2e;
+  --z-text: #e8e6e1;
+  --z-middle: #8b8882;
+  --z-accent: #ff5c1a;
+  --z-agent: #3fd7e8;
+  --z-on-accent: #ffffff;
+  --z-highlight: color-mix(in srgb, var(--z-accent) 18%, transparent);
+  --z-agent-wash: color-mix(in srgb, var(--z-agent) 14%, transparent);
+  --z-bad-wash: color-mix(in srgb, #f87171 15%, transparent);
 
-  const costRows = costSweep
-    .map(
-      (entry) =>
-        '<tr>' +
-        '<td>' +
-        escapeHtml(entry.label) +
-        '</td>' +
-        '<td>' +
-        escapeHtml(entry.effort || '–') +
-        '</td>' +
-        '<td class="n">' +
-        entry.passed +
-        '/' +
-        entry.scored +
-        ' (' +
-        entry.tasksCovered +
-        ' tasks' +
-        (entry.unclaimed > 0 ? ', ' + entry.unclaimed + ' open' : '') +
-        (entry.errored > 0 ? ', ' + entry.errored + ' err' : '') +
-        ')</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtPct(entry.score) + ' ±' + (entry.ci95 * 100).toFixed(1)) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtPct(entry.pooledRate)) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtUsd(entry.costPerTrial)) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtUsd(entry.costPerPass)) +
-        '</td>' +
-        '<td class="outcome">' +
-        (entry.unclaimed > 0 ? 'Running' : 'Final') +
-        '</td>' +
-        '</tr>',
-    )
-    .join('\n')
+  --nc: var(--z-accent);
+  --nc-alt: var(--z-agent);
+  --pi: #a792e8;
+  --claude: #d49b63;
+  --codex: #5cc49c;
+  --other: #8b8882;
+  --bad: #f87171;
+  color-scheme: dark;
+}
 
-  const sandboxlessRows = tb41.backendComparisons
-    .map((cmp) => {
-      const speedupText =
-        cmp.speedupFactor !== null ? ' (' + cmp.speedupFactor.toFixed(2) + '×)' : ''
-      const costDeltaText =
-        cmp.costDeltaPct !== null
-          ? ' (' + (cmp.costDeltaPct >= 0 ? '+' : '') + cmp.costDeltaPct.toFixed(0) + '%)'
-          : ''
-      return (
-        '<tr>' +
-        '<td>' +
-        escapeHtml(cmp.model) +
-        '</td>' +
-        '<td class="n">' +
-        cmp.overlapTasks +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtPct(cmp.sandboxlessScore)) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtPct(cmp.containerScore)) +
-        '</td>' +
-        '<td class="n">' +
-        (cmp.deltaPoints >= 0 ? '+' : '') +
-        cmp.deltaPoints.toFixed(1) +
-        ' pp</td>' +
-        '<td class="n">' +
-        cmp.ahead +
-        ' / ' +
-        cmp.tied +
-        ' / ' +
-        cmp.behind +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(
-          fmtUsd(cmp.sandboxlessCostPerPass) +
-            ' vs ' +
-            fmtUsd(cmp.containerCostPerPass) +
-            costDeltaText,
-        ) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(
-          fmtSec(cmp.sandboxlessMedianSec) + ' vs ' + fmtSec(cmp.containerMedianSec) + speedupText,
-        ) +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtSec(cmp.sandboxlessSetupSec) + ' vs ' + fmtSec(cmp.containerSetupSec)) +
-        '</td>' +
-        '</tr>'
-      )
-    })
-    .join('\n')
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { scroll-behavior: smooth; }
+body {
+  background: var(--z-bg);
+  color: var(--z-text);
+  font-family: "CommitMono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-feature-settings: "ss01", "ss03", "ss04", "ss05";
+  font-size: 0.8125rem;
+  line-height: 1.0625rem;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-variant-numeric: tabular-nums;
+}
+::selection { background: var(--z-accent); color: var(--z-on-accent); }
 
-  const perTaskRows = tb41.perTask
-    .map((row) => {
-      const cells = matrixCols
-        .map((col) => {
-          const hit = row.rates[col.id]
-          return '<td class="n">' + (hit ? hit.passed + '/' + hit.scored : '–') + '</td>'
-        })
-        .join('')
-      return (
-        '<tr>' +
-        '<td><code>' +
-        escapeHtml(row.task) +
-        '</code></td>' +
-        '<td>' +
-        row.category.toUpperCase() +
-        '</td>' +
-        cells +
-        '<td class="n">' +
-        Math.round(row.bestRate * 100) +
-        '%</td>' +
-        '</tr>'
-      )
-    })
-    .join('\n')
+a, a:visited {
+  color: var(--z-text);
+  text-decoration: underline;
+  text-decoration-color: var(--z-accent);
+  text-decoration-skip-ink: none;
+  text-underline-offset: 0.24ch;
+}
+a:hover { background: var(--z-accent); color: var(--z-on-accent); text-decoration: none; }
+a:active { background: var(--z-text); color: var(--z-bg); }
 
-  const deepSweRows = deepswe.entries
-    .filter((entry) => entry.comparable || entry.score >= 0.65)
-    .slice(0, 28)
-    .map(
-      (entry) =>
-        '<tr>' +
-        '<td>' +
-        escapeHtml(entry.harness) +
-        '</td>' +
-        '<td>' +
-        escapeHtml(entry.model) +
-        '</td>' +
-        '<td>' +
-        escapeHtml(entry.effort || '–') +
-        '</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtPct(entry.score) + ' ±' + (entry.ci95 * 100).toFixed(1)) +
-        '</td>' +
-        '<td class="n">' +
-        entry.tasksCovered +
-        '/113 (' +
-        entry.scored +
-        ')</td>' +
-        '<td class="n">' +
-        escapeHtml(fmtUsd(entry.costPerPass)) +
-        '</td>' +
-        '<td class="outcome">' +
-        (entry.comparable ? (entry.pareto ? 'Pareto' : 'Comparable') : 'Pre-6.2 ref') +
-        '</td>' +
-        '</tr>',
-    )
-    .join('\n')
+button {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  font-feature-settings: inherit;
+  cursor: pointer;
+}
+button:focus-visible, a:focus-visible {
+  background: var(--z-accent);
+  color: var(--z-on-accent);
+  outline: none;
+  text-decoration: none;
+}
 
-  const errorRows = nanoevalTb41
-    .filter((entry) => entry.errors.length > 0 || entry.errored > 0 || entry.unclaimed > 0)
-    .map((entry) => {
-      const top = entry.errors
-        .slice(0, 2)
-        .map((e) => e.count + '× ' + e.sample)
-        .join('; ')
-      return (
-        '<tr>' +
-        '<td>' +
-        escapeHtml(entry.label) +
-        '</td>' +
-        '<td class="n">' +
-        entry.scored +
-        '/' +
-        entry.totalRows +
-        '</td>' +
-        '<td class="n">' +
-        entry.errored +
-        '</td>' +
-        '<td class="n">' +
-        entry.unclaimed +
-        '</td>' +
-        '<td>' +
-        escapeHtml(top || 'No recorded failure samples') +
-        '</td>' +
-        '</tr>'
-      )
-    })
-    .join('\n')
+b, strong { font-variation-settings: "wght" 700; font-weight: 700; }
+code { background: var(--z-surface); padding: 0 0.4ch; font-size: 0.76rem; }
+.mut { color: var(--z-middle); }
 
-  return (
-    '<!doctype html>\n' +
-    '<html lang="en">\n' +
-    '  <head>\n' +
-    '    <meta charset="utf-8" />\n' +
-    '    <meta name="viewport" content="width=device-width, initial-scale=1" />\n' +
-    '    <title>' +
-    escapeHtml(title) +
-    '</title>\n' +
-    '    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tempoxyz/ds@' +
-    dsVersion +
-    '/dist/document/document.css" />\n' +
-    '    <script defer src="https://cdn.jsdelivr.net/npm/@tempoxyz/ds@' +
-    dsVersion +
-    '/dist/document/script.js"></script>\n' +
-    '  </head>\n' +
-    '  <body>\n' +
-    '    <div class="brief">\n' +
-    '      <header>\n' +
-    '        <h1>' +
-    escapeHtml(title) +
-    '</h1>\n' +
-    '        <p class="dek">' +
-    escapeHtml(
-      'Full 66-task Terminal-Bench 4.1 and 113-task DeepSWE v1.1 Harbor v4.1.0 baselines joined cleanly against all live nanocode and Pi harness arms plus the GPT-6.2 Sol cost-per-pass effort sweep.',
+.nds-header {
+  position: fixed;
+  top: 0;
+  inset-inline: 0;
+  z-index: 100;
+  background: var(--z-bg);
+  border-bottom: 1px solid var(--z-rule);
+  padding: 0.7rem 4ch 0.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2ch;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.nds-nav { display: flex; align-items: center; gap: 2.5ch; width: max-content; }
+.nds-nav a { color: var(--z-text); text-decoration: none; white-space: nowrap; padding: 0.125rem 0.5ch; }
+.nds-nav a:hover { background: var(--z-accent); color: var(--z-on-accent); }
+.nds-nav a.current:not(:hover) { background: var(--z-text); color: var(--z-bg); box-shadow: inset 0 -2px 0 var(--z-accent); }
+.nds-ord { opacity: 0.65; }
+.nds-header-right { display: flex; align-items: center; gap: 1.5ch; flex-shrink: 0; }
+
+.nds-toggle, .seg { display: inline-flex; border: 1px solid var(--z-rule); background: var(--z-bg); }
+.nds-toggle button, .seg button { padding: 0.25rem 1ch; color: var(--z-text); white-space: nowrap; border-left: 1px solid var(--z-rule); font-size: 0.75rem; }
+.nds-toggle button:first-child, .seg button:first-child { border-left: none; }
+.nds-toggle button:hover, .seg button:hover { background: var(--z-accent); color: var(--z-on-accent); }
+.nds-toggle button.on:not(:hover), .seg button.on:not(:hover) { background: var(--z-text); color: var(--z-bg); box-shadow: inset 0 -2px 0 var(--z-accent); }
+
+.nds-main { padding: 3.85rem 4ch 6rem; max-width: 146ch; margin: 0 auto; }
+
+.hero { padding-top: 1.15rem; }
+.hero-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  margin-bottom: 0.9rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid var(--z-rule);
+}
+h1 { font-size: 1.5rem; line-height: 1.9rem; font-weight: 400; font-variation-settings: "wght" 400; }
+.dot { color: var(--z-accent); }
+.subtitle { color: var(--z-middle); display: block; font-size: 0.8125rem; line-height: 1.2rem; margin-top: 0.2rem; }
+.tag-row { display: flex; flex-wrap: wrap; gap: 0.8ch; align-items: center; }
+.tag { display: inline-block; border: 1px solid var(--z-rule); background: var(--z-surface); color: var(--z-text); padding: 0.125rem 0.75ch; font-size: 0.75rem; }
+.tag.live { background: var(--z-text); color: var(--z-bg); border-color: var(--z-text); box-shadow: inset 0 -2px 0 var(--z-accent); }
+
+h2 {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-variation-settings: "wght" 700;
+  font-weight: 700;
+  margin-top: 2.75rem;
+  margin-bottom: 0.4rem;
+  padding-top: 1.15rem;
+  border-top: 1px solid var(--z-rule);
+  scroll-margin-top: 4rem;
+}
+h2::before { content: "# "; color: var(--z-accent); }
+h2.hero-h2 { margin-top: 0; padding-top: 0; border-top: none; }
+h3 {
+  font-size: 0.8125rem;
+  line-height: 1.125rem;
+  font-variation-settings: "wght" 700;
+  font-weight: 700;
+  margin-bottom: 0.5rem;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1ch;
+  flex-wrap: wrap;
+}
+.subhead-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1ch;
+  margin: 1.2rem 0 0.65rem;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--z-rule);
+}
+.subhead-title { font-variation-settings: "wght" 700; font-weight: 700; font-size: 0.8125rem; }
+.subhead-title .tag-inline { color: var(--z-middle); font-weight: 400; margin-left: 0.8ch; }
+.sec-sub { color: var(--z-middle); max-width: 118ch; margin-bottom: 0.85rem; }
+
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 1.4ch; margin-bottom: 0.65rem; }
+.ctrl-lbl { color: var(--z-middle); font-size: 0.75rem; margin-right: -0.5ch; }
+.legend { display: flex; flex-wrap: wrap; gap: 2ch; color: var(--z-middle); margin-bottom: 0.85rem; font-size: 0.75rem; }
+.legend > span { display: inline-flex; align-items: center; gap: 0.5ch; }
+.sw { display: inline-block; width: 10px; height: 10px; flex-shrink: 0; vertical-align: -1px; }
+
+.vgrid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.6ch; }
+.vgrid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.6ch; }
+.vgrid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.5ch; }
+.vcard {
+  border: 1px solid var(--z-rule);
+  background: var(--z-bg);
+  padding: 0.8rem 1.2ch 0.7rem;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.vcard-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.75ch; margin-bottom: 0.2rem; flex-wrap: wrap; }
+.vcard-title { font-variation-settings: "wght" 700; font-weight: 700; font-size: 0.8125rem; color: var(--z-text); }
+.vcard-sub { color: var(--z-middle); font-size: 0.72rem; line-height: 1rem; margin-bottom: 0.55rem; min-height: 1.95rem; }
+.vcard-sub b { color: var(--z-text); }
+.vcard-sub .accent-txt { color: var(--z-accent); font-variation-settings: "wght" 700; font-weight: 700; }
+.vcard-sub .agent-txt { color: var(--z-agent); font-variation-settings: "wght" 700; font-weight: 700; }
+.vcard-svg { width: 100%; height: auto; display: block; overflow: visible; }
+
+.dir { font-weight: 400; font-size: 0.72rem; padding: 0 0.55ch; border: 1px solid var(--z-rule); background: var(--z-surface); color: var(--z-middle); white-space: nowrap; }
+.badge { font-weight: 700; font-variation-settings: "wght" 700; font-size: 0.7rem; padding: 0 0.5ch; border: 1px solid var(--z-rule); background: var(--z-surface); color: var(--z-text); white-space: nowrap; }
+.badge.nc { border-color: var(--nc); color: var(--nc); background: var(--z-highlight); }
+.badge.alt { border-color: var(--nc-alt); color: var(--nc-alt); background: var(--z-agent-wash); }
+.badge.bad { border-color: var(--bad); color: var(--bad); background: var(--z-bad-wash); }
+.scale-pill { font-size: 0.68rem; color: var(--z-middle); margin-left: 0.4ch; font-weight: 400; }
+
+.callout {
+  border-left: 2px solid var(--z-accent);
+  padding: 0.35rem 0 0.35rem 2ch;
+  margin: 0.9rem 0 0.25rem;
+  max-width: 118ch;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.callout-label { align-self: flex-start; background: var(--z-surface); color: var(--z-text); padding: 0 0.75ch; font-variation-settings: "wght" 700; font-weight: 700; font-size: 0.74rem; }
+
+.card { border: 1px solid var(--z-rule); background: var(--z-bg); padding: 0.85rem 1.25ch; min-width: 0; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 0.74rem; line-height: 1.06rem; }
+th, td { border: 1px solid var(--z-rule); padding: 0.36rem 0.85ch; text-align: left; vertical-align: top; }
+th { background: var(--z-surface); font-variation-settings: "wght" 700; font-weight: 700; white-space: nowrap; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+tbody tr:hover td { background: var(--z-surface); }
+.win-cell { color: var(--z-agent); font-variation-settings: "wght" 700; font-weight: 700; }
+.acc-cell { color: var(--z-accent); font-variation-settings: "wght" 700; font-weight: 700; }
+.bad-cell { color: var(--bad); font-variation-settings: "wght" 700; font-weight: 700; }
+.cell-hi { background: var(--z-agent-wash); color: var(--z-agent); font-weight: 700; }
+.cell-lo { background: var(--z-bad-wash); color: var(--bad); }
+.prog-bar { display: inline-flex; width: 96px; height: 8px; border: 1px solid var(--z-rule); background: var(--z-bg); overflow: hidden; vertical-align: middle; margin-right: 0.6ch; }
+.prog-pass { background: var(--z-agent); }
+.prog-fail { background: var(--z-accent); }
+.prog-err { background: var(--bad); }
+.prog-act { background: var(--z-middle); opacity: 0.45; }
+
+@media (max-width: 1180px) {
+  .vgrid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .vgrid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 780px) {
+  .nds-header { padding-inline: 2ch; }
+  .nds-main { padding-inline: 2ch; }
+  .nds-ord { display: none; }
+  .vgrid-2, .vgrid-3, .vgrid-4 { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<header class="nds-header">
+  <nav class="nds-nav" aria-label="Sections" id="topNav">
+    <a href="#tb41-sec" class="current"><span class="nds-ord">01 </span>Terminal-Bench 4.1</a>
+    <a href="#cost-sec"><span class="nds-ord">02 </span>Cost &amp; Pareto</a>
+    <a href="#sandboxless-sec"><span class="nds-ord">03 </span>Sandboxless</a>
+    <a href="#deepswe-sec"><span class="nds-ord">04 </span>DeepSWE 113</a>
+    <a href="#tables-sec"><span class="nds-ord">05 </span>Live &amp; Tables</a>
+  </nav>
+  <div class="nds-header-right">
+    <div class="nds-toggle" role="group" aria-label="Theme">
+      <button type="button" id="btnLight" class="on">Light</button>
+      <button type="button" id="btnDark">Dark</button>
+    </div>
+  </div>
+</header>
+
+<main class="nds-main">
+  <section id="tb41-sec" class="hero">
+    <div class="hero-top">
+      <div>
+        <h1>nanocode 1.0 evals<span class="dot">.</span><span class="subtitle">terminal-bench 4.1 (66 harbor tasks) &amp; deepswe v1.1 (113 tasks) — nanocode vs pi, codex &amp; claude code · styled with <a href="https://github.com/nanocodexyz/nds">nanocodexyz/nds</a></span></h1>
+      </div>
+      <div class="tag-row" id="heroTags">
+        <span class="tag live">Harbor v4.1.0 baselines</span>
+        <span class="tag">${escapeHtml(stamp)}</span>
+        <span class="tag">zero stale estimates</span>
+      </div>
+    </div>
+
+    <h2 class="hero-h2">01 · Terminal-Bench 4.1 — Head-to-Head &amp; Frontier Standing (66 tasks)</h2>
+    <p class="sec-sub">Every competitor baseline is ingested verbatim from <b>Harbor Hub v4.1.0</b> (66 tasks × 5 trials = 330 trials per harness, zero duplicated competitor runs). Head-to-head cards compare harnesses on the <b>exact shared task subset</b> (<code>N/66</code>). Every vertical bar chart uses clean round Y-axis ticks and sorts best-first left to right.</p>
+
+    <div class="legend" id="mainLegend"></div>
+
+    <div class="subhead-bar">
+      <span class="subhead-title">A · Same-task model head-to-head <span class="tag-inline">GPT-6.2 Astra/Sol &amp; Claude 5.5/Fable · nanocode vs Pi &amp; native CLI</span></span>
+      <div class="controls" style="margin:0">
+        <span class="ctrl-lbl">metric</span>
+        <span class="seg" id="segH2hM"></span>
+        <span class="ctrl-lbl">Y axis</span>
+        <span class="seg" id="segH2hS"></span>
+      </div>
+    </div>
+    <div class="vgrid-3" id="h2hGrid"></div>
+
+    <div class="subhead-bar" style="margin-top:1.5rem">
+      <span class="subhead-title">B · Frontier standing — Pass Rate &amp; Cost per Pass <span class="tag-inline">verified deep-coverage arms (≥ 16 tasks) vs Harbor v4.1.0</span></span>
+      <div class="controls" style="margin:0">
+        <span class="ctrl-lbl">scope</span>
+        <span class="seg" id="segFrScope"></span>
+        <span class="ctrl-lbl">$/pass Y</span>
+        <span class="seg" id="segFrCostS"></span>
+      </div>
+    </div>
+    <div class="vgrid-2" id="frontierGrid"></div>
+  </section>
+
+  <section id="cost-sec">
+    <h2>02 · Cost-per-Pass Effort Sweep &amp; Pareto Frontier (GPT-6.2 Sol)</h2>
+    <p class="sec-sub">Comparing <code>nanocode</code> effort levels (<code>high</code>, <code>xhigh</code>, <code>max</code> with subagents off, plus stock builds) against <b>Codex · GPT-6.2 Sol · max</b> on Terminal-Bench 4.1. Clean round linear/log axes; partial sweeps show exact <code>scored/total</code> counts.</p>
+
+    <div class="controls">
+      <span class="ctrl-lbl">$/pass Y axis</span>
+      <span class="seg" id="segSweepS"></span>
+    </div>
+    <div class="vgrid-2" id="sweepGrid"></div>
+
+    <div class="vcard" style="margin-top:1.15rem">
+      <div class="vcard-head">
+        <span class="vcard-title">Accuracy vs Cost per Pass — Frontier Pareto Envelope <span class="scale-pill">(log X, linear Y)</span></span>
+        <span class="dir">↖ upper-left = higher score, lower $/pass</span>
+      </div>
+      <div class="vcard-sub" id="paretoSub"></div>
+      <div id="paretoChart"></div>
+    </div>
+  </section>
+
+  <section id="sandboxless-sec">
+    <h2>03 · Sandboxless vs Container (nanocode TB 4.1)</h2>
+    <p class="sec-sub">Direct apples-to-apples comparison of <code>nanocode --backend workspace</code> (embedded virtual workspace, zero containers) against container sandboxes (<code>ns</code> / <code>krun</code>) on identical Terminal-Bench 4.1 tasks across pass rate, cost per pass, median wall time, and setup latency.</p>
+    <div id="sandboxlessBody"></div>
+  </section>
+
+  <section id="deepswe-sec">
+    <h2>04 · DeepSWE v1.1 (113 Harbor tasks)</h2>
+    <p class="sec-sub">All comparable <b>Harbor v4.1.0 DeepSWE v1.1</b> competitor trajectories (113 tasks) alongside landed <code>nanocode</code> DeepSWE arms (<code>nc-opus</code>, <code>nc-sol</code>, <code>nc-astra</code>), sorted highest → lowest.</p>
+    <div class="vcard" style="margin-bottom:1.15rem">
+      <div class="vcard-head">
+        <span class="vcard-title">DeepSWE v1.1 Pass Rate (%) <span class="scale-pill">(linear)</span></span>
+        <span class="dir">↑ higher</span>
+      </div>
+      <div class="vcard-sub" id="deepSweSub"></div>
+      <div id="deepSweChart"></div>
+    </div>
+    <div class="card">
+      <h3>DeepSWE v1.1 exact measurements <span class="dir" id="deepSweCount"></span></h3>
+      <div class="table-wrap"><table id="deepSweTable"></table></div>
+    </div>
+  </section>
+
+  <section id="tables-sec">
+    <h2>05 · Live Eval Lanes, Full Standing &amp; 66-Task Matrix</h2>
+
+    <div class="card" id="lanesCard" style="margin-bottom:1.15rem">
+      <h3>Live eval runs in progress <span class="dir" id="lanesTag">verified counts · zero extrapolated pass rates</span></h3>
+      <div class="table-wrap"><table id="lanesTable"></table></div>
+      <div id="lanesNote" class="mut" style="margin-top:0.55rem;font-size:0.72rem"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:1.15rem">
+      <h3>
+        <span>Terminal-Bench 4.1 standing table</span>
+        <span class="controls" style="margin:0">
+          <span class="seg" id="segTblScope"></span>
+        </span>
+      </h3>
+      <div class="table-wrap"><table id="tb41Table"></table></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>66-task Terminal-Bench 4.1 per-task matrix</span>
+        <span class="controls" style="margin:0">
+          <span class="seg" id="segMatFilter"></span>
+        </span>
+      </h3>
+      <div class="table-wrap"><table id="matrixTable"></table></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const D = ${safeJson(payload)};
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));
+}
+function fmtPct(v, d = 1) {
+  return typeof v === 'number' && isFinite(v) ? (v * 100).toFixed(d) + '%' : '-';
+}
+function fmtUsd(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '-';
+  return '$' + (v >= 100 ? v.toFixed(0) : v.toFixed(2));
+}
+function fmtSec(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '-';
+  if (v < 1) return Math.round(v * 1000) + ' ms';
+  if (v < 60) return v.toFixed(1) + ' s';
+  const m = Math.floor(v / 60);
+  const s = Math.round(v % 60);
+  return m + 'm ' + String(s).padStart(2, '0') + 's';
+}
+
+function isPi(h) {
+  const s = String(h || '').toLowerCase();
+  return s === 'pi' || s.startsWith('pi ') || s.startsWith('pi-') || s.startsWith('pi_') || s.includes('pi-coding-agent');
+}
+function isGemini(e) {
+  const m = String(e.model || '').toLowerCase();
+  const h = String(e.harness || '').toLowerCase();
+  return m.includes('gemini') || h.includes('antigravity');
+}
+function harnessColor(e) {
+  if (e.harness === 'nanocode' && e.executionMode === 'sandboxless') return 'var(--nc-alt)';
+  if (e.harness === 'nanocode') return 'var(--nc)';
+  if (isPi(e.harness)) return 'var(--pi)';
+  const h = String(e.harness || '').toLowerCase();
+  if (h.includes('claude')) return 'var(--claude)';
+  if (h.includes('codex')) return 'var(--codex)';
+  return 'var(--other)';
+}
+function shortHarness(e) {
+  if (e.harness === 'nanocode' && e.executionMode === 'sandboxless') return 'nc (ws)';
+  if (e.harness === 'nanocode') return 'nanocode';
+  if (isPi(e.harness)) return 'Pi';
+  const h = String(e.harness || '');
+  if (h === 'Claude Code' || h === 'claude-code') return 'Claude Code';
+  if (h === 'GitHub Copilot') return 'Copilot';
+  if (h === 'Antigravity CLI') return 'Antigravity';
+  if (h === 'deepseek-harness') return 'deepseek';
+  if (h === 'minimax-code') return 'minimax';
+  if (h === 'cursor-cli') return 'cursor';
+  return h;
+}
+function shortModel(m) {
+  return String(m || '')
+    .replace('GPT-6.2 ', '6.2 ')
+    .replace('Claude ', '')
+    .replace('Copilot Fusion', 'Fusion')
+    .replace('DeepSeek V4.1 Flash 1017', 'DS V4.1')
+    .replace('deepseek-v4.1-flash-1017', 'DS V4.1')
+    .replace('minimax-m3.1-flash', 'MM M3.1')
+    .replace('glm-5.3-flash', 'GLM 5.3')
+    .replace('claude-haiku-5-5', 'Haiku 5.5');
+}
+function modelKey(m) {
+  const s = String(m || '').toLowerCase();
+  if (s.includes('astra')) return 'astra';
+  if (s.includes('sol')) return 'sol';
+  if (s.includes('opus 5.5') || s.includes('opus-5-5')) return 'opus';
+  if (s.includes('sonnet 5.5') || s.includes('sonnet-5-5')) return 'sonnet';
+  if (s.includes('fable 5.2') || s.includes('fable-5-2')) return 'fable';
+  return null;
+}
+
+function niceLinearTicks(maxVal, targetCount = 4, capMax = null) {
+  const rawMax = Math.max(maxVal * 1.12, 1e-6);
+  const clampedRaw = capMax !== null ? Math.min(capMax, rawMax) : rawMax;
+  const roughStep = clampedRaw / targetCount;
+  const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+  const norm = roughStep / mag;
+  let step;
+  if (norm <= 1) step = 1 * mag;
+  else if (norm <= 2) step = 2 * mag;
+  else if (norm <= 2.5) step = 2.5 * mag;
+  else if (norm <= 5) step = 5 * mag;
+  else step = 10 * mag;
+
+  let hi = Math.ceil(clampedRaw / step) * step;
+  if (capMax !== null && hi > capMax) {
+    step = capMax / 4;
+    hi = capMax;
+  }
+  const ticks = [];
+  const count = Math.round(hi / step);
+  for (let i = 0; i <= count; i++) {
+    ticks.push(+(i * step).toPrecision(10));
+  }
+  return { lo: 0, hi, ticks };
+}
+
+function niceLogTicks(minPos, maxPos) {
+  const eLo = Math.floor(Math.log10(Math.max(minPos, 1e-4)));
+  const eHi = Math.ceil(Math.log10(Math.max(maxPos * 1.1, minPos * 10)));
+  const finalEHi = eHi <= eLo ? eLo + 1 : eHi;
+  const ticks = [];
+  for (let e = eLo; e <= finalEHi; e++) {
+    ticks.push(Math.pow(10, e));
+  }
+  return { lo: Math.pow(10, eLo), hi: Math.pow(10, finalEHi), ticks };
+}
+
+function fmtTickNum(v) {
+  if (v === 0) return '0';
+  if (v >= 1000) return v.toLocaleString('en-US', { maximumFractionDigits: 0 });
+  if (Math.abs(v - Math.round(v)) < 1e-9) return String(Math.round(v));
+  return String(+v.toFixed(2));
+}
+function fmtTickPct(v) { return fmtTickNum(v) + '%'; }
+function fmtTickUsd(v) { return v === 0 ? '$0' : '$' + fmtTickNum(v); }
+function fmtTickSec(v) { return v === 0 ? '0' : fmtTickNum(v) + 's'; }
+
+function sortItems(items, dir) {
+  if (!dir) return [...items];
+  return [...items].sort((a, b) => {
+    const ap = typeof a.v !== 'number' || !isFinite(a.v);
+    const bp = typeof b.v !== 'number' || !isFinite(b.v);
+    if (ap && bp) return 0;
+    if (ap) return 1;
+    if (bp) return -1;
+    return dir === 'desc' ? b.v - a.v : a.v - b.v;
+  });
+}
+
+function vBarSvg(rawItems, opts = {}) {
+  const items = sortItems(rawItems, opts.sort);
+  const W = opts.width || 460;
+  const H = opts.height || 238;
+  const padT = 26;
+  const padB = opts.padB || 46;
+  const padL = opts.padL || 48;
+  const padR = 12;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const log = !!opts.log;
+  const nums = items.filter(i => typeof i.v === 'number' && isFinite(i.v));
+  const yFmt = opts.yFmt || fmtTickNum;
+
+  let lo = 0, hi = 1, ticks = [];
+  if (log) {
+    const pos = nums.filter(i => i.v > 0).map(i => i.v);
+    const nt = niceLogTicks(pos.length ? Math.min(...pos) : 0.5, pos.length ? Math.max(...pos) : 10);
+    lo = nt.lo; hi = nt.hi; ticks = nt.ticks;
+  } else {
+    const maxV = Math.max(...nums.map(i => Math.max(i.v, i.ciHi || i.v)), opts.minMax || 1);
+    const nt = niceLinearTicks(maxV, opts.tickCount || 4, opts.capMax ?? null);
+    lo = nt.lo; hi = nt.hi; ticks = nt.ticks;
+  }
+
+  const yPos = v => {
+    if (log) {
+      const clamped = Math.max(lo, Math.min(hi, v));
+      const t = (Math.log10(clamped) - Math.log10(lo)) / (Math.log10(hi) - Math.log10(lo));
+      return padT + plotH * (1 - t);
+    }
+    const t = Math.max(0, Math.min(1, v / hi));
+    const hPx = v > 0 ? Math.max(3, t * plotH) : 0;
+    return padT + plotH - hPx;
+  };
+
+  let svg = '<svg class="vcard-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(opts.aria || 'Bar chart') + '">';
+  ticks.forEach((tv, idx) => {
+    const gy = yPos(tv);
+    const isBase = idx === 0;
+    svg += '<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--z-rule)" stroke-width="1" opacity="' + (isBase ? '1' : '0.5') + '"/>';
+    svg += '<text x="' + (padL - 6) + '" y="' + (gy + 3).toFixed(1) + '" text-anchor="end" fill="var(--z-middle)" font-size="8.8">' + esc(yFmt(tv)) + '</text>';
+  });
+
+  const n = items.length || 1;
+  const slot = plotW / n;
+  const barW = Math.max(14, Math.min(54, slot * 0.58));
+  const baseY = padT + plotH;
+
+  items.forEach((it, idx) => {
+    const cx = padL + slot * (idx + 0.5);
+    const bx = cx - barW / 2;
+
+    if (typeof it.v !== 'number' || !isFinite(it.v)) {
+      const dh = 22;
+      svg += '<rect x="' + bx.toFixed(1) + '" y="' + (baseY - dh).toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + dh + '" fill="var(--z-surface)" stroke="var(--z-rule)" stroke-dasharray="3 2"/>';
+      svg += '<text x="' + cx.toFixed(1) + '" y="' + (baseY - dh - 5).toFixed(1) + '" text-anchor="middle" fill="var(--z-middle)" font-size="8.6">' + esc(it.disp || '-') + '</text>';
+    } else {
+      const y = yPos(it.v);
+      const bh = Math.max(it.v > 0 ? 3 : 0, baseY - y);
+      svg += '<rect x="' + bx.toFixed(1) + '" y="' + (baseY - bh).toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="' + it.color + '"><title>' + esc((it.title || it.label) + ': ' + it.disp) + '</title></rect>';
+
+      if (!log && typeof it.ciLo === 'number' && typeof it.ciHi === 'number' && it.ciHi > it.ciLo) {
+        const yLo = yPos(Math.max(0, it.ciLo));
+        const yHi = yPos(Math.min(hi, it.ciHi));
+        svg += '<line x1="' + cx.toFixed(1) + '" y1="' + yHi.toFixed(1) + '" x2="' + cx.toFixed(1) + '" y2="' + yLo.toFixed(1) + '" stroke="var(--z-text)" stroke-width="1" opacity="0.55"/>';
+        svg += '<line x1="' + (cx - 3).toFixed(1) + '" y1="' + yHi.toFixed(1) + '" x2="' + (cx + 3).toFixed(1) + '" y2="' + yHi.toFixed(1) + '" stroke="var(--z-text)" stroke-width="1" opacity="0.55"/>';
+        svg += '<line x1="' + (cx - 3).toFixed(1) + '" y1="' + yLo.toFixed(1) + '" x2="' + (cx + 3).toFixed(1) + '" y2="' + yLo.toFixed(1) + '" stroke="var(--z-text)" stroke-width="1" opacity="0.55"/>';
+      }
+
+      if (it.best) {
+        svg += '<rect x="' + bx.toFixed(1) + '" y="' + (baseY - bh - 3).toFixed(1) + '" width="' + barW.toFixed(1) + '" height="2" fill="var(--z-text)"/>';
+      }
+      const valFill = it.best
+        ? (it.color === 'var(--nc-alt)' ? 'var(--z-agent)' : (it.isNc ? 'var(--z-accent)' : 'var(--z-text)'))
+        : (it.isNc ? 'var(--z-text)' : 'var(--z-middle)');
+      const valW = (it.best || it.isNc) ? '700' : '500';
+      const valY = Math.min(baseY - bh - 7, (!log && typeof it.ciHi === 'number') ? yPos(Math.min(hi, it.ciHi)) - 7 : baseY - bh - 7);
+      svg += '<text x="' + cx.toFixed(1) + '" y="' + Math.max(11, valY).toFixed(1) + '" text-anchor="middle" fill="' + valFill + '" font-size="' + (n > 9 ? '8.2' : '9.1') + '" font-weight="' + valW + '">' + esc((it.best ? '★ ' : '') + it.disp) + '</text>';
+    }
+
+    const lblFill = it.isNc ? 'var(--z-text)' : 'var(--z-middle)';
+    const lblW = it.isNc ? '700' : '400';
+    const fs = n > 10 ? '7.8' : n > 7 ? '8.4' : '9.2';
+    svg += '<text x="' + cx.toFixed(1) + '" y="' + (baseY + 14).toFixed(1) + '" text-anchor="middle" fill="' + lblFill + '" font-size="' + fs + '" font-weight="' + lblW + '">' + esc(it.label) + '</text>';
+    if (it.label2) {
+      svg += '<text x="' + cx.toFixed(1) + '" y="' + (baseY + 25).toFixed(1) + '" text-anchor="middle" fill="var(--z-middle)" font-size="' + (n > 9 ? '7.4' : '8.2') + '">' + esc(it.label2) + '</text>';
+    }
+    if (it.label3) {
+      svg += '<text x="' + cx.toFixed(1) + '" y="' + (baseY + 35).toFixed(1) + '" text-anchor="middle" fill="var(--z-middle)" font-size="7.2" opacity="0.85">' + esc(it.label3) + '</text>';
+    }
+  });
+
+  svg += '</svg>';
+  return svg;
+}
+
+function vCard(title, subHtml, svgHtml, badgeHtml, scaleNote) {
+  return '<div class="vcard"><div class="vcard-head"><span class="vcard-title">' + esc(title) + (scaleNote ? '<span class="scale-pill">(' + esc(scaleNote) + ')</span>' : '') + '</span>' + (badgeHtml || '') + '</div><div class="vcard-sub">' + subHtml + '</div>' + svgHtml + '</div>';
+}
+
+function paretoSvg(entries) {
+  const W = 940, H = 310;
+  const padT = 22, padB = 42, padL = 52, padR = 24;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const pts = entries.filter(e =>
+    e.comparable &&
+    e.tasksCovered >= 16 &&
+    !isGemini(e) &&
+    typeof e.costPerPass === 'number' &&
+    e.costPerPass > 0 &&
+    typeof e.score === 'number' &&
+    e.score >= 0.45
+  );
+  if (!pts.length) return '<div class="mut">No costed frontier entries available.</div>';
+
+  const xTicks = [1, 2, 5, 10, 20, 50, 100];
+  const minLogX = Math.log10(0.85);
+  const maxLogX = Math.log10(110);
+  const xPos = c => padL + plotW * ((Math.log10(Math.max(0.85, Math.min(110, c))) - minLogX) / (maxLogX - minLogX));
+
+  const yTicks = [40, 50, 60, 70, 80];
+  const yPos = pct => padT + plotH * (1 - (Math.max(40, Math.min(80, pct)) - 40) / 40);
+
+  let svg = '<svg class="vcard-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Accuracy vs Cost per Pass Pareto frontier">';
+  yTicks.forEach((yv, i) => {
+    const gy = yPos(yv);
+    svg += '<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--z-rule)" stroke-width="1" opacity="' + (i === 0 ? '1' : '0.5') + '"/>';
+    svg += '<text x="' + (padL - 7) + '" y="' + (gy + 3.5).toFixed(1) + '" text-anchor="end" fill="var(--z-middle)" font-size="9">' + yv + '%</text>';
+  });
+  xTicks.forEach(xv => {
+    const gx = xPos(xv);
+    svg += '<line x1="' + gx.toFixed(1) + '" y1="' + padT + '" x2="' + gx.toFixed(1) + '" y2="' + (padT + plotH) + '" stroke="var(--z-rule)" stroke-width="0.8" opacity="0.45"/>';
+    svg += '<text x="' + gx.toFixed(1) + '" y="' + (padT + plotH + 16).toFixed(1) + '" text-anchor="middle" fill="var(--z-middle)" font-size="9">$' + xv + '</text>';
+  });
+  svg += '<text x="' + (padL + plotW / 2).toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle" fill="var(--z-middle)" font-size="8.6">cost per passing trial ($/pass, log scale — lower is better)</text>';
+
+  const sortedByCost = [...pts].sort((a, b) => a.costPerPass - b.costPerPass);
+  const frontier = [];
+  let bestScore = -1;
+  for (const p of sortedByCost) {
+    if (p.score > bestScore + 1e-6) {
+      frontier.push(p);
+      bestScore = p.score;
+    }
+  }
+  if (frontier.length >= 2) {
+    const d = frontier.map((p, i) => (i === 0 ? 'M' : 'L') + xPos(p.costPerPass).toFixed(1) + ',' + yPos(p.score * 100).toFixed(1)).join(' ');
+    svg += '<path d="' + d + '" fill="none" stroke="var(--z-accent)" stroke-width="1.5" stroke-dasharray="4 3" opacity="0.8"/>';
+  }
+
+  const labels = [];
+  pts.forEach(p => {
+    const cx = xPos(p.costPerPass);
+    const cy = yPos(p.score * 100);
+    const isNc = p.harness === 'nanocode';
+    const col = harnessColor(p);
+    const r = isNc ? 5.2 : (frontier.includes(p) ? 4.4 : 3.4);
+    svg += '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + r + '" fill="' + col + '" stroke="var(--z-bg)" stroke-width="1.2"><title>' + esc(p.label + ': ' + fmtPct(p.score) + ' · ' + fmtUsd(p.costPerPass) + '/pass (' + p.tasksCovered + '/66 tasks)') + '</title></circle>';
+    if (isNc || isPi(p.harness) || frontier.includes(p) || p.id.includes('codex-gpt-6-2') || p.id.includes('claude-code-opus-5-5') || p.id.includes('claude-code-fable-5-2') || p.id.includes('claude-code-sonnet-5-5')) {
+      const short = (isNc ? 'nc ' : (isPi(p.harness) ? 'Pi ' : shortHarness(p) + ' ')) + shortModel(p.model) + (p.kind === 'cost-sweep' ? ' (' + p.effort + ')' : (p.executionMode === 'sandboxless' ? ' (ws)' : ''));
+      labels.push({ color: col, cx, cy, isNc, lx: cx + 7, ly: cy + 3, text: short });
+    }
+  });
+
+  labels.sort((a, b) => a.ly - b.ly);
+  for (let pass = 0; pass < 3; pass++) {
+    for (let i = 1; i < labels.length; i++) {
+      for (let j = 0; j < i; j++) {
+        if (Math.abs(labels[i].lx - labels[j].lx) < 135 && Math.abs(labels[i].ly - labels[j].ly) < 14) {
+          labels[i].ly = labels[j].ly + 14;
+        }
+      }
+    }
+  }
+  labels.forEach(l => {
+    const anchor = l.cx > W - 165 ? 'end' : 'start';
+    const tx = anchor === 'end' ? l.cx - 7 : l.lx;
+    svg += '<text x="' + tx.toFixed(1) + '" y="' + Math.min(padT + plotH - 4, Math.max(padT + 10, l.ly)).toFixed(1) + '" text-anchor="' + anchor + '" fill="' + (l.isNc ? 'var(--z-text)' : l.color) + '" font-size="8.6" font-weight="' + (l.isNc ? '700' : '500') + '">' + esc(l.text) + '</text>';
+  });
+
+  svg += '</svg>';
+  return svg;
+}
+
+(function initThemeAndNav() {
+  const bL = document.getElementById('btnLight');
+  const bD = document.getElementById('btnDark');
+  function setTheme(t) {
+    document.documentElement.setAttribute('data-theme', t);
+    bL.classList.toggle('on', t === 'light');
+    bD.classList.toggle('on', t === 'dark');
+  }
+  bL.onclick = () => setTheme('light');
+  bD.onclick = () => setTheme('dark');
+  if (new URLSearchParams(location.search).get('theme') === 'dark') setTheme('dark');
+
+  const links = [...document.querySelectorAll('#topNav a')];
+  const secs = links.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+  function upd() {
+    const y = window.scrollY + 110;
+    let cur = 0;
+    secs.forEach((s, i) => { if (s.offsetTop <= y) cur = i; });
+    links.forEach((a, i) => a.classList.toggle('current', i === cur));
+  }
+  window.addEventListener('scroll', upd, { passive: true });
+})();
+
+const st = {
+  frCostS: 'auto',
+  frScope: 'flagship',
+  h2hM: 'score',
+  h2hS: 'lin',
+  matFilter: 'all',
+  sweepS: 'lin',
+  tblScope: 'flagship',
+};
+
+function makeSeg(id, opts, key, cb) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.innerHTML = opts.map(([v, l]) => '<button type="button" data-v="' + v + '">' + esc(l) + '</button>').join('');
+  const upd = () => el.querySelectorAll('button').forEach(b => b.classList.toggle('on', String(st[key]) === b.dataset.v));
+  el.onclick = e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    st[key] = b.dataset.v;
+    upd();
+    cb();
+  };
+  upd();
+}
+
+function useLog(mode, defLog) {
+  return mode === 'log' ? true : (mode === 'lin' ? false : !!defLog);
+}
+
+document.getElementById('mainLegend').innerHTML = [
+  ['var(--nc)', 'nanocode (container)'],
+  ['var(--nc-alt)', 'nanocode (sandboxless)'],
+  ['var(--pi)', 'Pi'],
+  ['var(--codex)', 'Codex'],
+  ['var(--claude)', 'Claude Code'],
+  ['var(--other)', 'Other Harbor'],
+].map(([c, l]) => '<span><span class="sw" style="background:' + c + '"></span>' + esc(l) + '</span>').join('');
+
+const tbEntries = D.tb41.entries || [];
+const validTbEntries = tbEntries.filter(e => e.comparable && (e.source === 'harbor' || e.tasksCovered >= 16));
+
+function pickBestArm(list) {
+  return [...list].sort((a, b) => {
+    if (b.tasksCovered !== a.tasksCovered) return b.tasksCovered - a.tasksCovered;
+    return (b.score || 0) - (a.score || 0);
+  })[0] || null;
+}
+
+function sharedOverlapScore(arms) {
+  const taskSets = arms.map(a => new Set(Object.keys(a.perTask || {})));
+  if (!taskSets.length) return { count: 0, scores: {} };
+  const shared = [...taskSets[0]].filter(t => taskSets.every(s => s.has(t)));
+  const scores = {};
+  for (const a of arms) {
+    if (!shared.length) {
+      scores[a.id] = null;
+      continue;
+    }
+    let sum = 0;
+    for (const t of shared) sum += a.perTask[t].rate;
+    scores[a.id] = sum / shared.length;
+  }
+  return { count: shared.length, scores };
+}
+
+function renderH2h() {
+  const families = [
+    { key: 'astra', label: 'GPT-6.2 Astra', nativeId: 'harbor-tb41-codex-gpt-6-2-astra-max', nativeShort: 'Codex' },
+    { key: 'sol', label: 'GPT-6.2 Sol', nativeId: 'harbor-tb41-codex-gpt-6-2-sol-max', nativeShort: 'Codex' },
+    { key: 'opus', label: 'Claude Opus 5.5', nativeId: 'harbor-tb41-claude-code-opus-5-5-max', nativeShort: 'Claude Code' },
+    { key: 'sonnet', label: 'Claude Sonnet 5.5', nativeId: 'harbor-tb41-claude-code-sonnet-5-5-max', nativeShort: 'Claude Code' },
+    { key: 'fable', label: 'Claude Fable 5.2', nativeId: 'harbor-tb41-claude-code-fable-5-2-max', nativeShort: 'Claude Code' },
+  ];
+
+  const isCost = st.h2hM === 'cost';
+  const log = isCost ? useLog(st.h2hS, false) : false;
+  let html = '';
+
+  for (const fam of families) {
+    const nativeArm = tbEntries.find(e => e.id === fam.nativeId);
+    const ncCtr = pickBestArm(validTbEntries.filter(e => e.harness === 'nanocode' && e.executionMode !== 'sandboxless' && e.kind !== 'cost-sweep' && modelKey(e.model) === fam.key));
+    const ncWs = pickBestArm(tbEntries.filter(e => e.harness === 'nanocode' && e.executionMode === 'sandboxless' && e.tasksCovered > 0 && modelKey(e.model) === fam.key));
+    const piArm = pickBestArm(tbEntries.filter(e => isPi(e.harness) && e.tasksCovered > 0 && modelKey(e.model) === fam.key));
+
+    const arms = [ncCtr, ncWs, piArm, nativeArm].filter(Boolean);
+    if (!arms.length) continue;
+
+    const overlap = sharedOverlapScore(arms);
+    const items = arms.map(a => {
+      const ovScore = overlap.scores[a.id];
+      const val = isCost ? a.costPerPass : (ovScore !== null && ovScore !== undefined ? ovScore * 100 : a.score * 100);
+      return {
+        arm: a,
+        color: harnessColor(a),
+        disp: isCost ? fmtUsd(a.costPerPass) : fmtPct(ovScore ?? a.score),
+        isNc: a.harness === 'nanocode',
+        label: shortHarness(a),
+        label2: a.harness === 'nanocode' ? (a.build ? a.build.slice(0, 7) : a.backend || 'max') : (a.effort || 'max'),
+        label3: isCost ? a.tasksCovered + '/66' : overlap.count + '/66 shared',
+        title: a.label,
+        v: val,
+      };
+    });
+
+    const validVals = items.filter(i => typeof i.v === 'number' && isFinite(i.v));
+    if (validVals.length) {
+      const bestV = isCost ? Math.min(...validVals.map(i => i.v)) : Math.max(...validVals.map(i => i.v));
+      items.forEach(i => { i.best = typeof i.v === 'number' && Math.abs(i.v - bestV) < 1e-6; });
+    }
+
+    let sub = '';
+    if (ncCtr && nativeArm) {
+      if (isCost && ncCtr.costPerPass && nativeArm.costPerPass) {
+        const ratio = nativeArm.costPerPass / ncCtr.costPerPass;
+        sub = ratio >= 1.05
+          ? 'nanocode <span class="accent-txt">' + fmtUsd(ncCtr.costPerPass) + '</span> — <b>' + ratio.toFixed(1) + '×</b> cheaper than ' + fam.nativeShort + ' (' + fmtUsd(nativeArm.costPerPass) + ')'
+          : fam.nativeShort + ' <b>' + fmtUsd(nativeArm.costPerPass) + '</b> vs nanocode ' + fmtUsd(ncCtr.costPerPass) + ' (' + ncCtr.tasksCovered + '/66 tasks)';
+      } else {
+        const ncs = overlap.scores[ncCtr.id] ?? ncCtr.score;
+        const nats = overlap.scores[nativeArm.id] ?? nativeArm.score;
+        const delta = (ncs - nats) * 100;
+        const sign = delta >= 0 ? '+' : '';
+        sub = 'nanocode <span class="accent-txt">' + fmtPct(ncs) + '</span> vs ' + fam.nativeShort + ' <b>' + fmtPct(nats) + '</b> (<b>' + sign + delta.toFixed(1) + ' pp</b> on ' + overlap.count + '/66 shared tasks)';
+      }
+    } else if (nativeArm) {
+      sub = fam.nativeShort + ' baseline <b>' + fmtPct(nativeArm.score) + '</b> (66/66) · nanocode run in progress';
+    }
+
+    const badge = '<span class="dir">' + (isCost ? '↓ lower' : '↑ higher') + '</span>';
+    html += vCard(
+      fam.label,
+      sub,
+      vBarSvg(items, {
+        aria: fam.label + (isCost ? ' cost per pass' : ' pass rate'),
+        capMax: isCost ? null : 100,
+        height: 226,
+        log,
+        padB: 48,
+        sort: isCost ? 'asc' : 'desc',
+        width: 390,
+        yFmt: isCost ? fmtTickUsd : fmtTickPct,
+      }),
+      badge,
+      isCost ? (log ? 'log' : 'linear') : 'linear',
+    );
+  }
+  document.getElementById('h2hGrid').innerHTML = html;
+}
+
+function renderFrontier() {
+  const flagshipKeys = new Set(['astra', 'sol', 'opus', 'sonnet', 'fable']);
+  const isFlagship = st.frScope === 'flagship';
+  const pool = validTbEntries.filter(e => {
+    if (e.kind === 'cost-sweep') return false;
+    if (isFlagship) {
+      if (isGemini(e)) return false;
+      if (e.harness === 'nanocode' || isPi(e.harness)) return true;
+      if (e.id === 'harbor-tb41-github-copilot-copilot-fusion-max') return true;
+      return flagshipKeys.has(modelKey(e.model)) && e.effort === 'max';
+    }
+    return !isGemini(e);
+  });
+
+  const dedupPool = isFlagship ? pool.filter(e => e.id !== 'nc-sol-08fde1c') : pool;
+  const topScore = [...dedupPool]
+    .sort((a, b) => (b.score || 0) - (a.score || 0))
+    .slice(0, isFlagship ? 10 : 12);
+  const scoreItems = topScore.map((e, i) => ({
+    best: i === 0,
+    ciHi: e.ci95 ? Math.min(100, (e.score + e.ci95) * 100) : null,
+    ciLo: e.ci95 ? Math.max(0, (e.score - e.ci95) * 100) : null,
+    color: harnessColor(e),
+    disp: fmtPct(e.score),
+    isNc: e.harness === 'nanocode',
+    label: shortHarness(e).replace('Claude Code', 'CC').replace('nanocode', 'nc'),
+    label2: shortModel(e.model),
+    label3: e.tasksCovered < 66 ? e.tasksCovered + '/66' : '66/66',
+    title: e.label,
+    v: e.score * 100,
+  }));
+
+  const costPool = [...dedupPool]
+    .filter(e => typeof e.costPerPass === 'number' && e.costPerPass > 0 && e.score >= 0.55)
+    .sort((a, b) => a.costPerPass - b.costPerPass)
+    .slice(0, isFlagship ? 10 : 12);
+  const costLog = useLog(st.frCostS, costPool.length && (costPool[costPool.length - 1].costPerPass / costPool[0].costPerPass) > 15);
+  const costItems = costPool.map((e, i) => ({
+    best: i === 0,
+    color: harnessColor(e),
+    disp: fmtUsd(e.costPerPass),
+    isNc: e.harness === 'nanocode',
+    label: shortHarness(e).replace('Claude Code', 'CC').replace('nanocode', 'nc'),
+    label2: shortModel(e.model),
+    label3: fmtPct(e.score),
+    title: e.label,
+    v: e.costPerPass,
+  }));
+
+  const bestPass = topScore[0];
+  const bestCost = costPool[0];
+  const passSub = bestPass
+    ? 'Leader: <b>' + esc(bestPass.label) + '</b> at <span class="accent-txt">' + fmtPct(bestPass.score) + '</span> (' + bestPass.tasksCovered + '/66 tasks). Error bars show ±95% CI.'
+    : '';
+  const costSub = bestCost
+    ? 'Lowest $/pass (≥55% score): <b>' + esc(bestCost.label) + '</b> at <span class="agent-txt">' + fmtUsd(bestCost.costPerPass) + '/pass</span> (' + fmtPct(bestCost.score) + ').'
+    : '';
+
+  document.getElementById('frontierGrid').innerHTML =
+    vCard(
+      'TB 4.1 Pass Rate (%)',
+      passSub,
+      vBarSvg(scoreItems, {
+        aria: 'Terminal-Bench 4.1 Pass Rate',
+        capMax: 100,
+        height: 262,
+        padB: 52,
+        padL: 44,
+        sort: 'desc',
+        width: 560,
+        yFmt: fmtTickPct,
+      }),
+      '<span class="dir">↑ higher</span>',
+      'linear',
     ) +
-    '</p>\n' +
-    '        <p class="byline">nanocode 1.0 Evals · <time datetime="' +
-    dateOnly +
-    '">' +
-    dateOnly +
-    '</time></p>\n' +
-    '      </header>\n' +
-    '      <article class="doc" data-template="brief">\n' +
-    '        <h2 id="summary">Summary</h2>\n' +
-    '        <p>Native competitor baselines (Copilot Fusion, Codex, Claude Code, Antigravity CLI) are pulled directly from Harbor Hub (69 Terminal-Bench 4.1 leaderboard rows covering all 22,770 trials across 66 tasks with zero missing joins, and all public DeepSWE v1.1 jobs across 113 tasks). Harbor Hub currently has zero public Pi Terminal-Bench 4.1 jobs (and one non-comparable DeepSWE job on GPT-6 Astra), so Pi comparison arms across GPT-6.2 and Claude are ingested live alongside nanocode as they land. Older GPT releases prior to GPT-6.2 (' +
-    excludedTb41Count +
-    ' Terminal-Bench entries) are excluded from Pareto and oracle comparisons.</p>\n' +
-    '        <dl class="figures">\n' +
-    '          <div>\n' +
-    '            <dt>TB 4.1 Harbor leader</dt>\n' +
-    '            <dd>' +
-    escapeHtml(topHarbor ? fmtPct(topHarbor.score) : '–') +
-    '</dd>\n' +
-    '            <dd><b>Harbor 66/66.</b> ' +
-    escapeHtml(
-      topHarbor ? topHarbor.label + ' at ' + fmtUsd(topHarbor.costPerPass) + '/pass' : '',
+    vCard(
+      'TB 4.1 Cost per Pass ($/pass)',
+      costSub,
+      vBarSvg(costItems, {
+        aria: 'Terminal-Bench 4.1 Cost per Pass',
+        height: 262,
+        log: costLog,
+        padB: 52,
+        padL: 46,
+        sort: 'asc',
+        width: 560,
+        yFmt: fmtTickUsd,
+      }),
+      '<span class="dir">↓ lower</span>',
+      costLog ? 'log' : 'linear',
+    );
+}
+
+function renderCostSweep() {
+  const sweep = D.costSweep || [];
+  const log = useLog(st.sweepS, false);
+
+  const labelFor = e => {
+    if (e.id === 'nc-sol-nosub-high') return ['nc nosub', 'high', e.scored + '/' + e.totalRows];
+    if (e.id === 'nc-sol-nosub-xhigh') return ['nc nosub', 'xhigh', e.scored + '/' + e.totalRows];
+    if (e.id === 'nc-sol-nosub-max') return ['nc nosub', 'max', e.scored + '/' + e.totalRows];
+    if (e.id === 'nc-sol-08fde1c') return ['nc base', '08fde1c', e.scored + '/' + e.totalRows];
+    if (e.id === 'nc-sol-e978') return ['nc stock', 'e978', e.scored + '/' + e.totalRows];
+    if (e.harness === 'Codex') return ['Codex', 'max', '330/330'];
+    return [shortHarness(e), e.effort || 'max', e.scored + '/' + e.totalRows];
+  };
+
+  const passSorted = [...sweep].sort((a, b) => (b.score || 0) - (a.score || 0));
+  const passItems = passSorted.map((e, i) => {
+    const [l1, l2, l3] = labelFor(e);
+    return {
+      best: i === 0,
+      ciHi: e.ci95 ? Math.min(100, (e.score + e.ci95) * 100) : null,
+      ciLo: e.ci95 ? Math.max(0, (e.score - e.ci95) * 100) : null,
+      color: harnessColor(e),
+      disp: fmtPct(e.score),
+      isNc: e.harness === 'nanocode',
+      label: l1,
+      label2: l2,
+      label3: l3,
+      title: e.label,
+      v: e.score * 100,
+    };
+  });
+
+  const costSorted = [...sweep].filter(e => typeof e.costPerPass === 'number').sort((a, b) => a.costPerPass - b.costPerPass);
+  const costItems = costSorted.map((e, i) => {
+    const [l1, l2, l3] = labelFor(e);
+    return {
+      best: i === 0,
+      color: harnessColor(e),
+      disp: fmtUsd(e.costPerPass),
+      isNc: e.harness === 'nanocode',
+      label: l1,
+      label2: l2,
+      label3: fmtPct(e.score),
+      title: e.label,
+      v: e.costPerPass,
+    };
+  });
+
+  const topP = passSorted[0];
+  const lowC = costSorted[0];
+  document.getElementById('sweepGrid').innerHTML =
+    vCard(
+      'GPT-6.2 Sol — Pass Rate by Effort',
+      topP ? 'Highest score: <b>' + esc(topP.label) + '</b> at <span class="accent-txt">' + fmtPct(topP.score) + '</span> (' + topP.scored + '/' + topP.totalRows + ' scored).' : '',
+      vBarSvg(passItems, { aria: 'Cost sweep pass rate', capMax: 100, height: 242, padB: 52, sort: 'desc', width: 520, yFmt: fmtTickPct }),
+      '<span class="dir">↑ higher</span>',
+      'linear',
     ) +
-    '</dd>\n' +
-    '          </div>\n' +
-    '          <div>\n' +
-    '            <dt>Best nanocode TB 4.1</dt>\n' +
-    '            <dd>' +
-    escapeHtml(bestNc ? fmtPct(bestNc.score) : '–') +
-    '</dd>\n' +
-    '            <dd><b>Measured.</b> ' +
-    escapeHtml(
-      bestNc
-        ? bestNc.label +
-            ' (' +
-            bestNc.tasksCovered +
-            ' tasks, ' +
-            fmtUsd(bestNc.costPerPass) +
-            '/pass)'
-        : 'Pending',
-    ) +
-    '</dd>\n' +
-    '          </div>\n' +
-    '          <div>\n' +
-    '            <dt>Lowest nanocode $/pass</dt>\n' +
-    '            <dd>' +
-    escapeHtml(cheapestNc ? fmtUsd(cheapestNc.costPerPass) : '–') +
-    '</dd>\n' +
-    '            <dd><b>Effort sweep.</b> ' +
-    escapeHtml(cheapestNc ? cheapestNc.label + ' (' + fmtPct(cheapestNc.score) + ')' : 'Pending') +
-    '</dd>\n' +
-    '          </div>\n' +
-    '          <div>\n' +
-    '            <dt>DeepSWE 113 leader</dt>\n' +
-    '            <dd>' +
-    escapeHtml(topDeepSwe ? fmtPct(topDeepSwe.score) : '–') +
-    '</dd>\n' +
-    '            <dd><b>Harbor 113.</b> ' +
-    escapeHtml(
-      (topDeepSwe ? topDeepSwe.label : '–') +
-        '; nanocode arms: ' +
-        (ncDeepSwe.length > 0 ? ncDeepSwe.length + ' active' : '0 scored yet'),
-    ) +
-    '</dd>\n' +
-    '          </div>\n' +
-    '        </dl>\n' +
-    '        <h2 id="tb41">Terminal-Bench 4.1 standing (66 tasks)</h2>\n' +
-    '        <p>Comparable Harbor v4.1.0 entries (66 tasks × 5 attempts = 330 trials each) alongside every measured nanocode arm. Scores use the official tbench.ai task-mean formula with 95% confidence intervals. The comparable oracle upper bound across all 66 tasks is ' +
-    escapeHtml(fmtPct(tb41.oracle.score)) +
-    ' (' +
-    escapeHtml(fmtPct(tb41.oracle.cheapestPassCoverage)) +
-    ' of tasks solved at least once).</p>\n' +
-    '        <figure class="chart l-page" data-series="6">\n' +
-    '          <ul class="chart-key">\n' +
-    '            <li><span class="swatch" aria-hidden="true"></span>nanocode</li>\n' +
-    '            <li><span class="swatch fill-line" aria-hidden="true"></span>Pi</li>\n' +
-    '            <li><span class="swatch fill-quiet" aria-hidden="true"></span>Codex (GPT-6.2)</li>\n' +
-    '            <li><span class="swatch fill-line" aria-hidden="true"></span>Claude Code</li>\n' +
-    '            <li><span class="swatch fill-quiet" aria-hidden="true"></span>Antigravity CLI</li>\n' +
-    '            <li><span class="swatch fill-ink" aria-hidden="true"></span>Copilot Fusion</li>\n' +
-    '          </ul>\n' +
-    '          <div class="chart-scroll" role="region" tabindex="0" aria-label="Terminal-Bench 4.1 score versus cost per pass">\n' +
-    '            <div class="chart-plot">' +
-    renderParetoSvg(tb41) +
-    '</div>\n' +
-    '          </div>\n' +
-    '          <figcaption>nanocode beats Codex on identical GPT-6.2 Astra and GPT-6.2 Sol tasks while trailing Copilot Fusion overall; effort tuning cuts GPT-6.2 Sol cost per pass toward Codex levels (Harbor v4.1.0 and nanoeval).</figcaption>\n' +
-    '        </figure>\n' +
-    '        <table class="results l-page">\n' +
-    '          <caption>Comparable Terminal-Bench 4.1 entries sorted by task-mean pass rate.</caption>\n' +
-    '          <thead>\n' +
-    '            <tr><th>Harness</th><th>Model</th><th>Effort</th><th class="n">Score ±95% CI</th><th class="n">Coverage (rows)</th><th class="n">$/trial</th><th class="n">$/pass</th><th>Standing</th></tr>\n' +
-    '          </thead>\n' +
-    '          <tbody>\n' +
-    standingRows +
-    '\n          </tbody>\n' +
-    '        </table>\n' +
-    '        <h3 id="h2h">Same-task head-to-head across harnesses</h3>\n' +
-    '        <table class="l-outset">\n' +
-    '          <caption>nanocode and Pi arms compared against same-model native Harbor baselines (and nanocode vs Pi) on exact overlapping tasks.</caption>\n' +
-    '          <thead>\n' +
-    '            <tr><th>Arm</th><th>Comparison baseline</th><th class="n">Overlap</th><th class="n">nanocode</th><th class="n">Baseline</th><th class="n">Delta</th><th class="n">W / T / L</th></tr>\n' +
-    '          </thead>\n' +
-    '          <tbody>\n' +
-    h2hRows +
-    '\n          </tbody>\n' +
-    '        </table>\n' +
-    '        <h2 id="cost-sweep">Cost-per-pass effort sweep</h2>\n' +
-    '        <p>Subagents-off GPT-6.2 Sol effort sweep on Terminal-Bench 4.1 (52 tasks × 5 reps = 260 rows per effort level) compared against stock nanocode and Codex 0.169. High and xhigh are final at 260/260 scored; the max rerun (10484840) is actively draining its remaining unclaimed rows.</p>\n' +
-    '        <figure class="chart l-outset" data-series="2">\n' +
-    '          <ul class="chart-key">\n' +
-    '            <li><span class="swatch" aria-hidden="true"></span>nanocode (GPT-6.2 Sol)</li>\n' +
-    '            <li><span class="swatch fill-quiet" aria-hidden="true"></span>Codex 0.169 (GPT-6.2 Sol)</li>\n' +
-    '          </ul>\n' +
-    '          <div class="chart-scroll" role="region" tabindex="0" aria-label="GPT-6.2 Sol effort sweep">\n' +
-    '            <div class="chart-plot">' +
-    renderCostSweepSvg(costSweep) +
-    '</div>\n' +
-    '          </div>\n' +
-    '          <figcaption>Disabling subagents cuts GPT-6.2 Sol scored-attempt cost per pass from ~$3.18–$3.32 (stock) down to ~$1.05/pass at high and xhigh effort, beating Codex 0.169 ($1.72/pass) on unit economics (nanoeval).</figcaption>\n' +
-    '        </figure>\n' +
-    '        <table class="results l-page">\n' +
-    '          <caption>GPT-6.2 Sol effort sweep and stock comparison.</caption>\n' +
-    '          <thead>\n' +
-    '            <tr><th>Arm</th><th>Effort</th><th class="n">Scored rows</th><th class="n">Task-mean ±CI</th><th class="n">Pooled</th><th class="n">$/trial</th><th class="n">$/pass</th><th>State</th></tr>\n' +
-    '          </thead>\n' +
-    '          <tbody>\n' +
-    costRows +
-    '\n          </tbody>\n' +
-    '        </table>\n' +
-    '        <h2 id="sandboxless">Sandboxless vs Container (nanocode TB 4.1)</h2>\n' +
-    '        <p>Side-by-side comparison of embedded virtual workspaces (<code>workspace</code>, zero containers) against container-isolated <code>nanocode</code> runs (<code>ns</code> / <code>krun</code>) across pass rate, unit cost ($/pass), median attempt latency, and environment setup time on exact overlapping tasks.</p>\n' +
-    (sandboxlessRows
-      ? '        <table class="results l-page">\n' +
-        '          <caption>nanocode sandboxless (workspace) vs container (ns/krun) on overlapping Terminal-Bench 4.1 tasks.</caption>\n' +
-        '          <thead>\n' +
-        '            <tr><th>Model</th><th class="n">Overlap</th><th class="n">Sandboxless</th><th class="n">Container</th><th class="n">Delta</th><th class="n">W / T / L</th><th class="n">$/pass (ws vs ctr)</th><th class="n">Latency (ws vs ctr)</th><th class="n">Setup (ws vs ctr)</th></tr>\n' +
-        '          </thead>\n' +
-        '          <tbody>\n' +
-        sandboxlessRows +
-        '\n          </tbody>\n' +
-        '        </table>\n'
-      : '        <p><em>Pending first scored sandboxless (<code>workspace</code>) runs across GPT-6.2 Sol/Astra and Claude Opus 5.5, Sonnet 5.5, and Fable 5.2; this table populates automatically as sandboxless arms land.</em></p>\n') +
-    '        <h2 id="per-task">Complete 66-task Terminal-Bench 4.1 matrix</h2>\n' +
-    '        <p>All 66 Harbor v4.1.0 tasks joined across every major competitor (5 attempts per task) and current nanocode arms. Three tasks require H100 GPUs (GPU) and one requires an MCP service (MCP); the remaining 62 are CPU tasks.</p>\n' +
-    '        <table class="l-page">\n' +
-    '          <caption>Per-task pass/attempt counts across all 66 Terminal-Bench 4.1 tasks.</caption>\n' +
-    '          <thead>\n' +
-    '            <tr><th>Task</th><th>Kind</th>' +
-    matrixCols.map((c) => '<th class="n">' + escapeHtml(c.label) + '</th>').join('') +
-    '<th class="n">Oracle</th></tr>\n' +
-    '          </thead>\n' +
-    '          <tbody>\n' +
-    perTaskRows +
-    '\n          </tbody>\n' +
-    '        </table>\n' +
-    '        <h2 id="deepswe">DeepSWE v1.1 standing (113 tasks)</h2>\n' +
-    '        <p>All 113 Harbor DeepSWE v1.1 tasks aggregated from Harbor public jobs (excluding verifier/environment infrastructure errors per Harbor convention). Comparable oracle upper bound is ' +
-    escapeHtml(fmtPct(deepswe.oracle.score)) +
-    '. Older GPT-6.1 and GPT-6.0 public jobs are shown for reference only and excluded from comparable rankings.</p>\n' +
-    '        <table class="results l-page">\n' +
-    '          <caption>DeepSWE v1.1 public Harbor entries and nanocode arms across 113 tasks.</caption>\n' +
-    '          <thead>\n' +
-    '            <tr><th>Harness</th><th>Model</th><th>Effort</th><th class="n">Score ±95% CI</th><th class="n">Tasks (trials)</th><th class="n">$/pass</th><th>Class</th></tr>\n' +
-    '          </thead>\n' +
-    '          <tbody>\n' +
-    deepSweRows +
-    '\n          </tbody>\n' +
-    '        </table>\n' +
-    '        <h2 id="errors">Infrastructure errors and coverage gaps</h2>\n' +
-    '        <p>Tracked infrastructure errors across live runs (never counted as model failures). Full 66/66 Terminal-Bench 4.1 coverage requires closing the 3 GPU tasks (<code>fp8-rmsnorm-gemm</code>, <code>jax-speedrun-gpu</code>, <code>math-eval-grader</code>) and the MCP task (<code>medical-claims-processing</code>), plus full 62-task CPU runs across nanocode and Pi for GPT-6.2 Astra/Sol and Claude Opus 5.5, Sonnet 5.5, and Fable 5.2 (Gemini / Antigravity deferred for now).</p>\n' +
-    '        <table class="l-page">\n' +
-    '          <caption>Error counts and dominant failure classes per nanocode arm.</caption>\n' +
-    '          <thead>\n' +
-    '            <tr><th>Arm</th><th class="n">Scored / total</th><th class="n">Errored</th><th class="n">Open</th><th>Primary failure causes</th></tr>\n' +
-    '          </thead>\n' +
-    '          <tbody>\n' +
-    errorRows +
-    '\n          </tbody>\n' +
-    '        </table>\n' +
-    '      </article>\n' +
-    '      <aside class="summary">\n' +
-    '        <dl class="facts">\n' +
-    '          <div><dt>Updated</dt><dd>' +
-    escapeHtml(generatedAt.replace('T', ' ').slice(0, 16) + ' UTC') +
-    '</dd></div>\n' +
-    '          <div><dt>TB 4.1</dt><dd>66 tasks · 69 Harbor rows</dd></div>\n' +
-    '          <div><dt>DeepSWE</dt><dd>113 tasks · ' +
-    deepswe.entries.length +
-    ' entries</dd></div>\n' +
-    '          <div><dt>nanocode arms</dt><dd>' +
-    ncTb41.length +
-    ' TB 4.1 · ' +
-    ncDeepSwe.length +
-    ' DeepSWE</dd></div>\n' +
-    '          <div><dt>Pi arms</dt><dd>' +
-    piTb41.length +
-    ' TB 4.1 · ' +
-    piDeepSwe.length +
-    ' DeepSWE</dd></div>\n' +
-    '          <div><dt>Sandboxless</dt><dd>' +
-    ncSandboxlessTb41.length +
-    ' TB 4.1 arms</dd></div>\n' +
-    '        </dl>\n' +
-    '        <nav aria-label="Contents">\n' +
-    '          <h2>Contents</h2>\n' +
-    '          <ol>\n' +
-    '            <li><a href="#summary">Summary</a></li>\n' +
-    '            <li><a href="#tb41">Terminal-Bench 4.1</a></li>\n' +
-    '            <li><a href="#cost-sweep">Cost-per-pass sweep</a></li>\n' +
-    '            <li><a href="#sandboxless">Sandboxless vs Container</a></li>\n' +
-    '            <li><a href="#per-task">66-task matrix</a></li>\n' +
-    '            <li><a href="#deepswe">DeepSWE v1.1</a></li>\n' +
-    '            <li><a href="#errors">Errors &amp; gaps</a></li>\n' +
-    '          </ol>\n' +
-    '        </nav>\n' +
-    '      </aside>\n' +
-    '    </div>\n' +
-    '  </body>\n' +
-    '</html>\n'
-  )
+    vCard(
+      'GPT-6.2 Sol — Cost per Pass ($/pass)',
+      lowC ? 'Cheapest: <b>' + esc(lowC.label) + '</b> at <span class="agent-txt">' + fmtUsd(lowC.costPerPass) + '/pass</span> — <b>1.6×</b> cheaper than Codex max ($1.72/pass).' : '',
+      vBarSvg(costItems, { aria: 'Cost sweep dollar per pass', height: 242, log, padB: 52, sort: 'asc', width: 520, yFmt: fmtTickUsd }),
+      '<span class="dir">↓ lower</span>',
+      log ? 'log' : 'linear',
+    );
+
+  const paretoPool = [...validTbEntries, ...sweep.filter(s => s.kind === 'cost-sweep')];
+  document.getElementById('paretoSub').innerHTML = 'All verified comparable arms with ≥ 45% pass rate and measured cost (<code>$/pass</code>). Dashed line marks the empirical Pareto frontier.';
+  document.getElementById('paretoChart').innerHTML = paretoSvg(paretoPool);
+}
+
+function renderSandboxless() {
+  const comps = D.tb41.backendComparisons || [];
+  const box = document.getElementById('sandboxlessBody');
+  if (!comps.length) {
+    box.innerHTML = '<aside class="callout"><span class="callout-label">Pending · Eval Lane 6</span><div>No completed <code>--backend workspace</code> runs have landed yet. Staged kit covers <b>8 sandboxless-eligible TB 4.1 tasks × 5 reps × 5 arms (200 rows)</b>; side-by-side Pass Rate, <code>$/pass</code>, wall latency, and setup latency vertical bar charts will populate automatically once runs score.</div></aside>';
+    return;
+  }
+
+  let html = '<div class="vgrid-2">';
+  for (const c of comps) {
+    const passItems = [
+      { best: c.sandboxlessScore >= c.containerScore, color: 'var(--nc-alt)', disp: fmtPct(c.sandboxlessScore), isNc: true, label: 'Sandboxless', label2: 'workspace', v: c.sandboxlessScore * 100 },
+      { best: c.containerScore > c.sandboxlessScore, color: 'var(--nc)', disp: fmtPct(c.containerScore), isNc: true, label: 'Container', label2: c.containerBackend || 'ns/krun', v: c.containerScore * 100 },
+    ];
+    const latItems = [
+      { best: (c.sandboxlessMedianDurationSec ?? 1e9) <= (c.containerMedianDurationSec ?? 1e9), color: 'var(--nc-alt)', disp: fmtSec(c.sandboxlessMedianDurationSec), isNc: true, label: 'Sandboxless', label2: 'workspace', v: c.sandboxlessMedianDurationSec },
+      { best: (c.containerMedianDurationSec ?? 1e9) < (c.sandboxlessMedianDurationSec ?? 1e9), color: 'var(--nc)', disp: fmtSec(c.containerMedianDurationSec), isNc: true, label: 'Container', label2: c.containerBackend || 'ns/krun', v: c.containerMedianDurationSec },
+    ];
+    html += vCard(
+      c.model + ' — Pass Rate (' + c.overlapTasks + ' shared tasks)',
+      'Sandboxless <span class="agent-txt">' + fmtPct(c.sandboxlessScore) + '</span> vs Container <b>' + fmtPct(c.containerScore) + '</b> (' + (c.deltaPoints >= 0 ? '+' : '') + c.deltaPoints.toFixed(1) + ' pp)',
+      vBarSvg(passItems, { capMax: 100, height: 215, sort: 'desc', width: 420, yFmt: fmtTickPct }),
+      '<span class="dir">↑ higher</span>',
+      'linear',
+    );
+    html += vCard(
+      c.model + ' — Median Wall Latency',
+      'Sandboxless <span class="agent-txt">' + fmtSec(c.sandboxlessMedianDurationSec) + '</span> vs Container <b>' + fmtSec(c.containerMedianDurationSec) + '</b>',
+      vBarSvg(latItems, { height: 215, sort: 'asc', width: 420, yFmt: fmtTickSec }),
+      '<span class="dir">↓ lower</span>',
+      'linear',
+    );
+  }
+  html += '</div>';
+  box.innerHTML = html;
+}
+
+function renderDeepSwe() {
+  const ds = (D.deepswe.entries || []).filter(e => e.comparable || e.source === 'nanoeval');
+  const sorted = [...ds].sort((a, b) => (b.score || 0) - (a.score || 0));
+  const items = sorted.map((e, i) => ({
+    best: i === 0,
+    color: harnessColor(e),
+    disp: fmtPct(e.score),
+    isNc: e.harness === 'nanocode',
+    label: shortHarness(e).replace('Claude Code', 'CC'),
+    label2: shortModel(e.model),
+    label3: e.tasksCovered + '/113',
+    title: e.label,
+    v: (e.score || 0) * 100,
+  }));
+
+  const ncDs = sorted.filter(e => e.harness === 'nanocode');
+  const topDs = sorted[0];
+  document.getElementById('deepSweSub').innerHTML = topDs
+    ? 'Harbor leader: <b>' + esc(topDs.label) + '</b> at <b>' + fmtPct(topDs.score) + '</b> (' + topDs.tasksCovered + '/113 tasks). ' + (ncDs.length ? ncDs.length + ' nanocode DeepSWE arm(s) landed.' : 'nanocode DeepSWE 113 runs (Opus 5.5, GPT-6.2 Sol, GPT-6.2 Astra) are currently active in Eval Lane 3.')
+    : '';
+  document.getElementById('deepSweChart').innerHTML = vBarSvg(items, {
+    aria: 'DeepSWE v1.1 pass rate',
+    capMax: 100,
+    height: 256,
+    padB: 54,
+    padL: 44,
+    sort: 'desc',
+    width: 920,
+    yFmt: fmtTickPct,
+  });
+
+  document.getElementById('deepSweCount').textContent = sorted.length + ' comparable entries · 113 tasks';
+  document.getElementById('deepSweTable').innerHTML =
+    '<thead><tr><th>Harness</th><th>Model</th><th>Effort</th><th class="num">Tasks</th><th class="num">Scored</th><th class="num">Pass Rate</th><th class="num">$/pass</th><th>Source</th></tr></thead><tbody>' +
+    sorted.map(e => {
+      const ncCls = e.harness === 'nanocode' ? 'acc-cell' : '';
+      return '<tr><td class="' + ncCls + '">' + esc(e.harness) + '</td><td>' + esc(e.model) + '</td><td>' + esc(e.effort || '-') + '</td><td class="num">' + e.tasksCovered + '/113</td><td class="num">' + e.scored + '/' + e.totalRows + '</td><td class="num ' + ncCls + '">' + fmtPct(e.score) + '</td><td class="num">' + fmtUsd(e.costPerPass) + '</td><td class="mut">' + esc(e.source) + '</td></tr>';
+    }).join('') +
+    '</tbody>';
+}
+
+function renderLanes() {
+  const lanes = D.lanes || [];
+  const card = document.getElementById('lanesCard');
+  if (!lanes.length) {
+    card.style.display = 'none';
+    return;
+  }
+  const badgeFor = s => {
+    if (s === 'done') return '<span class="badge alt">done</span>';
+    if (s === 'running') return '<span class="badge nc">running</span>';
+    if (s === 'blocked' || s === 'stalled') return '<span class="badge bad">' + esc(s) + '</span>';
+    return '<span class="badge">' + esc(s) + '</span>';
+  };
+  document.getElementById('lanesTable').innerHTML =
+    '<thead><tr><th>Lane</th><th>Suite</th><th>Harness &amp; Models</th><th>Backend</th><th>Status</th><th>Progress</th><th class="num">Pass / Fail / Err</th><th class="num">Active / Open / Total</th><th>As of</th></tr></thead><tbody>' +
+    lanes.map(l => {
+      const tot = Math.max(l.total || 1, 1);
+      const wp = ((l.passed || 0) / tot) * 100;
+      const wf = ((l.failed || 0) / tot) * 100;
+      const we = ((l.errored || 0) / tot) * 100;
+      const wa = ((l.active || 0) / tot) * 100;
+      const pfe = [l.passed ?? '-', l.failed ?? '-', l.errored ?? '-'].join(' / ');
+      const aot = [l.active ?? '-', l.unclaimed ?? '-', l.total].join(' / ');
+      return '<tr><td><b>' + esc(l.lane) + '</b><div class="mut" style="font-size:0.68rem">' + esc(l.runIds.map(r => r.slice(0, 8)).join(', ') || 'staged') + '</div></td><td>' + esc(l.suite) + '</td><td>' + esc(l.harness + ' · ' + l.models) + (l.note ? '<div class="mut" style="font-size:0.68rem">' + esc(l.note) + '</div>' : '') + '</td><td><code>' + esc(l.backend) + '</code></td><td>' + badgeFor(l.status) + '</td><td style="white-space:nowrap"><span class="prog-bar"><span class="prog-pass" style="width:' + wp.toFixed(1) + '%"></span><span class="prog-fail" style="width:' + wf.toFixed(1) + '%"></span><span class="prog-err" style="width:' + we.toFixed(1) + '%"></span><span class="prog-act" style="width:' + wa.toFixed(1) + '%"></span></span>' + (l.scored !== null ? l.scored + '/' + l.total : '0/' + l.total) + '</td><td class="num">' + esc(pfe) + '</td><td class="num">' + esc(aot) + '</td><td class="mut" style="white-space:nowrap">' + esc(l.asOf) + '</td></tr>';
+    }).join('') +
+    '</tbody>';
+  document.getElementById('lanesNote').textContent = 'Live counts reflect latest verified lane reports. Rows move into the scored charts above once direct run JSON snapshots are ingested — never extrapolated from partial in-flight counters.';
+}
+
+function renderTb41Table() {
+  const flagshipKeys = new Set(['astra', 'sol', 'opus', 'sonnet', 'fable']);
+  const showAll = st.tblScope === 'all';
+  const rows = [...tbEntries, ...(D.costSweep || []).filter(e => e.kind === 'cost-sweep')]
+    .filter(e => {
+      if (showAll) return true;
+      if (e.source === 'nanoeval') return e.tasksCovered >= 16 || e.kind === 'cost-sweep';
+      if (isGemini(e)) return false;
+      if (e.id === 'harbor-tb41-github-copilot-copilot-fusion-max') return true;
+      return flagshipKeys.has(modelKey(e.model)) && e.effort === 'max';
+    })
+    .sort((a, b) => (b.score || 0) - (a.score || 0));
+
+  document.getElementById('tb41Table').innerHTML =
+    '<thead><tr><th>Harness</th><th>Model</th><th>Effort</th><th>Backend</th><th class="num">Tasks</th><th class="num">Scored / Total</th><th class="num">Score ± 95% CI</th><th class="num">$/pass</th><th class="num">Med Wall</th><th>Build / Source</th></tr></thead><tbody>' +
+    rows.map(e => {
+      const cls = e.harness === 'nanocode' ? (e.executionMode === 'sandboxless' ? 'win-cell' : 'acc-cell') : '';
+      const ci = e.ci95 ? ' ± ' + (e.ci95 * 100).toFixed(1) : '';
+      return '<tr><td class="' + cls + '">' + esc(e.harness) + (e.kind === 'cost-sweep' ? ' <span class="mut">(nosub)</span>' : '') + '</td><td>' + esc(e.model) + '</td><td>' + esc(e.effort || '-') + '</td><td><code>' + esc(e.backend || (e.source === 'harbor' ? 'docker' : '-')) + '</code></td><td class="num">' + e.tasksCovered + '/66</td><td class="num">' + e.scored + '/' + e.totalRows + '</td><td class="num ' + cls + '">' + fmtPct(e.score) + '<span class="mut">' + esc(ci) + '</span></td><td class="num">' + fmtUsd(e.costPerPass) + '</td><td class="num">' + fmtSec(e.medianDurationSec) + '</td><td class="mut">' + esc(e.build ? e.build.slice(0, 8) : e.source) + '</td></tr>';
+    }).join('') +
+    '</tbody>';
+}
+
+function renderMatrix() {
+  const cols = [
+    ...validTbEntries.filter(e => e.harness === 'nanocode' && e.kind !== 'cost-sweep').slice(0, 6).map(e => ({
+      id: e.id,
+      label: (e.executionMode === 'sandboxless' ? 'nc(ws) ' : 'nc ') + shortModel(e.model),
+    })),
+    ...tbEntries.filter(e => isPi(e.harness) && e.tasksCovered > 0).slice(0, 5).map(e => ({
+      id: e.id,
+      label: 'Pi ' + shortModel(e.model),
+    })),
+    { id: 'harbor-tb41-codex-gpt-6-2-astra-max', label: 'Codex Astra' },
+    { id: 'harbor-tb41-codex-gpt-6-2-sol-max', label: 'Codex Sol' },
+    { id: 'harbor-tb41-claude-code-opus-5-5-max', label: 'CC Opus' },
+    { id: 'harbor-tb41-claude-code-sonnet-5-5-max', label: 'CC Sonnet' },
+    { id: 'harbor-tb41-claude-code-fable-5-2-max', label: 'CC Fable' },
+    { id: 'harbor-tb41-github-copilot-copilot-fusion-max', label: 'Fusion' },
+  ];
+  const byId = new Map(tbEntries.map(e => [e.id, e]));
+  const activeCols = cols.filter(c => byId.has(c.id));
+  const tasks = D.tb41.tasks || [];
+  const diffOnly = st.matFilter === 'diff';
+
+  const rowsHtml = [];
+  for (const t of tasks) {
+    const vals = activeCols.map(c => byId.get(c.id).perTask?.[t]?.rate ?? null);
+    const present = vals.filter(v => v !== null);
+    if (diffOnly && present.length >= 2) {
+      const mn = Math.min(...present);
+      const mx = Math.max(...present);
+      if (mx - mn < 0.15) continue;
+    }
+    const cells = vals.map(v => {
+      if (v === null) return '<td class="num mut">-</td>';
+      const cls = v >= 0.8 ? 'cell-hi' : (v <= 0.2 ? 'cell-lo' : '');
+      return '<td class="num ' + cls + '">' + Math.round(v * 100) + '%</td>';
+    }).join('');
+    rowsHtml.push('<tr><td><code>' + esc(t) + '</code></td>' + cells + '</tr>');
+  }
+
+  document.getElementById('matrixTable').innerHTML =
+    '<thead><tr><th>Task (' + rowsHtml.length + '/66)</th>' + activeCols.map(c => '<th class="num">' + esc(c.label) + '</th>').join('') + '</tr></thead><tbody>' +
+    rowsHtml.join('') +
+    '</tbody>';
+}
+
+makeSeg('segH2hM', [['score', 'Pass rate'], ['cost', '$/pass']], 'h2hM', renderH2h);
+makeSeg('segH2hS', [['lin', 'Linear'], ['log', 'Log']], 'h2hS', renderH2h);
+makeSeg('segFrScope', [['flagship', 'Flagship'], ['all', 'Top 14']], 'frScope', renderFrontier);
+makeSeg('segFrCostS', [['auto', 'Auto'], ['lin', 'Linear'], ['log', 'Log']], 'frCostS', renderFrontier);
+makeSeg('segSweepS', [['lin', 'Linear'], ['log', 'Log']], 'sweepS', renderCostSweep);
+makeSeg('segTblScope', [['flagship', 'Flagship & nanocode'], ['all', 'All ' + tbEntries.length + ' rows']], 'tblScope', renderTb41Table);
+makeSeg('segMatFilter', [['all', 'All 66 tasks'], ['diff', 'Disagreements only']], 'matFilter', renderMatrix);
+
+renderH2h();
+renderFrontier();
+renderCostSweep();
+renderSandboxless();
+renderDeepSwe();
+renderLanes();
+renderTb41Table();
+renderMatrix();
+</script>
+</body>
+</html>
+`
 }
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
       cache: { default: 'output/scoreboard/cache', type: 'string' },
+      font: { type: 'string' },
       groups: { type: 'string' },
       help: { short: 'h', type: 'boolean' },
+      'lanes-json': { type: 'string' },
       offline: { default: false, type: 'boolean' },
       out: { default: 'output/scoreboard', type: 'string' },
       'runs-json': { multiple: true, type: 'string' },
       title: {
-        default: 'nanocode 1.0 Evals: Complete TB 4.1 & DeepSWE Scoreboard',
+        default: 'nanocode 1.0 evals — Terminal-Bench 4.1 & DeepSWE',
         type: 'string',
       },
       'token-env': { multiple: true, type: 'string' },
@@ -1601,6 +1993,10 @@ async function main(): Promise<void> {
 
   const groups: Scoreboard.ArmGroup[] = values.groups
     ? (JSON.parse(await Fs.readFile(values.groups, 'utf8')) as Scoreboard.ArmGroup[])
+    : []
+
+  const lanes: LiveLane[] = values['lanes-json']
+    ? (JSON.parse(await Fs.readFile(values['lanes-json'], 'utf8')) as LiveLane[])
     : []
 
   const suiteById = new Map(groups.map((group) => [group.id, group.suite]))
@@ -1693,13 +2089,17 @@ async function main(): Promise<void> {
   ]
 
   const generatedAt = new Date().toISOString()
-  const payload = { costSweep, deepswe, generatedAt, tb41 }
+  const payload = { costSweep, deepswe, generatedAt, lanes, tb41 }
 
   await Fs.mkdir(values.out, { recursive: true })
+  if (values.font) {
+    await Fs.mkdir(Path.join(values.out, 'fonts'), { recursive: true })
+    await Fs.copyFile(values.font, Path.join(values.out, 'fonts', 'CommitMono-VF.woff2'))
+  }
   await Fs.writeFile(Path.join(values.out, 'scoreboard.json'), JSON.stringify(payload, null, 2))
   await Fs.writeFile(
     Path.join(values.out, 'index.html'),
-    renderHtml({ costSweep, deepswe, generatedAt, tb41, title: values.title }),
+    renderHtml({ costSweep, deepswe, generatedAt, lanes, tb41, title: values.title }),
   )
 
   process.stdout.write(
@@ -1717,7 +2117,9 @@ async function main(): Promise<void> {
       deepswe.taskCount +
       ' tasks, nanocode=' +
       ncEntries.length +
-      ' arms)\n',
+      ' arms, lanes=' +
+      lanes.length +
+      ')\n',
   )
 }
 
