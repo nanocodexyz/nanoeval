@@ -2,6 +2,7 @@
   "name": "nanoeval",
   "main": "worker/index.ts",
   "compatibility_date": "2026-10-16",
+  "limits": { "cpu_ms": 300000 },
   "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
   "durable_objects": {
     "bindings": [
