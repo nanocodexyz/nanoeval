@@ -19,6 +19,7 @@
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
+    "@cloudflare/containers": "0.3.7",
     "accounts": "1.0.20261122210330",
     "hyparquet": "1.32.0",
     "mppx": "0.21.1",

@@ -1,0 +1,57 @@
+// The deployed nanoeval Worker: wrangler.jsonc plus the ChatGPT relay container (worker/Deployed.ts).
+// Keep every other field equal to wrangler.jsonc; deploy with wrangler deploy -c wrangler.relay.jsonc.
+{
+  "name": "nanoeval",
+  "main": "worker/Deployed.ts",
+  "compatibility_date": "2026-10-16",
+  "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
+  "containers": [
+    {
+      "class_name": "RelayContainer",
+      "image": "./node_modules/nanocode-egress/relay.Dockerfile",
+      "instance_type": "lite",
+      "max_instances": 8,
+    },
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "CHATGPT_RELAY", "class_name": "RelayContainer" },
+      { "name": "EVALS", "class_name": "Evals" },
+      { "name": "PLANS", "class_name": "PlanVault" },
+      { "name": "POOL", "class_name": "Pool" },
+      { "name": "RUNS", "class_name": "Run" },
+      { "name": "SESSIONS", "class_name": "AgentSession" },
+      { "name": "WORKSPACES", "class_name": "WorkspaceSession" },
+    ],
+    "code_update_strategy": { "mode": "immediate" },
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["AgentSession", "Run"] },
+    { "tag": "v2", "new_sqlite_classes": ["Evals"] },
+    { "tag": "v3", "new_sqlite_classes": ["Pool"] },
+    { "tag": "v4", "new_sqlite_classes": ["PlanVault"] },
+    { "tag": "v5", "new_sqlite_classes": ["WorkspaceSession"] },
+    { "tag": "v6", "new_sqlite_classes": ["RelayContainer"] },
+  ],
+  "ai": { "binding": "AI" },
+  "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "nanoeval-blobs" }],
+  "vars": {
+    "CHATGPT_RELAY_INSTANCES": "4",
+    "EVENT_COALESCE_MS": "100",
+    "EVENT_PAGE_SIZE": "128",
+    "EVENT_STREAM_KEEPALIVE_MS": "5000",
+    "EVENT_TAIL_BYTES": "4194304",
+    "HAND_LIST_MS": "25",
+    "HOLD_MS": "50000",
+    "MODEL_AUTH": "api_key",
+    "MODEL_SOCKET_LINGER_MS": "30000",
+    "RECOVERY_BACKOFF_MS": "3600000",
+    "RECOVERY_DELAY_MS": "5000",
+    "REMOTE_MAX_FRAME_BYTES": "1048576",
+    "REMOTE_TIMEOUT_MS": "30000",
+    "RUNTIME_MEMORY_BUDGET_BYTES": "67108864",
+    "TICK_MS": "2000",
+    "WORKERS_AI_ACCOUNT_ID": "0a39052b0a32ba8c8444345fe21b7595",
+  },
+  "observability": { "enabled": true },
+}
