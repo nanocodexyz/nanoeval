@@ -1,6 +1,7 @@
 import * as Crypto from 'node:crypto'
 import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
+import { PythonWheels } from 'nanocode-ts/bash'
 import * as Toml from 'smol-toml'
 import * as Zip from '../datasets/Zip.ts'
 import * as Bytes from '../src/internal/Bytes.ts'
@@ -20,32 +21,9 @@ export type Materialized = {
 }
 
 export const providedPackages = new Set([
-  'contourpy',
-  'cycler',
-  'fonttools',
+  ...PythonWheels.defaultProvidedPackages,
   'harbor-rewardkit',
-  'kiwisolver',
-  'markupsafe',
-  'matplotlib',
-  'msgpack',
-  'numpy',
-  'packaging',
-  'pandas',
-  'pillow',
-  'pip',
   'playwright',
-  'pyparsing',
-  'pysha3',
-  'pytest',
-  'pytest-json-ctrf',
-  'python-dateutil',
-  'pyyaml',
-  'regex',
-  'setuptools',
-  'six',
-  'ujson',
-  'uv',
-  'wheel',
 ])
 
 const defaultMaxDownloadBytes = 8 * 1024 * 1024

@@ -20,6 +20,7 @@ import * as Pool from '../src/Pool.ts'
 import * as Task from '../src/Task.ts'
 import * as Verdict from '../src/Verdict.ts'
 import * as Workspace from '../src/Workspace.ts'
+import * as WorkspacePython from '../src/WorkspacePython.ts'
 
 const root = Path.resolve(import.meta.dirname, '..')
 const temporary = () => Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-workspace-'))
@@ -998,4 +999,26 @@ test('two-workspace verifier.separate isolates artifacts, honors excludes, and r
     },
   })
   assert.deepEqual(result.verdict, { reward: 1 }, result.log)
+})
+
+test('upstream nanocode-ts lxml shim bridges register_namespace and defaults OPENPYXL_LXML=False', async () => {
+  const fs = MemoryFileSystem.create()
+  const ran = await Workspace.run({
+    exec: {
+      cwd: Workspace.defaultWorkdir,
+      env: {},
+      files: WorkspacePython.files(),
+      offline: true,
+      script: [
+        'set -e',
+        'test "$(id -u)" = "0"',
+        'test "$(whoami)" = "root"',
+        "python3 -c \"import os, lxml, lxml.etree as et; assert os.environ.get('OPENPYXL_LXML') == 'False'; assert callable(et.register_namespace)\"",
+      ].join('\n'),
+      timeoutMs: 30_000,
+    },
+    fs,
+    python: {},
+  })
+  assert.equal(ran.code, 0, Workspace.log(ran))
 })

@@ -1,11 +1,18 @@
-import { Bash, type FileSystem, MemoryFileSystem, type Python } from 'nanocode-ts/bash'
+import {
+  Bash,
+  Browser,
+  type Command,
+  type FileSystem,
+  MemoryFileSystem,
+  Node,
+  type Python,
+} from 'nanocode-ts/bash'
 import type * as Eval from './Eval.ts'
 import * as Bytes from './internal/Bytes.ts'
 import * as Judge from './Judge.ts'
 import * as Tar from './Tar.ts'
 import * as Task from './Task.ts'
 import * as Verdict from './Verdict.ts'
-import * as WorkspaceNode from './WorkspaceNode.ts'
 import * as WorkspacePython from './WorkspacePython.ts'
 
 export class InvalidError extends Error {
@@ -53,6 +60,30 @@ export const testsRoot = '/tests'
 const denyFetch: typeof fetch = () =>
   Promise.reject(new Error('network access is disabled in this workspace'))
 
+const rootCommands: Record<string, Command.Handler> = {
+  id: (ctx) => {
+    const args = new Set(ctx.args)
+    if (
+      args.has('-un') ||
+      args.has('-gn') ||
+      (args.has('-u') && args.has('-n')) ||
+      (args.has('-g') && args.has('-n'))
+    ) {
+      ctx.stdout.write('root\n')
+      return Promise.resolve(0)
+    }
+    if (args.has('-u') || args.has('-g') || args.has('-ru') || args.has('-rg') || args.has('-G')) {
+      ctx.stdout.write('0\n')
+      return Promise.resolve(0)
+    }
+    ctx.stdout.write('uid=0(root) gid=0(root) groups=0(root)\n')
+    return Promise.resolve(0)
+  },
+  whoami: (ctx) => {
+    ctx.stdout.write('root\n')
+    return Promise.resolve(0)
+  },
+}
 const systemWrappers: readonly (readonly [path: string, base64: string])[] = (() => {
   const py = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec python3 "$@"\n'))
   const pip = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec pip "$@"\n'))
@@ -237,7 +268,6 @@ const nativePatterns: readonly [pattern: RegExp, label: string][] = [
   [/\b(micromamba|conda|miniforge)\b/i, 'conda environment'],
   [/\b(openjdk|temurin|javac|scala|sbt)\b/i, 'JVM toolchain'],
   [/\btesseract\b/i, 'tesseract OCR'],
-  [/\bsqlite3\b/i, 'sqlite3 CLI'],
 ]
 
 export function eligible(input: {
@@ -530,21 +560,25 @@ export async function run(input: run.Input): Promise<Ran> {
   const { exec } = input
   let targetFs: FileSystem.FileSystem = input.fs
   const activeFetch = exec.offline ? denyFetch : fetch
-  const nodeCommands = WorkspaceNode.commands({ fetch: activeFetch })
+  const commands = { ...Node.commands({ fetch: activeFetch }), ...rootCommands }
+  const python: Python.Options = {
+    ...input.python,
+    packages: [Browser.pythonPackage, ...(input.python?.packages ?? [])],
+  }
   if (exec.isolate) {
     if (exec.isolate.collect.length) {
       const collector = await Bash.create({
-        commands: nodeCommands,
+        commands,
         cwd: exec.cwd,
         fetch: activeFetch,
         fs: input.fs,
         limits: { timeoutMs: exec.timeoutMs },
-        ...(input.python ? { python: input.python } : {}),
+        python,
       })
       for (const hook of exec.isolate.collect)
         await collector.exec(hook.command, {
           cwd: exec.cwd,
-          env: exec.env,
+          env: { OPENPYXL_LXML: 'False', ...exec.env },
           timeoutMs: hook.timeoutSec * 1000,
         })
     }
@@ -552,17 +586,17 @@ export async function run(input: run.Input): Promise<Ran> {
     await mkdirp(targetFs, exec.cwd)
   }
   const shell = await Bash.create({
-    commands: nodeCommands,
+    commands,
     cwd: exec.cwd,
     fetch: activeFetch,
     fs: targetFs,
     limits: { timeoutMs: exec.timeoutMs },
-    ...(input.python ? { python: input.python } : {}),
+    python,
   })
   for (const [path, data] of exec.files) await shell.writeFile(path, Bytes.fromBase64(data))
   const ran = await shell.exec(exec.script, {
     cwd: exec.cwd,
-    env: exec.env,
+    env: { OPENPYXL_LXML: 'False', ...exec.env },
     timeoutMs: exec.timeoutMs,
   })
   return {
