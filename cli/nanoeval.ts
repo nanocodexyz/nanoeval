@@ -490,8 +490,8 @@ const usage = `nanoeval <command>
             nanocode-claude. A fetch from a shell of an open slot is not stopped: scan the
             transcripts for the listed hosts before a claim. --rerun takes it from RUN.
             With --payer plan, the Claude plan signed in on the Worker (nanoeval plans) pays
-            for the sessions of the run, its judge included, in place of the Worker's own
-            credential: its agents and its judge are claude sessions, nothing is charged per
+            for the claude agents of the run, installed claude agents and its judge included,
+            in place of the Worker's own credential: nothing is charged per
             response, and the model spend that is recorded and that --model-budget-usd
             bounds is what the sessions estimate from their tokens at list prices. The run
             is refused while no plan is signed in. Once the plan gives no credential any

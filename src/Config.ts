@@ -941,13 +941,30 @@ export function parse(value: unknown): Config {
   const unpaid =
     payer === 'plan'
       ? [
-          ...agents,
+          ...agents.flatMap((agent) => {
+            const resolved = Installed.is(agent.provider)
+              ? Installed.provider(agent.provider, agent.api)
+              : agent.provider
+            return [
+              {
+                id: agent.id,
+                provider:
+                  resolved === 'claude' || resolved === 'oracle' ? resolved : agent.provider,
+              },
+              ...(agent.fixProvider
+                ? [{ id: agent.id + ' fix', provider: agent.fixProvider }]
+                : []),
+              ...(agent.verifierProvider
+                ? [{ id: agent.id + ' verifier', provider: agent.verifierProvider }]
+                : []),
+            ]
+          }),
           ...(judge ? [{ id: 'the judge', provider: judge.provider as string }] : []),
         ].find((agent) => agent.provider !== 'claude' && agent.provider !== 'oracle')
       : undefined
   if (unpaid)
     fail(
-      'payer plan pays for claude sessions with the Claude plan signed in on the Worker, and ' +
+      'payer plan pays for claude agents with the Claude plan signed in on the Worker, and ' +
         unpaid.id +
         ' is ' +
         unpaid.provider,

@@ -105,7 +105,8 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
   const model = chat && named(chat)
   if (chat && model?.startsWith('@cf/'))
     return bound(env, { at, body: chat, hooks: input.hooks, model, request })
-  const planVault = provider === 'claude' && (await Plans.defaultClaudePlan(env))
+  const planVault =
+    provider === 'claude' && (Boolean(input.plan) || (await Plans.defaultClaudePlan(env)))
   const held = credential(env, provider)
   if (!planVault && !held) {
     await input.hooks.settle({ at, ms: 0, status: 401 })
@@ -120,13 +121,19 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
       ? Proxy.planBody({ body: raw, path: input.path, provider })
       : raw
   if (planVault) {
+    if (!env.PLANS || !env.PLAN_SECRET) {
+      const message = 'the deployment has no Claude plan vault configured'
+      await input.hooks.settle({ at, ms: Date.now() - at, refusal: 'plan', status: 401 })
+      await input.hooks.refused?.({ kind: 'plan', text: message, tries: 0 })
+      return refuse(request, { message, status: 401 })
+    }
     const params = new URLSearchParams(input.search)
     if (!params.has('beta')) params.set('beta', 'true')
     const endpoint = 'https://api.anthropic.com/' + input.path + '?' + params.toString()
     const headers: [string, string][] = []
     request.headers.forEach((value, name) => headers.push([name, value]))
     try {
-      return await Plans.send(Plans.vaultAccount(env.PLANS!), {
+      return await Plans.send(Plans.vaultAccount(env.PLANS), {
         endpoint,
         headers,
         relay: (to) =>
@@ -206,6 +213,7 @@ export declare namespace forward {
   type Input = {
     hooks: Meter.Hooks
     path: string
+    plan?: boolean
     provider: Proxy.Provider
     request: Request
     search: string

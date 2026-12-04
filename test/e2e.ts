@@ -2404,9 +2404,9 @@ async function main(): Promise<void> {
       await assert.rejects(
         api.create({
           ...config,
-          agents: [{ id: 'cli', model: 'claude-sonnet-wrong', provider: 'claude-code' }],
+          agents: [{ id: 'cli', model: 'gpt-6-luna', provider: 'codex-cli' }],
         }),
-        /payer plan pays for claude sessions .*, and cli is claude-code/,
+        /payer plan pays for claude agents .*, and cli is codex-cli/,
       )
       const asked = await cli(['plans', 'sign-in', 'claude'])
       const page = /^open (https:\/\/claude\.com\/\S+)$/m.exec(asked.text)?.[1]
