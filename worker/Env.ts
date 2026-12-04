@@ -16,6 +16,7 @@ export type Env = App.Env & {
   CHATGPT_RELAY?: Relay.Namespace
   CHATGPT_RELAY_INSTANCES?: string
   CHATGPT_RELAY_SECRET?: string
+  CHATGPT_RELAY_TIMEOUT_MS?: string
   CHATGPT_RELAY_URL?: string
   CLAUDE_PLAN_URL?: string
   CLAUDE_CODE_OAUTH_TOKEN?: string

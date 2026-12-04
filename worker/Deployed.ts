@@ -1,8 +1,16 @@
-/**
- * The Worker with nanocode-ts's `RelayContainer` bound as `CHATGPT_RELAY`, the entry of
- * wrangler.relay.jsonc: a deployment that pays codex plan requests through its own relay (see
- * worker/Relay.ts). wrangler.jsonc, which local and end-to-end Workers use, builds no container.
- */
+import { RelayContainer as BaseRelayContainer } from 'nanocode-ts/plans/cloudflare/container'
+import * as Relay from './Relay.ts'
+
 export * from './index.ts'
 export { default } from './index.ts'
-export { RelayContainer } from 'nanocode-ts/plans/cloudflare/container'
+
+export class RelayContainer extends BaseRelayContainer {
+  private readonly guarded = Relay.guardian({
+    destroy: () => this.destroy(),
+    waitUntil: (promise) => this.ctx.waitUntil(promise),
+  })
+
+  override fetch(request: Request): Promise<Response> {
+    return this.guarded(request, (forwarded) => super.fetch(forwarded))
+  }
+}
