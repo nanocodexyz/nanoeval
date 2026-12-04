@@ -136,8 +136,7 @@ export async function events(
       }),
       'reading events',
     )
-    if (!page.telemetry) throw new RequestError('reading events answered without their telemetry')
-    all.push(...Telemetry.merge(page.events, page.telemetry))
+    all.push(...(page.telemetry ? Telemetry.merge(page.events, page.telemetry) : page.events))
     if (!page.has_more || page.next_cursor <= after) return all
     after = page.next_cursor
   }

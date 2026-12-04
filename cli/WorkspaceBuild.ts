@@ -609,6 +609,10 @@ function isSkippedInBuild(segment: string): boolean {
     const targets = args.filter((arg) => !arg.startsWith('-'))
     if (targets.length > 0 && targets.every(isCacheCleanupPath)) return true
   }
+  if (cmd === 'cp' || cmd === 'mv' || cmd === 'ln') {
+    const operands = args.filter((arg) => !arg.startsWith('-'))
+    if (operands.length >= 2 && operands.every((arg) => /(?:^|\/)uvx?$/.test(arg))) return true
+  }
   return false
 }
 

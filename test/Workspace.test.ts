@@ -1241,6 +1241,7 @@ test('separate verifier unpacks tests before overlaying agent artifacts and pres
           'set -e',
           'python3 -c \'import sys; sys.path.insert(0, "/app"); import module; assert module.VALUE == "patched", module.VALUE\'',
           'python3 -c \'import os; assert (os.stat("/opt/secret.txt").st_mode & 0o777) == 0o600\'',
+          '/usr/sbin/runuser -u nobody -- python3 -c \'import os; assert not os.access("/opt/secret.txt", os.R_OK)\'',
           'echo 1 > /logs/verifier/reward.txt',
         ].join('\n'),
       ),

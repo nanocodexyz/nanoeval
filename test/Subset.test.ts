@@ -131,7 +131,7 @@ test('terminal-bench-4.1 sandboxless subsets are sorted and canary is a subset o
   for (const evalName of ['terminal-bench-4.1', 'terminal-bench-4.1-workspace']) {
     const full = new Set(Subset.named(subsets, { eval: evalName, file, names: ['sandboxless'] }))
     const canary = Subset.named(subsets, { eval: evalName, file, names: ['sandboxless-canary'] })
-    assert.equal(full.size, 8)
+    assert.equal(full.size, 20)
     assert.equal(canary.length, 3)
     assert.deepEqual(
       canary.filter((task) => !full.has(task)),
