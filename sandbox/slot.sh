@@ -195,7 +195,7 @@ endpoint() {
 cmd_probe() {
   local cpus memory kvm=false microvm=false userns=false bwrap=false ca_bundle=false slot_env=false slot_forward=false cgroup=false ns=false
   cpus=$(getconf _NPROCESSORS_ONLN)
-  memory=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
+  if [ -r /proc/meminfo ]; then memory=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo); else memory=$(( $(sysctl -n hw.memsize) / 1024 / 1024 )); fi
   if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then kvm=true; fi
   if [ "$kvm" = true ] && [ -x "$krun/nanoeval-krun" ] && "$krun/nanoeval-krun" check >/dev/null 2>&1; then microvm=true; fi
   if has unshare && unshare -U true >/dev/null 2>&1; then userns=true; fi

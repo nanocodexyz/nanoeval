@@ -10,12 +10,14 @@
   "scripts": {
     "check": "vp check --fix",
     "check:types": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
+    "deploy:prod": "bash scripts/deploy-prod.sh",
     "dev": "wrangler dev",
     "dry-run": "wrangler deploy --dry-run --outdir output/deploy && npm run python-assets && wrangler deploy --dry-run -c wrangler.python.jsonc --outdir output/deploy-python",
     "e2e": "node test/e2e.ts",
     "e2e:workspace": "node test/workspace.ts",
-    "python-assets": "mkdir -p output/python && cp node_modules/nanocode-ts/dist/python.data output/python/python.data",
     "lint": "vp check",
+    "python-assets": "mkdir -p output/python && cp node_modules/nanocode-ts/dist/python.data output/python/python.data",
+    "smoke:worker": "node test/worker-smoke.ts",
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
