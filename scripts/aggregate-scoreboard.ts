@@ -1434,21 +1434,25 @@ async function main(): Promise<void> {
     ? (JSON.parse(await Fs.readFile(values.groups, 'utf8')) as Scoreboard.ArmGroup[])
     : []
 
+  const suiteById = new Map(groups.map((group) => [group.id, group.suite]))
   const ncEntries = groups
     .map((group) => Scoreboard.mergeNanoevalGroup(group, runs))
     .filter((entry) => entry.totalRows > 0)
 
   const tb41Entries: Scoreboard.ScoreEntry[] = [
     ...tb41CacheToEntries(tb41Cache),
-    ...ncEntries.filter((entry) => entry.kind !== 'cost-sweep'),
+    ...ncEntries.filter(
+      (entry) => entry.kind !== 'cost-sweep' && suiteById.get(entry.id) !== 'deep-swe',
+    ),
   ]
   const deepSweEntries: Scoreboard.ScoreEntry[] = [
     ...deepSweCacheToEntries(deepSweCache),
-    ...ncEntries.filter((entry) => entry.id.includes('deepswe')),
+    ...ncEntries.filter((entry) => suiteById.get(entry.id) === 'deep-swe'),
   ]
 
   const comparisons: { armId: string; baselineId: string }[] = []
   for (const arm of ncEntries) {
+    if (suiteById.get(arm.id) === 'deep-swe') continue
     const lower = arm.model.toLowerCase()
     if (lower.includes('astra'))
       comparisons.push({ armId: arm.id, baselineId: 'harbor-tb41-codex-gpt-6-2-astra-max' })
@@ -1483,7 +1487,11 @@ async function main(): Promise<void> {
 
   const codexSol = tb41.entries.find((e) => e.id === 'harbor-tb41-codex-gpt-6-2-sol-max')
   const costSweep = [
-    ...ncEntries.filter((e) => e.kind === 'cost-sweep' || e.id.startsWith('nc-sol-')),
+    ...ncEntries.filter(
+      (e) =>
+        e.kind === 'cost-sweep' ||
+        (suiteById.get(e.id) !== 'deep-swe' && e.id.startsWith('nc-sol-') && e.tasksCovered >= 20),
+    ),
     ...(codexSol ? [codexSol] : []),
   ]
 
