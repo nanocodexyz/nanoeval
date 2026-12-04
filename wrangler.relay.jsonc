@@ -38,7 +38,7 @@
   "services": [{ "binding": "PYTHON", "service": "nanoeval-python" }],
   "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "nanoeval-blobs" }],
   "vars": {
-    "CHATGPT_RELAY_INSTANCES": "4",
+    "CHATGPT_RELAY_INSTANCES": "8",
     "EVENT_COALESCE_MS": "100",
     "EVENT_PAGE_SIZE": "128",
     "EVENT_STREAM_KEEPALIVE_MS": "5000",

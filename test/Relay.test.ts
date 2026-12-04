@@ -113,3 +113,42 @@ test('a bound relay without PLAN_SECRET is refused as a provider not reached, no
   assert.match(sent.text, /PLAN_SECRET/)
   assert.equal(seen.length, 0)
 })
+
+test('fails over to another relay instance when the hashed container throws or returns 500', async () => {
+  const seen: { body: string; name: string }[] = []
+  const dead = new Set(['relay-0', 'relay-2'])
+  const relay: Relay.Namespace = {
+    idFromName: (id) => id,
+    get: (id) => ({
+      fetch: async (request) => {
+        const container = String(id)
+        const body = await request.text()
+        seen.push({ body, name: container })
+        if (container === 'relay-2')
+          throw new Error('Container is taking too long to accept the connection.')
+        if (dead.has(container))
+          return new Response('Container port connection closed unexpectedly.', { status: 500 })
+        return Response.json({ ok: container })
+      },
+    }),
+  }
+  const env = { ...login, CHATGPT_RELAY: relay, CHATGPT_RELAY_INSTANCES: '4' }
+  const firstDeadKey = Array.from({ length: 100 }, (_, i) => 'session-' + i).find(
+    (k) => Relay.name(env, k) === 'relay-2',
+  )!
+  const fn = Relay.fetcher(env, firstDeadKey)!
+  const response = await fn(
+    new Request('https://run.example/backend-api/codex/responses', {
+      body: '{"input":"hello"}',
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+    }),
+  )
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { ok: 'relay-3' })
+  assert.deepEqual(
+    seen.map((entry) => entry.name),
+    ['relay-2', 'relay-3'],
+  )
+  assert.equal(seen[1]!.body, '{"input":"hello"}')
+})

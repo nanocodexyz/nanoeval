@@ -1,11 +1,5 @@
 import * as Proxy from '../src/Proxy.ts'
 
-/**
- * A deployment's own ChatGPT relay: the `RelayContainer` of nanocode-ts bound as `CHATGPT_RELAY`, so a Worker pays
- * codex sessions with a ChatGPT plan without a relay at a public URL. chatgpt.com refuses requests from the Workers
- * runtime; the container's are not. `CHATGPT_RELAY_INSTANCES` spreads requests over that many containers, named
- * `relay-0` and on, and `CHATGPT_RELAY_URL` still wins when both are set.
- */
 export type Variables = {
   CHATGPT_RELAY?: Namespace
   CHATGPT_RELAY_INSTANCES?: string
@@ -18,24 +12,19 @@ export type Namespace = {
   idFromName(name: string): unknown
 }
 
-/** Origin of the requests a relayed credential sends; the container stub routes them, whatever the host. */
 export const origin = 'http://relay.internal'
 
-/** Most containers one deployment spreads over, so a typo cannot ask for thousands. */
 export const most = 64
 
-/** Returns whether codex plan requests of `env` go through its bound relay container. */
 export function bound(env: Variables): boolean {
   return !env.CHATGPT_RELAY_URL && env.CHATGPT_RELAY !== undefined
 }
 
-/** Returns how many relay containers `env` spreads over. */
 export function instances(env: Variables): number {
   const count = Number(env.CHATGPT_RELAY_INSTANCES ?? 1)
   return Number.isInteger(count) && count > 0 ? Math.min(count, most) : 1
 }
 
-/** Returns the container name of `key`, the same for every request of one key. */
 export function name(env: Variables, key: string): string {
   let hash = 0x811c9dc5
   for (let index = 0; index < key.length; index++)
@@ -43,10 +32,15 @@ export function name(env: Variables, key: string): string {
   return 'relay-' + (hash % instances(env))
 }
 
-/**
- * Returns the fetch of `env`'s relay container for `key`, which sends a request's path and query to it with the
- * secret the container derives from `PLAN_SECRET`, or `undefined` when `env` binds no relay.
- */
+export function candidates(env: Variables, key: string): string[] {
+  const count = instances(env)
+  let hash = 0x811c9dc5
+  for (let index = 0; index < key.length; index++)
+    hash = Math.imul(hash ^ key.charCodeAt(index), 0x01000193) >>> 0
+  const start = hash % count
+  return Array.from({ length: count }, (_, offset) => 'relay-' + ((start + offset) % count))
+}
+
 export function fetcher(
   env: Variables,
   key: string,
@@ -56,16 +50,42 @@ export function fetcher(
   return async (request) => {
     if (!env.PLAN_SECRET) throw new Error('set PLAN_SECRET for the ChatGPT relay container')
     const source = new URL(request.url)
-    const forwarded = new Request(new URL(source.pathname + source.search, origin), request)
-    forwarded.headers.set(Proxy.relaySecretHeader, await secret(env.PLAN_SECRET))
-    return namespace.get(namespace.idFromName(name(env, key)) as never).fetch(forwarded)
+    const target = new URL(source.pathname + source.search, origin)
+    const header = await secret(env.PLAN_SECRET)
+    const names = candidates(env, key)
+    if (names.length === 1) {
+      const forwarded = new Request(target, request)
+      forwarded.headers.set(Proxy.relaySecretHeader, header)
+      return namespace.get(namespace.idFromName(names[0]!) as never).fetch(forwarded)
+    }
+    const websocket = request.headers.get('upgrade')?.toLowerCase() === 'websocket'
+    const body = !websocket && request.body ? await request.arrayBuffer() : undefined
+    let lastError: unknown
+    let lastResponse: Response | undefined
+    for (const candidate of names) {
+      const headers = new Headers(request.headers)
+      headers.set(Proxy.relaySecretHeader, header)
+      const forwarded = new Request(target, {
+        ...(body === undefined ? {} : { body: body.slice(0) }),
+        headers,
+        method: request.method,
+        signal: request.signal,
+      })
+      try {
+        const response = await namespace
+          .get(namespace.idFromName(candidate) as never)
+          .fetch(forwarded)
+        if (response.status < 500) return response
+        lastResponse = response
+      } catch (error) {
+        lastError = error
+      }
+    }
+    if (lastResponse) return lastResponse
+    throw lastError
   }
 }
 
-/**
- * Returns the relay secret derived from `planSecret` with HKDF-SHA-256, as `secret` of
- * `nanocode-ts/plans/cloudflare/container` derives it for the container.
- */
 export async function secret(planSecret: string): Promise<string> {
   if (planSecret.length < 32) throw new Error('PLAN_SECRET needs at least 32 characters')
   const encoder = new TextEncoder()
