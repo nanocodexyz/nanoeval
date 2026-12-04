@@ -113,7 +113,7 @@ export const files = {
 export function script(input: script.Input): string {
   const quote = Sandbox.quote
   const runtime = input.node ?? node
-  const blob = input.url.replace(/\/+$/, '') + '/v1/runs/' + input.run + '/runner/blobs/'
+  const blob = input.url.replace(/\/+$/, '') + '/runner/runs/' + input.run + '/blobs/'
   return [
     'set -eu',
     'if [ "$(id -u)" != 0 ] && [ -z "${NANOEVAL_BOOTSTRAP_ROOT-}" ]; then',

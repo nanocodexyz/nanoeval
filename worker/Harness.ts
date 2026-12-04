@@ -4,7 +4,7 @@ import * as Telemetry from '../src/Telemetry.ts'
 import * as Turn from '../src/Turn.ts'
 import * as Workspace from '../src/Workspace.ts'
 import { account, type Env } from './Env.ts'
-import { nanocode, workspaces } from './Sessions.ts'
+import { internalRequest, nanocode, workspaces } from './Sessions.ts'
 
 export class LostError extends Error {
   override name = 'Harness.LostError'
@@ -37,13 +37,7 @@ function app(env: Env) {
 }
 
 async function call(env: Env, path: string, init: RequestInit = {}): Promise<Response> {
-  return app(env).fetch(
-    new Request('https://nanoeval.internal' + path, {
-      ...init,
-      headers: { ...init.headers, authorization: 'Bearer ' + env.ACCESS_TOKEN },
-    }),
-    env,
-  )
+  return app(env).fetch(internalRequest(new Request('https://nanoeval.internal' + path, init)), env)
 }
 
 async function json<T>(response: Response, action: string): Promise<T> {

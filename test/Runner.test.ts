@@ -29,7 +29,7 @@ test('a runner whose slot frees while the run holds its claim ends that claim an
         response.writeHead(status, { 'content-type': 'application/json' })
         response.end(JSON.stringify(body))
       }
-      const path = request.url!.slice('/v1/runs/run/runner'.length)
+      const path = request.url!.slice('/runner/runs/run'.length)
       if (path.startsWith('/blobs/')) return answer(404, {})
       if (path.startsWith('/rows/')) {
         await holding

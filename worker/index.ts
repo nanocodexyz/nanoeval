@@ -7,7 +7,7 @@ import * as Evals from './Evals.ts'
 import * as Model from './Model.ts'
 import * as PoolObject from './Pool.ts'
 import { Run } from './Run.ts'
-import { AgentSession, authorized, nanocode, WorkspaceSession } from './Sessions.ts'
+import { AgentSession, nanocode, WorkspaceSession } from './Sessions.ts'
 import * as Storage from './Storage.ts'
 import * as Vault from './Vault.ts'
 
@@ -25,12 +25,22 @@ export default {
     if (url.pathname === '/health') return json({ ok: true })
     if (url.pathname.startsWith('/sessions/')) return nanocode.fetch(request, env)
 
-    const [, v1, resource, ...path] = url.pathname.split('/')
+    let [, v1, resource, ...path] = url.pathname.split('/')
+    if (v1 === 'runner' && resource === 'runs' && path[0]) {
+      v1 = 'v1'
+      path = [path[0], 'runner', ...path.slice(1)]
+    } else if (
+      v1 === 'runner' &&
+      resource === 'pool' &&
+      path[0] === 'members' &&
+      path.length === 3
+    ) {
+      v1 = 'v1'
+    } else if (v1 === 'model' && resource === 'runs' && path[0]) {
+      v1 = 'v1'
+      path = [path[0], 'model', ...path.slice(1)]
+    }
     if (v1 !== 'v1' || !resource) return json({ error: 'route not found' }, 404)
-    const runner =
-      (resource === 'runs' && (path[1] === 'runner' || path[1] === 'model')) ||
-      (resource === 'pool' && path[0] === 'members' && path.length === 3)
-    if (!runner && !(await authorized(request, env))) return json({ error: 'unauthorized' }, 401)
     if (resource === 'version')
       return json({
         commit: env.COMMIT || null,

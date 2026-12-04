@@ -5,7 +5,7 @@ import * as HarborHub from '../datasets/HarborHub.ts'
 import * as Scoreboard from '../src/Scoreboard.ts'
 
 export const usage = `aggregate-scoreboard [--cache DIR] [--out DIR] [--runs-json FILE]...
-  [--groups FILE] [--worker URL] [--token-env VAR] [--offline] [--title TEXT]
+  [--groups FILE] [--worker URL] [--offline] [--title TEXT]
 
 Fetch Harbor v4.1.0 Terminal-Bench 4.1 (66 tasks) and DeepSWE v1.1 (113 tasks)
 competitor baselines directly from Harbor Hub, merge nanoeval runs and reruns,
@@ -593,12 +593,9 @@ async function loadRunsFromJson(filePath: string): Promise<Scoreboard.RunSnapsho
   return []
 }
 
-async function loadRunsFromWorker(options: {
-  token: string
-  url: string
-}): Promise<Scoreboard.RunSnapshot[]> {
+async function loadRunsFromWorker(options: { url: string }): Promise<Scoreboard.RunSnapshot[]> {
   const base = options.url.replace(/\/+$/, '')
-  const headers = { authorization: 'Bearer ' + options.token }
+  const headers: Record<string, string> = {}
   const listed = await fetchJson<{ runs?: { id: string }[] } | { id: string }[]>(
     base + '/v1/runs',
     headers,
@@ -1569,7 +1566,6 @@ async function main(): Promise<void> {
         default: 'nanocode 1.0 Evals: Complete TB 4.1 & DeepSWE Scoreboard',
         type: 'string',
       },
-      'token-env': { multiple: true, type: 'string' },
       worker: { multiple: true, type: 'string' },
     },
     strict: true,
@@ -1591,12 +1587,8 @@ async function main(): Promise<void> {
   }
 
   const workers = values.worker ?? []
-  const tokenEnvs = values['token-env'] ?? []
-  for (let i = 0; i < workers.length; i++) {
-    const tokenVar = tokenEnvs[i] ?? 'NANOEVAL_TOKEN'
-    const token = process.env[tokenVar]
-    if (!token) throw new UsageError('missing token in env ' + tokenVar + ' for ' + workers[i])
-    runs.push(...(await loadRunsFromWorker({ token, url: workers[i]! })))
+  for (const url of workers) {
+    runs.push(...(await loadRunsFromWorker({ url })))
   }
 
   const groups: Scoreboard.ArmGroup[] = values.groups

@@ -398,7 +398,7 @@ export function checks(facts: Facts, wanted: Backend = backend(facts)): Check[] 
     })
   else if (worker?.kind === 'unreached')
     found.push({
-      fix: 'node cli/nanoeval.ts worker --token "$NANOEVAL_TOKEN" --sandbox-url http://127.0.0.1:8788 --sandbox-token "$SANDBOX_TOKEN", beside node cli/nanoeval.ts sandboxd --token "$SANDBOX_TOKEN"',
+      fix: 'node cli/nanoeval.ts worker --sandbox-url http://127.0.0.1:8788 --sandbox-token "$SANDBOX_TOKEN", beside node cli/nanoeval.ts sandboxd --token "$SANDBOX_TOKEN"',
       level: 'miss',
       text: 'no Worker answers at ' + facts.workerUrl + ': ' + worker.said,
     })
@@ -598,7 +598,6 @@ async function login(kind: Login.Kind, file: string | undefined): Promise<string
 export async function gather(input: {
   env: Record<string, string | undefined>
   root: string
-  token: string | undefined
   url: string | undefined
 }): Promise<Facts> {
   const { env } = input
@@ -636,11 +635,10 @@ export async function gather(input: {
       if (!response.ok) throw new Error('its release answered ' + response.status)
       return {}
     }),
-    input.url && input.token
+    input.url
       ? reach(async (signal) => {
           const ask = async (path: string) => {
             const response = await fetch(input.url!.replace(/\/+$/, '') + path, {
-              headers: { authorization: 'Bearer ' + input.token },
               signal,
             })
             if (response.status === 404) return undefined

@@ -595,7 +595,6 @@ test('a served lab answers reads from the Worker of the evaluation that runs, an
   await served.close()
   await new Promise<void>((resolve) => worker.close(() => resolve()))
   assert.deepEqual(lines, [])
-  assert.equal(Fs.readFileSync(Path.join(lab, 'token'), 'utf8').trim().length, 64)
 })
 
 test('a served lab that cannot read what an evaluation wrote stops the Worker it was starting and gives up its lock', async () => {

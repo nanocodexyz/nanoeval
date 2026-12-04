@@ -311,10 +311,9 @@ async function revision(env: Record<string, string>): Promise<void> {
   const server = run(['--serve'])
   const served = await until(
     'the served lab to say where it is',
-    () => /NANOEVAL_URL=(http:\/\/127\.0\.0\.1:\d+) /.exec(server.output().stdout)?.[1],
+    () => /NANOEVAL_URL=(http:\/\/127\.0\.0\.1:\d+)/.exec(server.output().stdout)?.[1],
   )
-  const token = Fs.readFileSync(Path.join(lab, 'token'), 'utf8').trim()
-  const api = client({ token, url: served })
+  const api = client({ url: served })
   const read = <T>(what: string, ask: () => Promise<T>) =>
     until(what, () =>
       ask().catch((error: Error) => {
@@ -358,7 +357,6 @@ async function revision(env: Record<string, string>): Promise<void> {
   assert.equal(seen['state'], 'running')
   assert.ok(seen['counts'].active > 0)
   const refused = await fetch(served + '/v1/runs/' + running.id + '/cancel', {
-    headers: { authorization: 'Bearer ' + token },
     method: 'POST',
   })
   assert.equal(refused.status, 405)
@@ -682,10 +680,7 @@ async function revision(env: Record<string, string>): Promise<void> {
   assert.ok(listed.runs.every((each) => each.state === 'finished'))
   const compared = passed(
     'compare through the served lab',
-    await start(
-      ['compare', '--url', served, '--token', token, '--baseline', ranA.id, ranQuick.id],
-      env,
-    ).done,
+    await start(['compare', '--url', served, '--baseline', ranA.id, ranQuick.id], env).done,
   )
   assert.match(compared.stdout, /^verdict: no change beyond noise/m)
   assert.match(

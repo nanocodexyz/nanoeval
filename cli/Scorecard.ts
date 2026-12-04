@@ -128,9 +128,7 @@ export async function site(input: site.Input): Promise<{ index: string; site: Si
         }
         if (!input.fetch)
           throw new Error(
-            '--url and --token are required: the manifest names the run ' +
-              source.name +
-              ' of a Worker',
+            '--url is required: the manifest names the run ' + source.name + ' of a Worker',
           )
         const run = await input.fetch(source.name)
         const file = Buffer.from(JSON.stringify(run) + '\n')

@@ -4432,7 +4432,7 @@ export class Run extends DurableObject<Env> {
     const meta = this.meta()!
     return {
       token: await this.modelToken(row),
-      url: this.address(row.runner) + '/v1/runs/' + meta.id + '/model/' + row.id,
+      url: this.address(row.runner) + '/model/runs/' + meta.id + '/' + row.id,
     }
   }
 

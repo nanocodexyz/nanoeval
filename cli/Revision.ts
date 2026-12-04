@@ -108,7 +108,6 @@ export type Lab = {
   progress: Progress
   record(entry: Record<string, unknown>): Promise<void>
   runner(run: string, env: Record<string, string>): Promise<Runner>
-  token: string
   url: string
 }
 
@@ -960,13 +959,6 @@ async function note(file: string, value: unknown): Promise<void> {
   await Fs.rename(partial, file)
 }
 
-async function secret(lab: string): Promise<string> {
-  const file = Path.join(lab, 'token')
-  if (!(await exists(file)))
-    await Fs.writeFile(file, Crypto.randomBytes(32).toString('hex') + '\n', { mode: 0o600 })
-  return (await Fs.readFile(file, 'utf8')).trim()
-}
-
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0)
@@ -996,7 +988,6 @@ async function worker(options: {
   pollMs: number
   state: ChildProcess
   stopSec: number
-  token: string
   unwanted?(): Promise<boolean>
 }): Promise<{ log: string; stop(): Promise<void>; url: string } | undefined> {
   const { builds, lab } = options
@@ -1024,7 +1015,6 @@ async function worker(options: {
         ...process.env,
         NANOEVAL_NANOCODE_TS: builds.package?.path ?? '',
         NANOEVAL_NANOCODE_TS_REVISION: builds.package?.label ?? '',
-        NANOEVAL_TOKEN: options.token,
         NANOEVAL_URL: url,
       },
       stdio: ['ignore', output.fd, output.fd],
@@ -1067,7 +1057,6 @@ async function worker(options: {
 export async function open(options: open.Options): Promise<Lab> {
   const { builds, lab, progress } = options
   const log = progress.line
-  const token = await secret(lab)
   const logs = Path.join(lab, 'logs')
   const wanted = Path.join(lab, 'worker.wanted')
   await note(wanted, { pid: process.pid })
@@ -1080,7 +1069,6 @@ export async function open(options: open.Options): Promise<Lab> {
     pollMs: options.pollMs,
     state: (await flock(Path.join(lab, 'worker.lock'), true))!,
     stopSec: options.stopSec,
-    token,
   }).catch(async (error: unknown) => {
     await Fs.rm(wanted, { force: true })
     throw error
@@ -1128,7 +1116,6 @@ export async function open(options: open.Options): Promise<Lab> {
             ...env,
             NANOEVAL_NANOCODE: builds.hand?.path ?? '',
             NANOEVAL_NANOCODE_REVISION: builds.hand?.label ?? '',
-            NANOEVAL_TOKEN: token,
           },
           stdio: ['ignore', out.fd, out.fd],
         },
@@ -1141,7 +1128,6 @@ export async function open(options: open.Options): Promise<Lab> {
         log: runnerLog,
       }
     },
-    token,
     url,
   }
 }
@@ -1149,7 +1135,6 @@ export async function open(options: open.Options): Promise<Lab> {
 export async function serve(options: serve.Options): Promise<Served> {
   const { lab, log } = options
   await Fs.mkdir(lab, { recursive: true })
-  const token = await secret(lab)
   let closed = false
   let own: { stop(): Promise<void>; url: string } | undefined
   const wanted = async () => (await noted(Path.join(lab, 'worker.wanted'))) !== undefined
@@ -1175,7 +1160,6 @@ export async function serve(options: serve.Options): Promise<Served> {
           pollMs: options.pollMs,
           state,
           stopSec: options.stopSec,
-          token,
           unwanted: async () => closed || (await wanted()),
         })
     } finally {

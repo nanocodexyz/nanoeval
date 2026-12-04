@@ -63,7 +63,7 @@ const usage = `nanoeval <command>
   help      [COMMAND]
             Print the usage of one command, or of every command. COMMAND --help prints the
             same.
-  doctor    [--backend krun|ns|dir] [--url URL --token T]
+  doctor    [--backend krun|ns|dir] [--url URL]
             Check this machine for what a run needs, and print under each thing it lacks the
             one command that gives it: Node and the pinned packages, the pinned hand, for
             krun slots /dev/kvm, libkrunfw, mke2fs, passt and the launcher, for ns slots
@@ -90,7 +90,7 @@ const usage = `nanoeval <command>
             does. --store names the
             directory blob store its runners read, and --cache where they keep verified blobs
             and unpacked environment disks.
-  worker    --token T [--host 127.0.0.1] [--port 8787] [--state output/worker] [--tick-ms 500]
+  worker    [--host 127.0.0.1] [--port 8787] [--state output/worker] [--tick-ms 500]
             [--sandbox-url URL --sandbox-token T] [--claude-login FILE] [--codex-login FILE]
             [--public-url URL] [--nanocode-ts DIR] [--e2b-wallet [--wallet FILE] [--chain C]]
             Run the Worker under local workerd. Model API keys and base URLs are taken from
@@ -148,7 +148,7 @@ const usage = `nanoeval <command>
             the name in NANOEVAL_SECRET_NAME and the value on standard input, such as
             'wrangler secret put "$NANOEVAL_SECRET_NAME"'. --pushed keeps a SHA-256 of each
             value pushed (~/.config/nanoeval/plan-pushed.json).
-  plans     --url URL --token T [sign-in claude | complete [--code CODE] | sign-out claude]
+  plans     --url URL [sign-in claude | complete [--code CODE] | sign-out claude]
             Print whether a Claude plan is signed in on the Worker, or change that. sign-in
             prints the page of Claude to open. The code that page shows once you approve
             goes to complete, as --code or on standard input; on a terminal sign-in asks
@@ -169,7 +169,7 @@ const usage = `nanoeval <command>
             check their levers by the rules of run, and print --agent ID=HARNESS:MODEL:...
             for each runnable one. An overlay with pending keys is not runnable: it is
             listed on standard error with them.
-  import    --url URL --token T (DATASET | --task DIR...) [--eval NAME] [--only ID]... [--limit N]
+  import    --url URL (DATASET | --task DIR...) [--eval NAME] [--only ID]... [--limit N]
             [--backend krun|ns|dir|workspace|hybrid] [--store DIR|r2] [--cache DIR] [--layers DIR]
             [--sources DIR]
             [--report FILE] [--keep-going] [--pull-wait SEC] [--jobs N] [--closed]
@@ -204,12 +204,12 @@ const usage = `nanoeval <command>
             and the agent gets no network. A task that cannot be closed fails the import.
   import    DATASET --out DIR [--only ID]... [--limit N] [--sources DIR]
             Write the dataset's tasks as Harbor task directories instead, with dataset.json.
-  evals     --url URL --token T
+  evals     --url URL
             List the imported evals, each with its latest version and its count of tasks.
-  eval      --url URL --token T NAME[@DIGEST] [--subsets FILE]
+  eval      --url URL NAME[@DIGEST] [--subsets FILE]
             List the versions and the tasks of one eval, with the subsets that
             subsets.json names for it.
-  run       --url URL --token T (--eval NAME[@DIGEST] [--only TASK]... [--only-file FILE]...
+  run       --url URL (--eval NAME[@DIGEST] [--only TASK]... [--only-file FILE]...
             [--subset NAME]... [--subsets FILE] [--limit N] | --task DIR...
             | --rerun RUN [--failed] [--errored] [--only TASK]... [--agent ID]...)
             [--baseline RUN|latest]... [--with-reruns] [--unlike]
@@ -538,7 +538,7 @@ const usage = `nanoeval <command>
             from --warm-budget-usd while it is idle and terminates it when the idle time or
             what is paid ends. Any run takes a sandbox that is kept, with or without the
             option.
-  runner    --url URL (--token T | --token-file FILE) (--run RUN | --standing
+  runner    --url URL (--run RUN | --standing
             --backend krun|ns|dir [--location HINT]) [--home DIR] [--ends-in-sec N]
             [--backend krun|ns] [--slots N] [--memory-mb N] [--memory-overcommit]
             [--cpus-per-thread N] [--slots-only]
@@ -582,12 +582,12 @@ const usage = `nanoeval <command>
             once: their rows share its slots and its memory, and a run that is created
             while every slot is busy waits for the next free one. It enrols again when the
             pool closes it, and leaves the pool when it is stopped.
-  pool      --url URL --token T [--close] [--location HINT]
+  pool      --url URL [--close] [--location HINT]
             List the runners and sandboxes the deployment keeps between runs, and what it
             paid for them while no run had them. --close terminates the idle ones now. A
             deployment has one pool per region that a run or a standing runner names with
             --location, beside the one of its default: a run takes from the pool of its own.
-  sandbox   --url URL --token T --run RUN --e2b FILE --sandbox-timeout-sec N [--opened-at TIME]
+  sandbox   --url URL --run RUN --e2b FILE --sandbox-timeout-sec N [--opened-at TIME]
             [--open TEMPLATE --sandbox-budget-usd N [--wallet FILE] [--chain C]]
             [--runtime-blob SHA256] [--runner-url URL] [--backend krun|ns] [--slots N]
             [--memory-mb N] [--memory-overcommit] [--cpus-per-thread N] [--free-disk-mb N]
@@ -613,22 +613,22 @@ const usage = `nanoeval <command>
             and ends as an error, without another claim, if the sandbox ends first.
   runtime   --out FILE [--cache DIR] [--hand FILE [--hand-revision LABEL]]
             [--hand-build NANOCODE --glibc VERSION] [--glibc VERSION]
-            [--publish --url URL --token T]
+            [--publish --url URL]
             Build the archive a remote sandbox starts its runner from: the bundled runner,
             slot.sh, the static launcher, guest and relay, and the pinned hand, or the
             hand FILE that --hand names, which runners report as LABEL or else by its
             SHA-256. With --publish, put it in the Worker's blob store
             and print the SHA-256 that run --runtime-blob and sandbox --runtime-blob take.
-  version   --url URL --token T
+  version   --url URL
             Print the protocol and the commit of the Worker and of this checkout. A runner
             and a Worker work together when their protocols are the same, and the command
             exits with status 1 when they are not. A Worker names its commit when it was
             deployed with --var COMMIT:$(git rev-parse HEAD).
-  runs      --url URL --token T [--limit N]
+  runs      --url URL [--limit N]
             List the runs of the deployment, the newest first: id, state, counts, when it
             was created, its eval and its name. A run made by a Worker of a commit before
             this list existed is not in it.
-  status    --url URL --token T RUN [--rows | --tasks] [--unsound FILE]
+  status    --url URL RUN [--rows | --tasks] [--unsound FILE]
             Print the summary of a run: its eval and builds, who paid for the model of each
             agent and how its sessions reached it, the reruns it has, its counts and spend,
             one line an agent with outcomes, mean reward, pass@k, tokens and cost, a
@@ -644,18 +644,18 @@ const usage = `nanoeval <command>
             status and run --wait add one line for the attempts that errored because the
             dependency of their task is gone (see arms), and one for those that errored
             because the run refused a model their agent asked for.
-  timeline  --url URL --token T RUN
+  timeline  --url URL RUN
             Print where the time of a run went: every mark the run and its runners recorded,
             by its offset from the creation of the run, with the span it measured.
-  attempt   --url URL --token T RUN ATTEMPT [ARTIFACT]
+  attempt   --url URL RUN ATTEMPT [ARTIFACT]
             Print a row of a run: its phase, its claims, its result once it has ended, and
             the names of what can be read of it. With ARTIFACT, write that file to standard
             output. A row that is still running gives agent/events.jsonl and
             agent/trajectory.json as its session has them at that moment, and
             agent/model-requests.jsonl with the model requests that were answered.
-  export    --url URL --token T RUN --out DIR
+  export    --url URL RUN --out DIR
             Write the run as a Harbor job directory, and print where.
-  compare   --url URL --token T [--baseline RUN|latest]... [--with-reruns] [--unlike]
+  compare   --url URL [--baseline RUN|latest]... [--with-reruns] [--unlike]
             [--fail-on regression|lost|any-failure]... RUN...
             Print one table of the agents of these runs: attempts, outcomes, time, tokens and
             estimated cost per agent, and the outcome of every task per agent. Runs of one
@@ -684,7 +684,7 @@ const usage = `nanoeval <command>
             --fail-on makes the exit status a gate, as for run: 3 for a regression (or, with
             lost, a lost task) of any of the runs, 4 with any-failure when an attempt of the
             runs that stands failed or errored, 0 otherwise.
-  oracle    --url URL --token T RUN... [--with-reruns] [--unsound FILE]
+  oracle    --url URL RUN... [--with-reruns] [--unsound FILE]
             Check runs made with --oracle: the solution of every sound task has to pass its
             own verifier. A task is unsound when unsound.json of this checkout (--unsound
             FILE or NANOEVAL_UNSOUND for another file) lists the checksum of its version:
@@ -696,7 +696,7 @@ const usage = `nanoeval <command>
             their reruns. It prints how many sound tasks pass and each that does not, then
             the unsound ones with their outcome, reason and report, and exits 4 when the
             solution of a sound task failed or errored, and 0 otherwise.
-  arms      [--url URL --token T RUN...] [--results FILE]... [--with-reruns]
+  arms      [--url URL RUN...] [--results FILE]... [--with-reruns]
             [--model-price MODEL=INPUT,CACHED,OUTPUT[,WRITE,WRITE_1H]]... [--unsound FILE] [--json]
             Print one line for each arm of a run, an agent of it: the rows that passed of
             the rows that ended, the pass rate of its scored attempts (micro) and the mean
@@ -724,7 +724,7 @@ const usage = `nanoeval <command>
             run made with --agent-max-sec says its agent time limit, and one made with
             --verifier-max-sec its verifier time limit and the rows whose verifier that
             limit ended, which are in neither class of errors.
-  scorecard --url URL --token T --run RUN [--run RUN]... --ref ARM [--exclude-tasks FILE]
+  scorecard --url URL --run RUN [--run RUN]... --ref ARM [--exclude-tasks FILE]
             [--seed N] [--draws N] --out DIR
             Write DIR/scorecard.json and DIR/scorecard.html, one page with no outside
             asset, from the stored rows of the runs: the config and the results of each,
@@ -745,7 +745,7 @@ const usage = `nanoeval <command>
             are compared when the runs share one eval digest, and an arm id that several
             runs hold is named ID@RUN. A run of another eval digest and an empty matched
             set are errors.
-  scorecard --manifest FILE --site DIR [--url URL --token T]
+  scorecard --manifest FILE --site DIR [--url URL]
             Write a site of several scorecards into DIR from the manifest FILE, a JSON
             object with title, an optional date and note, optional seed and draws for
             every section, optional prices (each MODEL=INPUT,CACHED,OUTPUT[,WRITE,WRITE_1H]
@@ -844,7 +844,7 @@ const usage = `nanoeval <command>
             --baseline main. Without --baseline it is the run before this one that holds
             these arms and tasks; the first such run of a lab has none, says so, and gets
             no verdict. It exits 3 on a regression, 1 when a row errored, 0 otherwise.
-  scale     --url URL --token T (RUN | --all) (--max-sandboxes N | --max) --budget-usd X
+  scale     --url URL (RUN | --all) (--max-sandboxes N | --max) --budget-usd X
             [--provider e2b|gateway] [--template NAME] [--sandbox-lease-sec N]
             [--sandbox-timeout-sec N] [--runtime-blob SHA256] [--runner-url URL]
             [--backend krun|ns] [--slots N] [--memory-mb N] [--memory-overcommit]
@@ -869,7 +869,7 @@ const usage = `nanoeval <command>
             has rows left, each with its share of --budget-usd by its rows left. On e2b a
             sandbox is bought by a lease and extended while its rows run, up to 24 hours,
             and a budget above what the access key may still spend is refused.
-  cancel    --url URL --token T RUN
+  cancel    --url URL RUN
             Cancel a run: its rows that have not ended end as cancelled, and its sandboxes
             are closed.
   prune     [--dry-run] [--cache DIR]
@@ -880,7 +880,7 @@ const usage = `nanoeval <command>
             used for N days: image layers, configs and manifests, and downloads abandoned
             that long ago, each with its size. With --remove, remove them. That is refused
             while an import converts an image from that cache.
-  prune     store --url URL --token T [--remove] [--allow-empty] [--store DIR]
+  prune     store --url URL [--remove] [--allow-empty] [--store DIR]
             List the blobs of a directory store that no version of any eval of the Worker
             names, and the files an import that died left staged, each with its size. With
             --remove, remove them. That is refused while an import writes to the store, and
@@ -1626,12 +1626,14 @@ function judged(changes: readonly Compare.Change[], on: ReadonlySet<Gate>): void
     )
 }
 
-export function client(options: { token: string; url: string }) {
+export function client(options: { token?: string; url: string }) {
   const base = options.url.replace(/\/+$/, '')
   const call = async (path: string, init: RequestInit = {}) => {
     const response = await fetch(base + path, {
       ...init,
-      headers: { ...init.headers, authorization: 'Bearer ' + options.token },
+      ...(options.token
+        ? { headers: { ...init.headers, authorization: 'Bearer ' + options.token } }
+        : {}),
     })
     if (!response.ok)
       throw new Error(path + ' answered ' + response.status + ': ' + (await response.text()))
@@ -2477,10 +2479,13 @@ export function poolSummary(status: Record<string, any>): string {
 
 export function blobStore(
   name: string | undefined,
-  api: { token: string; url: string },
+  api: { token?: string; url: string },
 ): Store.Store {
   return name === 'r2'
-    ? Store.remote({ base: api.url.replace(/\/+$/, '') + '/v1/blobs', token: api.token })
+    ? Store.remote({
+        base: api.url.replace(/\/+$/, '') + '/v1/blobs',
+        ...(api.token ? { token: api.token } : {}),
+      })
     : Store.directory(Path.resolve(name ?? Store.defaultRoot()))
 }
 
@@ -2651,8 +2656,7 @@ async function main(
       tasks: { default: false, type: 'boolean' },
       template: { type: 'string' },
       'tick-ms': { default: '500', type: 'string' },
-      token: { default: process.env['NANOEVAL_TOKEN'], type: 'string' },
-      'token-file': { default: process.env['NANOEVAL_TOKEN_FILE'], type: 'string' },
+      token: { type: 'string' },
       unsound: { type: 'string' },
       url: { default: process.env['NANOEVAL_URL'], type: 'string' },
       'verifier-cache': { default: false, type: 'boolean' },
@@ -2667,12 +2671,6 @@ async function main(
       'within-sec': { default: '21600', type: 'string' },
     },
   })
-  if (values['token-file'] !== undefined) {
-    if (tokens.some((token) => token.kind === 'option' && token.name === 'token'))
-      throw new Error('--token and --token-file name the same token: give one')
-    values.token = (await Fs.readFile(values['token-file'], 'utf8')).trim()
-    if (!values.token) throw new Error('--token-file ' + values['token-file'] + ' is empty')
-  }
   const [named, ...rest] = positionals
   const screen = {
     ...(process.stdout.isTTY ? { height: process.stdout.rows } : {}),
@@ -2686,7 +2684,6 @@ async function main(
     Object.assign(values, given.values, {
       backend: values.backend ?? given.values?.['backend'] ?? 'krun',
       sandboxes: '0',
-      token: lab.token,
       url: lab.url,
       wait: true,
     })
@@ -2782,7 +2779,6 @@ async function main(
 
   if (command === 'worker') {
     const vars: Record<string, string> = {
-      ACCESS_TOKEN: required(values.token, 'token'),
       ...workerVariables(process.env),
     }
     if (values['sandbox-url']) {
@@ -2936,10 +2932,7 @@ async function main(
         process.once(signal, () => void served.close().then(() => process.exit(1)))
       console.log(
         'the lab is served to be read until this command is interrupted, beside the evaluations that run in it: NANOEVAL_URL=' +
-          served.url +
-          ' NANOEVAL_TOKEN=$(cat ' +
-          Path.join(directory, 'token') +
-          ')',
+          served.url,
       )
       await new Promise(() => {})
     }
@@ -3144,7 +3137,6 @@ async function main(
     const facts = await Doctor.gather({
       env: process.env,
       root: Path.resolve(import.meta.dirname, '..'),
-      token: values.token,
       url: values.url,
     })
     const wanted = asked ?? Doctor.backend(facts)
@@ -3212,7 +3204,7 @@ async function main(
       throw new Error('prune store takes a directory store: blobs in R2 are not pruned')
     await Prune.store({
       allowEmpty: values['allow-empty'],
-      api: client({ token: required(values.token, 'token'), url: required(values.url, 'url') }),
+      api: client({ url: required(values.url, 'url') }),
       log: (line) => console.log(line),
       remove: values.remove,
       root: Path.resolve(values.store ?? Store.defaultRoot()),
@@ -3258,7 +3250,6 @@ async function main(
       ? {
           ...(await Runtime.publish(
             blobStore('r2', {
-              token: required(values.token, 'token'),
               url: required(values.url, 'url'),
             }),
             { cache, out, ...handOptions },
@@ -3358,8 +3349,7 @@ async function main(
       throw new Error(
         'scorecard --manifest takes --' + other + ' from the manifest, not from the command line',
       )
-    const access =
-      values.url && values.token ? client({ token: values.token, url: values.url }) : undefined
+    const access = values.url ? client({ url: values.url }) : undefined
     const written = await Command.site({
       commit: checkout(),
       fetch: access && (async (name) => access.results(await runId(access, name))),
@@ -3381,9 +3371,7 @@ async function main(
     throw new Error(
       '--url is required, or NANOEVAL_URL: the address of the Worker, which nanoeval worker prints, http://127.0.0.1:8787 unless its --port names another',
     )
-  if (!values.token)
-    throw new Error('--token is required, or NANOEVAL_TOKEN: the token the Worker was started with')
-  const access = { token: values.token, url: values.url }
+  const access = { url: values.url }
   const api = client(access)
 
   if (command === 'plans') {

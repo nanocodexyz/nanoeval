@@ -358,7 +358,7 @@ async function ask(
   input: { done?: string; log(line: string): void; shared: Shared },
 ): Promise<Config.Runner | 'closed' | undefined> {
   const { log, shared } = input
-  const base = standing.url.replace(/\/+$/, '') + '/v1/pool/members/' + standing.pool.member
+  const base = standing.url.replace(/\/+$/, '') + '/runner/pool/members/' + standing.pool.member
   const send = (path: string, body: unknown, signal?: AbortSignal) =>
     fetch(base + path, {
       body: JSON.stringify(body),
@@ -427,7 +427,7 @@ async function ask(
 }
 
 async function decline(config: Config.Runner): Promise<void> {
-  await fetch(config.url.replace(/\/+$/, '') + '/v1/runs/' + config.run + '/runner/leave', {
+  await fetch(config.url.replace(/\/+$/, '') + '/runner/runs/' + config.run + '/leave', {
     body: JSON.stringify({ held: [], runner: config.runner } satisfies Protocol.Leave),
     headers: { authorization: 'Bearer ' + config.token, 'content-type': 'application/json' },
     method: 'POST',
@@ -442,7 +442,7 @@ async function leave(standing: Standing): Promise<boolean> {
   for (;;) {
     const status = await fetch(
       standing.url.replace(/\/+$/, '') +
-        '/v1/pool/members/' +
+        '/runner/pool/members/' +
         standing.pool.member +
         '/leave' +
         (standing.pool.location ? '?location=' + standing.pool.location : ''),
@@ -649,7 +649,7 @@ async function attend(
     NANOEVAL_CACHE: cache,
     NANOEVAL_HOME: home,
   }
-  const base = options.config.url.replace(/\/+$/, '') + '/v1/runs/' + options.config.run + '/runner'
+  const base = options.config.url.replace(/\/+$/, '') + '/runner/runs/' + options.config.run
   const authorization = { authorization: 'Bearer ' + options.config.token }
   const slots = Slot.create({ home })
   const converter = Converter.create({

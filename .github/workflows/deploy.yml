@@ -1,0 +1,90 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build-python:
+    name: Build nanoeval-python
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      actions: write
+      artifact-metadata: write
+      attestations: write
+      contents: read
+      id-token: write
+    uses: tempoxyz/gh-actions/.github/workflows/cloudflare-deploy-broker-build.yml@0bc385d1bd6112f7373c419b234dd1ff862948a1
+    with:
+      build-command: npm run python-assets && node scripts/broker.mjs
+      wrangler-config: output/broker/wrangler.python.json
+      artifact-name: nanoeval-python
+
+  build-nanoeval:
+    name: Build nanoeval
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      actions: write
+      artifact-metadata: write
+      attestations: write
+      contents: read
+      id-token: write
+    uses: tempoxyz/gh-actions/.github/workflows/cloudflare-deploy-broker-build.yml@0bc385d1bd6112f7373c419b234dd1ff862948a1
+    with:
+      build-command: node scripts/broker.mjs
+      wrangler-config: output/broker/wrangler.relay.json
+      publish-container-image: true
+      docker-sts-policy: deploy
+      artifact-name: nanoeval
+
+  deploy-python:
+    name: Deploy nanoeval-python
+    needs: [build-python]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: nanoeval-python
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Deploy through the broker
+        uses: tempoxyz/gh-actions/actions/cloudflare-deploy-broker@0bc385d1bd6112f7373c419b234dd1ff862948a1
+        with:
+          deployment-id: nanoeval-python
+          artifact-id: ${{ needs.build-python.outputs.artifact-id }}
+          archive-digest: ${{ needs.build-python.outputs.archive-digest }}
+          module-digest: ${{ needs.build-python.outputs.module-digest }}
+
+  deploy-nanoeval:
+    name: Deploy nanoeval
+    needs: [build-nanoeval, deploy-python]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: nanoeval
+      url: https://nanoeval.tempo-dev.workers.dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Deploy through the broker
+        id: deploy
+        uses: tempoxyz/gh-actions/actions/cloudflare-deploy-broker@0bc385d1bd6112f7373c419b234dd1ff862948a1
+        with:
+          deployment-id: nanoeval
+          artifact-id: ${{ needs.build-nanoeval.outputs.artifact-id }}
+          archive-digest: ${{ needs.build-nanoeval.outputs.archive-digest }}
+          module-digest: ${{ needs.build-nanoeval.outputs.module-digest }}
+
+      - name: Summarize
+        env:
+          VERSION: ${{ steps.deploy.outputs.version-id }}
+          SHA: ${{ github.sha }}
+        run: echo "Deployed main at ${SHA:0:7} to https://nanoeval.tempo-dev.workers.dev as version $VERSION" >> "$GITHUB_STEP_SUMMARY"
