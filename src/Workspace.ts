@@ -24,6 +24,7 @@ export type Exec = {
   cwd: string
   env: Record<string, string>
   files: readonly (readonly [path: string, base64: string])[]
+  modes?: Record<string, number>
   isolate?: {
     artifacts: readonly { exclude: readonly string[]; source: string }[]
     collect: readonly { command: string; timeoutSec: number }[]
@@ -88,6 +89,7 @@ const systemWrappers: readonly (readonly [path: string, base64: string])[] = (()
   const py = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec python3 "$@"\n'))
   const pip = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec pip "$@"\n'))
   const pytest = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec python3 -m pytest "$@"\n'))
+  const runuser = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec runuser "$@"\n'))
   return [
     ['/usr/bin/pip', pip],
     ['/usr/bin/pip3', pip],
@@ -98,6 +100,7 @@ const systemWrappers: readonly (readonly [path: string, base64: string])[] = (()
     ['/usr/local/bin/pytest', pytest],
     ['/usr/local/bin/python', py],
     ['/usr/local/bin/python3', py],
+    ['/usr/sbin/runuser', runuser],
   ]
 })()
 
@@ -206,6 +209,14 @@ export function dockerfile(text: string | undefined): Layout {
   const mounts: { from: string; to: string }[] = []
   const dirs = new Set<string>()
   for (const line of logicalLines(text ?? '')) {
+    if (/^FROM\s+/i.test(line)) {
+      currentWorkdir = defaultWorkdir
+      for (const key of Object.keys(env)) delete env[key]
+      links.length = 0
+      mounts.length = 0
+      dirs.clear()
+      continue
+    }
     const work = /^WORKDIR\s+(\S+)\s*$/i.exec(line)
     if (work) {
       currentWorkdir = resolve(currentWorkdir, work[1]!)
@@ -257,13 +268,13 @@ export function workdir(text: string | undefined): string {
 
 const nativePatterns: readonly [pattern: RegExp, label: string][] = [
   [/\b(cargo|rustc)\b/i, 'Rust toolchain'],
-  [/\b(gcc|g\+\+|clang|cmake|gfortran|build-essential)\b/i, 'C/C++/Fortran compiler'],
+  [/\b(cmake|gfortran)\b/i, 'CMake/Fortran compiler'],
   [/\b(golang|go\s+(build|test|run))\b/i, 'Go toolchain'],
   [/\b(coqc|opam)\b/i, 'Coq toolchain'],
   [/\b(elan|lake\s+(build|env|exe))\b/i, 'Lean toolchain'],
   [/\bfreecad\b/i, 'FreeCAD'],
-  [/\b(oven\/bun|pnpm\s+install|npm\s+(ci|install)|vite\.config)\b/i, 'bundled JS toolchain'],
-  [/\b(nvidia|cuda|torch|pytorch|vllm|sglang)\b/i, 'GPU/ML runtime'],
+  [/\b(pnpm\s+install|npm\s+(ci|install)|vite\.config)\b/i, 'bundled JS toolchain'],
+  [/\b(nvidia|cuda|torch|pytorch|vllm)\b/i, 'GPU/ML runtime'],
   [/\b(pydrake|qemu|ovmf|edk2|verilator|iverilog|ngspice|kicad|Rscript)\b/i, 'native simulator'],
   [/\b(micromamba|conda|miniforge)\b/i, 'conda environment'],
   [/\b(openjdk|temurin|javac|scala|sbt)\b/i, 'JVM toolchain'],
@@ -292,14 +303,22 @@ export function eligible(input: {
     (input.tests ?? '')
   for (const [pattern, label] of nativePatterns)
     if (pattern.test(combined)) return { ok: false, reason: 'requires ' + label }
-  for (const df of [input.dockerfile, input.verifierDockerfile]) {
-    if (!df) continue
-    for (const line of logicalLines(df)) {
-      if (/^COPY\s+--from=/i.test(line) && !/ghcr\.io\/astral-sh\/uv/i.test(line))
-        return { ok: false, reason: 'uses multi-stage container build' }
-    }
-  }
   return { ok: true }
+}
+
+function placedModes(
+  archive: Uint8Array,
+  input: { from: string; to: string },
+): Record<string, number> {
+  const modes: Record<string, number> = {}
+  for (const entry of Tar.unpack(archive)) {
+    const mode = entry.mode ?? (entry.executable ? 0o755 : undefined)
+    if (mode === undefined) continue
+    if (entry.path.startsWith(input.from))
+      modes[join(input.to, entry.path.slice(input.from.length))] = mode
+    else if (entry.path.startsWith('fs/')) modes['/' + entry.path.slice('fs/'.length)] = mode
+  }
+  return modes
 }
 
 export function placed(archive: Uint8Array, input: { from: string; to: string }): Exec['files'] {
@@ -399,6 +418,7 @@ export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec 
         workdir: envSpec.workdir,
       }),
     ],
+    modes: placedModes(input.environment, { from: 'environment/', to: envSpec.workdir }),
     offline: !input.task.network.allowInternet,
     script: ['mkdir -p ' + dirs.map(quote).join(' '), ...linkCommands].join(' && '),
     timeoutMs: input.task.agent.timeoutSec * 1000,
@@ -459,6 +479,7 @@ export function verifier(input: {
             ] as const,
           ]),
     ],
+    modes: placedModes(input.tests, { from: 'tests/', to: testsRoot }),
     ...(separate
       ? {
           isolate: {
@@ -527,11 +548,11 @@ async function mkdirp(fs: FileSystem.FileSystem, path: string): Promise<void> {
   }
 }
 
-export async function isolateFs(
+async function copyArtifacts(
   source: FileSystem.FileSystem,
+  target: FileSystem.FileSystem,
   artifacts: readonly { exclude: readonly string[]; source: string }[],
-): Promise<MemoryFileSystem.MemoryFileSystem> {
-  const clean = MemoryFileSystem.create()
+): Promise<void> {
   const copyPath = async (
     root: string,
     current: string,
@@ -542,17 +563,26 @@ export async function isolateFs(
     const rel = current === root ? '' : current.slice(root.length + 1)
     if (rel && excluded(rel, excludes)) return
     if (stat.kind === 'directory') {
-      await mkdirp(clean, current)
+      await mkdirp(target, current)
       for (const name of (await source.list(current)).sort())
         await copyPath(root, current === '/' ? '/' + name : current + '/' + name, excludes)
     } else {
       const parent = current.slice(0, current.lastIndexOf('/')) || '/'
-      await mkdirp(clean, parent)
-      await clean.write(current, await source.read(current))
+      await mkdirp(target, parent)
+      await target.write(current, await source.read(current))
+      if (stat.mode !== undefined) await target.chmod?.(current, stat.mode & 0o777)
     }
   }
   for (const artifact of artifacts)
     await copyPath(normalize(artifact.source), normalize(artifact.source), artifact.exclude)
+}
+
+export async function isolateFs(
+  source: FileSystem.FileSystem,
+  artifacts: readonly { exclude: readonly string[]; source: string }[],
+): Promise<MemoryFileSystem.MemoryFileSystem> {
+  const clean = MemoryFileSystem.create({ maxFileBytes: 1024 ** 3 })
+  await copyArtifacts(source, clean, artifacts)
   return clean
 }
 
@@ -562,6 +592,7 @@ export async function run(input: run.Input): Promise<Ran> {
   const activeFetch = exec.offline ? denyFetch : fetch
   const commands = { ...Node.commands({ fetch: activeFetch }), ...rootCommands }
   const python: Python.Options = {
+    maxBytes: 1024 ** 3,
     ...input.python,
     packages: [Browser.pythonPackage, ...(input.python?.packages ?? [])],
   }
@@ -572,7 +603,7 @@ export async function run(input: run.Input): Promise<Ran> {
         cwd: exec.cwd,
         fetch: activeFetch,
         fs: input.fs,
-        limits: { timeoutMs: exec.timeoutMs },
+        limits: { maxMemoryBytes: Math.floor(3.75 * 1024 ** 3), timeoutMs: exec.timeoutMs },
         python,
       })
       for (const hook of exec.isolate.collect)
@@ -582,7 +613,7 @@ export async function run(input: run.Input): Promise<Ran> {
           timeoutMs: hook.timeoutSec * 1000,
         })
     }
-    targetFs = await isolateFs(input.fs, exec.isolate.artifacts)
+    targetFs = MemoryFileSystem.create({ maxFileBytes: 1024 ** 3 })
     await mkdirp(targetFs, exec.cwd)
   }
   const shell = await Bash.create({
@@ -590,10 +621,23 @@ export async function run(input: run.Input): Promise<Ran> {
     cwd: exec.cwd,
     fetch: activeFetch,
     fs: targetFs,
-    limits: { timeoutMs: exec.timeoutMs },
+    limits: { maxMemoryBytes: Math.floor(3.75 * 1024 ** 3), timeoutMs: exec.timeoutMs },
     python,
   })
-  for (const [path, data] of exec.files) await shell.writeFile(path, Bytes.fromBase64(data))
+  for (const [path, data] of exec.files) {
+    const bytes = Bytes.fromBase64(data)
+    await shell.writeFile(path, bytes)
+    const explicitMode = exec.modes?.[path]
+    if (explicitMode !== undefined) {
+      await targetFs.chmod?.(path, explicitMode)
+    } else if (
+      (bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) ||
+      (bytes[0] === 0x23 && bytes[1] === 0x21)
+    ) {
+      await targetFs.chmod?.(path, 0o755)
+    }
+  }
+  if (exec.isolate) await copyArtifacts(input.fs, targetFs, exec.isolate.artifacts)
   const ran = await shell.exec(exec.script, {
     cwd: exec.cwd,
     env: { OPENPYXL_LXML: 'False', ...exec.env },

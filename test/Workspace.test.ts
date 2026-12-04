@@ -5,6 +5,7 @@ import * as Path from 'node:path'
 import { test } from 'node:test'
 import { MemoryFileSystem } from 'nanocode-ts/bash'
 import * as Import from '../cli/Import.ts'
+import * as WorkspaceBuild from '../cli/WorkspaceBuild.ts'
 import * as WorkspaceDeps from '../cli/WorkspaceDeps.ts'
 import * as Csv from '../datasets/Csv.ts'
 import * as Dataset from '../datasets/Dataset.ts'
@@ -1021,4 +1022,236 @@ test('upstream nanocode-ts lxml shim bridges register_namespace and defaults OPE
     python: {},
   })
   assert.equal(ran.code, 0, Workspace.log(ran))
+})
+
+test('WorkspacePython preserves upstream sitecustomize.py while keeping rewardkit shims', async () => {
+  assert.equal(
+    WorkspacePython.files().some(([path]) => path.endsWith('/sitecustomize.py')),
+    false,
+  )
+  const fs = MemoryFileSystem.create()
+  const ran = await Workspace.run({
+    exec: {
+      cwd: Workspace.defaultWorkdir,
+      env: {},
+      files: WorkspacePython.files(),
+      offline: true,
+      script:
+        "python3 -c \"import mmap, os, signal, rewardkit; assert hasattr(mmap, 'mmap'); assert hasattr(signal, 'SIGALRM'); assert callable(os.chown)\"",
+      timeoutMs: 30_000,
+    },
+    fs,
+    python: {},
+  })
+  assert.equal(ran.code, 0, Workspace.log(ran))
+})
+
+test('Workspace.eligible allows C/C++, multi-stage builds, oven/bun, and pure-Python sglang while rejecting cmake, gfortran, and GPU ML', async () => {
+  const baseCase = async (dockerfile: string) => {
+    const item: Dataset.Case = {
+      executable: ['tests/test.sh'],
+      files: {
+        'environment/Dockerfile': Bytes.fromText(dockerfile),
+        'instruction.md': Bytes.fromText('test\n'),
+        'task.toml': Bytes.fromText(
+          'schema_version = "1.1"\n[task]\nname = "check"\ndescription = "check"\n[agent]\ntimeout_sec = 60\n[verifier]\ntimeout_sec = 60\n[environment]\ncpus = 1\nmemory_mb = 256\nstorage_mb = 256\n',
+        ),
+        'tests/test.sh': Bytes.fromText('#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n'),
+      },
+      id: 'check',
+    }
+    return Workspace.eligible({ dockerfile, task: await Task.load(item) })
+  }
+  assert.equal(
+    (
+      await baseCase(
+        'FROM ubuntu:24.04 AS build\nRUN apt-get install -y gcc g++ build-essential\nFROM ubuntu:24.04\nCOPY --from=build /a /b\n',
+      )
+    ).ok,
+    true,
+  )
+  assert.equal((await baseCase('FROM oven/bun:1.2\nWORKDIR /app\n')).ok, true)
+  assert.equal(
+    (
+      await baseCase(
+        'FROM python:3.12-slim\nRUN git clone https://github.com/sgl-project/sglang.git /app/sglang\n',
+      )
+    ).ok,
+    true,
+  )
+  assert.equal((await baseCase('FROM ubuntu:24.04\nRUN apt-get install -y cmake\n')).ok, false)
+  assert.equal((await baseCase('FROM ubuntu:24.04\nRUN apt-get install -y gfortran\n')).ok, false)
+  assert.equal((await baseCase('FROM python:3.12-slim\nRUN pip install torch sglang\n')).ok, false)
+})
+
+test('WorkspaceBuild executes multi-stage COPY --from, Python RUN generation, and C compilation with caching', async () => {
+  assert.equal(
+    WorkspaceBuild.needsBuild(
+      'FROM python:3.12-slim\nWORKDIR /app\nRUN apt-get update && apt-get install -y git && rm -rf /var/lib/apt/lists/*\nRUN mkdir -p /app/out\n',
+    ),
+    false,
+  )
+
+  const { options, read } = world()
+  const builtCase: Dataset.Case = {
+    executable: ['tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText(
+        [
+          'FROM python:3.12-slim AS builder',
+          'RUN apt-get update && apt-get install -y gcc && rm -rf /var/lib/apt/lists/*',
+          'WORKDIR /build',
+          'COPY gen.py /build/gen.py',
+          'COPY add.c /build/add.c',
+          'ENV GEN_TAG=alpha-42',
+          'RUN python3 /build/gen.py && rm /build/gen.py && gcc -O2 -static /build/add.c -o /usr/local/bin/adder',
+          'FROM python:3.12-slim',
+          'WORKDIR /app',
+          'COPY --from=builder /build/generated /app/data',
+          'COPY --from=builder /usr/local/bin/adder /usr/local/bin/adder',
+        ].join('\n'),
+      ),
+      'environment/add.c': Bytes.fromText(
+        [
+          '#include <stdio.h>',
+          '#include <stdlib.h>',
+          'int main(int argc, char **argv) {',
+          '  if (argc < 3) return 1;',
+          '  printf("%d\\n", atoi(argv[1]) + atoi(argv[2]));',
+          '  return 0;',
+          '}',
+        ].join('\n'),
+      ),
+      'environment/gen.py': Bytes.fromText(
+        [
+          'import os, pathlib',
+          'out = pathlib.Path("/build/generated")',
+          'out.mkdir(parents=True, exist_ok=True)',
+          '(out / "tag.txt").write_text(os.environ["GEN_TAG"] + "\\n")',
+        ].join('\n'),
+      ),
+      'instruction.md': Bytes.fromText('verify generated files and compiled binary\n'),
+      'task.toml': Bytes.fromText(
+        [
+          'schema_version = "1.1"',
+          '[task]',
+          'name = "multi-stage-build"',
+          'description = "multi-stage python and c build"',
+          '[agent]',
+          'timeout_sec = 60',
+          '[verifier]',
+          'timeout_sec = 60',
+          '[environment]',
+          'cpus = 1',
+          'memory_mb = 512',
+          'storage_mb = 512',
+        ].join('\n'),
+      ),
+      'tests/test.sh': Bytes.fromText(
+        [
+          '#!/bin/sh',
+          'set -e',
+          'test "$(cat /app/data/tag.txt)" = "alpha-42"',
+          'test ! -e /build/gen.py',
+          'test ! -e /app/gen.py',
+          'test "$(/usr/local/bin/adder 19 23)" = "42"',
+          'echo 1 > /logs/verifier/reward.txt',
+        ].join('\n'),
+      ),
+    },
+    id: 'multi-stage-build',
+  }
+  assert.equal(
+    WorkspaceBuild.needsBuild(Bytes.toText(builtCase.files['environment/Dockerfile']!)),
+    true,
+  )
+  const first = await WorkspaceBuild.build({
+    cache: options.cache,
+    contextFiles: builtCase.files,
+    contextPrefix: 'environment',
+    dockerfile: Bytes.toText(builtCase.files['environment/Dockerfile']!),
+  })
+  assert.equal(first.cached, false)
+  assert.ok(first.files.some((entry) => entry.path === 'fs/app/data/tag.txt'))
+  assert.ok(first.files.some((entry) => entry.path === 'fs/usr/local/bin/adder'))
+  assert.equal(
+    first.files.some((entry) => entry.path.endsWith('gen.py')),
+    false,
+  )
+  const second = await WorkspaceBuild.build({
+    cache: options.cache,
+    contextFiles: builtCase.files,
+    contextPrefix: 'environment',
+    dockerfile: Bytes.toText(builtCase.files['environment/Dockerfile']!),
+  })
+  assert.equal(second.cached, true)
+
+  async function* single() {
+    yield builtCase
+  }
+  const imported = await Import.cases(single(), options)
+  const [task] = imported.tasks
+  const result = await attempt({ read, task: task! })
+  assert.deepEqual(result.verdict, { reward: 1 }, result.log)
+})
+
+test('separate verifier unpacks tests before overlaying agent artifacts and preserves file modes', async () => {
+  const { options, read } = world()
+  const separateCase: Dataset.Case = {
+    executable: ['solution/solve.sh', 'tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText(
+        'FROM python:3.12-slim\nWORKDIR /app\nCOPY app /app\n',
+      ),
+      'environment/app/module.py': Bytes.fromText('VALUE = "unpatched"\n'),
+      'instruction.md': Bytes.fromText('patch /app/module.py\n'),
+      'solution/solve.sh': Bytes.fromText(
+        '#!/bin/sh\nprintf \'VALUE = "patched"\\n\' > /app/module.py\n',
+      ),
+      'task.toml': Bytes.fromText(
+        [
+          'schema_version = "1.0"',
+          'artifacts = ["/app/module.py"]',
+          '[task]',
+          'name = "separate-overlay"',
+          'description = "separate verifier overlays agent artifacts onto verifier image"',
+          '[agent]',
+          'timeout_sec = 60',
+          '[verifier]',
+          'environment_mode = "separate"',
+          'timeout_sec = 60',
+          '[environment]',
+          'cpus = 1',
+          'memory_mb = 512',
+          'storage_mb = 512',
+        ].join('\n'),
+      ),
+      'tests/Dockerfile': Bytes.fromText(
+        [
+          'FROM python:3.12-slim',
+          'COPY . /tests/',
+          'COPY baseline.py /app/module.py',
+          "RUN mkdir -p /opt && python3 -c \"open('/opt/secret.txt', 'w').write('top-secret\\n')\" && chmod 0600 /opt/secret.txt",
+        ].join('\n'),
+      ),
+      'tests/baseline.py': Bytes.fromText('VALUE = "unpatched"\n'),
+      'tests/test.sh': Bytes.fromText(
+        [
+          '#!/bin/sh',
+          'set -e',
+          'python3 -c \'import sys; sys.path.insert(0, "/app"); import module; assert module.VALUE == "patched", module.VALUE\'',
+          'python3 -c \'import os; assert (os.stat("/opt/secret.txt").st_mode & 0o777) == 0o600\'',
+          'echo 1 > /logs/verifier/reward.txt',
+        ].join('\n'),
+      ),
+    },
+    id: 'separate-overlay',
+  }
+  async function* single() {
+    yield separateCase
+  }
+  const imported = await Import.cases(single(), options)
+  const [task] = imported.tasks
+  const result = await attempt({ read, solve: true, task: task! })
+  assert.deepEqual(result.verdict, { reward: 1 }, result.log)
 })

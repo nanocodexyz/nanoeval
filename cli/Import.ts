@@ -10,6 +10,7 @@ import * as Bytes from '../src/internal/Bytes.ts'
 import * as Tar from '../src/Tar.ts'
 import * as Task from '../src/Task.ts'
 import * as Workspace from '../src/Workspace.ts'
+import * as WorkspaceBuild from './WorkspaceBuild.ts'
 import * as WorkspaceDeps from './WorkspaceDeps.ts'
 
 export type Format = Eval.Environment['kind'] | 'hybrid'
@@ -75,6 +76,12 @@ function archive(
       })),
     ...(options.extra ?? []),
   ])
+}
+
+function dedupeEntries(entries: readonly WorkspaceDeps.FileEntry[]): WorkspaceDeps.FileEntry[] {
+  const byPath = new Map<string, WorkspaceDeps.FileEntry>()
+  for (const entry of entries) byPath.set(entry.path, entry)
+  return [...byPath.values()]
 }
 
 async function convert(
@@ -206,6 +213,7 @@ export async function normalize(
   let reused = false
   let environment: Eval.Environment
   let extraTestFiles: WorkspaceDeps.FileEntry[] = []
+  let builtTestsArchive: Uint8Array | undefined
   const scratch = Path.join(options.cache, 'scratch')
   const upload = async (bytes: Uint8Array) => {
     const started = Date.now()
@@ -326,11 +334,33 @@ export async function normalize(
         ...(testUvLock === undefined ? {} : { uvLock: testUvLock }),
       }),
     ])
+    const [envBuild, testBuild] = await Promise.all([
+      dockerfileText && WorkspaceBuild.needsBuild(dockerfileText)
+        ? WorkspaceBuild.build({
+            cache: options.cache,
+            contextFiles: item.files,
+            contextPrefix: 'environment',
+            deps: envDeps.files,
+            dockerfile: dockerfileText,
+            ...(item.executable ? { executable: item.executable } : {}),
+          })
+        : undefined,
+      verifierDockerfileText && WorkspaceBuild.needsBuild(verifierDockerfileText)
+        ? WorkspaceBuild.build({
+            cache: options.cache,
+            contextFiles: item.files,
+            contextPrefix: 'tests',
+            deps: testDeps.files,
+            dockerfile: verifierDockerfileText,
+            ...(item.executable ? { executable: item.executable } : {}),
+          })
+        : undefined,
+    ])
     const testMountFiles: WorkspaceDeps.FileEntry[] = []
     const verifierLayout = verifierDockerfileText
       ? Workspace.dockerfile(verifierDockerfileText)
       : undefined
-    if (verifierLayout) {
+    if (verifierLayout && !testBuild) {
       for (const [path, data] of Object.entries(item.files)) {
         if (!path.startsWith('tests/')) continue
         const rel = path.slice('tests/'.length)
@@ -352,19 +382,26 @@ export async function normalize(
         }
       }
     }
-    extraTestFiles = [...testDeps.files, ...testMountFiles]
+    if (testBuild) {
+      const combinedTests = dedupeEntries([...testDeps.files, ...testBuild.files])
+      if (testBuild.hasTestsScript) builtTestsArchive = Tar.pack(combinedTests)
+      else extraTestFiles = combinedTests
+    } else {
+      extraTestFiles = [...testDeps.files, ...testMountFiles]
+    }
+    const envArchive = envBuild
+      ? Tar.pack(dedupeEntries([...envDeps.files, ...envBuild.files]))
+      : archive(item, 'environment', {
+          extra: envDeps.files,
+          skip: ['environment/Dockerfile'],
+        })
     environment = {
       ...(layout.dirs.length ? { dirs: layout.dirs } : {}),
       ...(Object.keys(layout.env).length ? { env: layout.env } : {}),
-      files: await upload(
-        archive(item, 'environment', {
-          extra: envDeps.files,
-          skip: ['environment/Dockerfile'],
-        }),
-      ),
+      files: await upload(envArchive),
       kind: 'workspace',
       ...(layout.links.length ? { links: layout.links } : {}),
-      ...(layout.mounts.length ? { mounts: layout.mounts } : {}),
+      ...(!envBuild && layout.mounts.length ? { mounts: layout.mounts } : {}),
       ...(verifierLayout?.dirs.length ? { verifierDirs: verifierLayout.dirs } : {}),
       ...(verifierLayout && Object.keys(verifierLayout.env).length
         ? { verifierEnv: verifierLayout.env }
@@ -416,7 +453,7 @@ export async function normalize(
             },
           }
         : {}),
-      tests: await upload(archive(item, 'tests', { extra: extraTestFiles })),
+      tests: await upload(builtTestsArchive ?? archive(item, 'tests', { extra: extraTestFiles })),
       verifier: {
         ...(task.verifier.ctrf ? { ctrf: true as const } : {}),
         env: task.verifier.env,

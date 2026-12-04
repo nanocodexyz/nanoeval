@@ -10,7 +10,7 @@ export class FetchError extends Error {
   override name = 'WorkspaceDeps.FetchError'
 }
 
-export type FileEntry = { data: Uint8Array; executable: boolean; path: string }
+export type FileEntry = { data: Uint8Array; executable: boolean; mode?: number; path: string }
 
 export type Materialized = {
   downloads: string[]
@@ -376,7 +376,7 @@ export function extractVenvs(dockerfile: string | undefined): string[] {
       const p = match[1]!.replace(/\/+$/, '')
       if (p && p !== '/usr' && p !== '/usr/local' && !p.includes('$')) found.add(p)
     }
-    for (const match of body.matchAll(/\bvenv\s+(\/[^\s"'&;|]+)/g)) {
+    for (const match of body.matchAll(/\bvenv(?:\s+--[a-z-]+\s+[^\s"'&;|]+)*\s+(\/[^\s"'&;|]+)/g)) {
       const p = match[1]!.replace(/\/+$/, '')
       if (p && p !== '/usr' && p !== '/usr/local' && !p.includes('$')) found.add(p)
     }

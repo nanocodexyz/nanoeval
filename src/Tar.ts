@@ -7,6 +7,7 @@ export class PathError extends Error {
 export type Entry = {
   data: Uint8Array
   executable?: boolean
+  mode?: number
   path: string
 }
 
@@ -24,6 +25,7 @@ export function pack(entries: readonly Entry[]): Uint8Array {
     chunks.push(
       header(entry.data.length, parts ?? { name: shortened(entry.path), prefix: '' }, {
         executable: entry.executable,
+        mode: entry.mode,
         type: '0',
       }),
     )
@@ -77,7 +79,14 @@ export function unpack(archive: Uint8Array): Entry[] {
       throw new PathError(path + ' is neither a file nor a directory')
     const clean = path.replace(/^(\.\/)+/, '')
     relative(clean)
-    entries.push({ data: data.slice(), executable: (mode & 0o111) !== 0, path: clean })
+    const executable = (mode & 0o111) !== 0
+    const perm = mode & 0o777
+    entries.push({
+      data: data.slice(),
+      executable,
+      ...(perm === (executable ? 0o755 : 0o644) ? {} : { mode: perm }),
+      path: clean,
+    })
   }
   return entries
 }
@@ -100,7 +109,7 @@ function paxPath(records: string): string | undefined {
 function header(
   size: number,
   parts: { name: string; prefix: string },
-  options: { executable?: boolean | undefined; type: '0' | 'x' },
+  options: { executable?: boolean | undefined; mode?: number | undefined; type: '0' | 'x' },
 ): Uint8Array {
   const bytes = new Uint8Array(block)
   const field = (text: string, offset: number, length: number) => {
@@ -112,7 +121,7 @@ function header(
     field(value.toString(8).padStart(length - 1, '0'), offset, length - 1)
 
   field(parts.name, 0, 100)
-  octal(options.executable ? 0o755 : 0o644, 100, 8)
+  octal(options.mode ?? (options.executable ? 0o755 : 0o644), 100, 8)
   octal(0, 108, 8)
   octal(0, 116, 8)
   octal(size, 124, 12)
