@@ -255,11 +255,28 @@ test('a run a plan pays for has claude sessions only', () => {
     'plan',
   )
   assert.throws(() => Config.parse(config({ payer: 'wallet' })), /payer must be one of/)
-  for (const provider of ['codex', 'codex-cli', 'claude-code'])
+  for (const agent of [
+    { id: 'cc', model: 'claude-sonnet-5-5', provider: 'claude-code' },
+    { id: 'sc', model: 'claude-sonnet-5-5', provider: 'stock-claude' },
+    { id: 'nc', model: 'claude-sonnet-5-5', provider: 'nanocode-claude' },
+    { api: 'messages', id: 'pi-opus', model: 'claude-opus-5-5', provider: 'pi' },
+  ])
+    assert.equal(Config.parse(config({ agents: [agent], payer: 'plan' })).payer, 'plan')
+  for (const provider of ['codex', 'codex-cli'])
     assert.throws(
       () => Config.parse(config({ agents: [{ id: 'b', model: 'm', provider }], payer: 'plan' })),
-      new RegExp('pays for claude sessions .*, and b is ' + provider),
+      new RegExp('pays for claude agents .*, and b is ' + provider),
     )
+  assert.throws(
+    () =>
+      Config.parse(
+        config({
+          agents: [{ api: 'responses', id: 'pi-sol', model: 'gpt-6.2-sol', provider: 'pi' }],
+          payer: 'plan',
+        }),
+      ),
+    /pays for claude agents .*, and pi-sol is pi/,
+  )
   assert.throws(
     () =>
       Config.parse(config({ judge: { model: 'gpt-6-luna', provider: 'codex' }, payer: 'plan' })),
@@ -375,6 +392,93 @@ test('defaultClaudePlan prefers a signed-in PlanVault over static CLAUDE_CODE_OA
     assert.equal(response.status, 200)
     assert.deepEqual(authorizations, ['Bearer access-1', 'Bearer access-2'])
     assert.deepEqual(scripted.seen.grants, ['authorization_code', 'refresh_token'])
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('Model.forward with explicit plan: true uses PlanVault even when ANTHROPIC_API_KEY is set and refuses cleanly when vault is absent', async () => {
+  const sql = open()
+  const scripted = claude()
+  const plans = await signIn({ fetch: scripted.fetch, secret, sql })
+  const stub: Plans.VaultStub = {
+    complete: (options) => plans.complete(options),
+    inject: (provider) => plans.inject(provider),
+    rejected: (provider, options) => plans.rejected(provider, options),
+    signIn: (options) => plans.signIn(options),
+    signOut: (options) => plans.signOut(options),
+    signedIn: (provider) => plans.signedIn(provider),
+    status: () => plans.status(),
+    unusable: async () => undefined,
+  }
+  const namespace: Plans.VaultNamespace = {
+    get: () => stub,
+    idFromName: (name) => name,
+  }
+
+  const Http = await import('node:http')
+  const seen: { auth?: string; url?: string }[] = []
+  const server = Http.createServer((req, res) => {
+    seen.push({ auth: req.headers.authorization, url: req.url })
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":1}}')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = server.address() as { port: number }
+    const response = await Model.forward(
+      {
+        ANTHROPIC_API_KEY: 'sk-ant-should-not-be-used',
+        CLAUDE_PLAN_URL: 'http://127.0.0.1:' + address.port,
+        PLAN_SECRET: secret,
+        PLANS: namespace,
+      },
+      {
+        hooks: { settle: () => {} },
+        path: 'v1/messages',
+        plan: true,
+        provider: 'claude',
+        request: new Request('https://run.example/model/row/v1/messages', {
+          body: JSON.stringify({
+            messages: [{ content: 'hi', role: 'user' }],
+            model: 'claude-opus-5-5',
+          }),
+          headers: { 'content-type': 'application/json' },
+          method: 'POST',
+        }),
+        search: '',
+      },
+    )
+    assert.equal(response.status, 200)
+    assert.deepEqual(seen, [{ auth: 'Bearer access-1', url: '/v1/messages?beta=true' }])
+
+    const refused: unknown[] = []
+    const missing = await Model.forward(
+      { ANTHROPIC_API_KEY: 'sk-ant-ignored' },
+      {
+        hooks: {
+          refused: async (event) => {
+            refused.push(event)
+            return undefined
+          },
+          settle: () => {},
+        },
+        path: 'v1/messages',
+        plan: true,
+        provider: 'claude',
+        request: new Request('https://run.example/model/row/v1/messages', {
+          body: JSON.stringify({
+            messages: [{ content: 'hi', role: 'user' }],
+            model: 'claude-opus-5-5',
+          }),
+          headers: { 'content-type': 'application/json' },
+          method: 'POST',
+        }),
+        search: '',
+      },
+    )
+    assert.equal(missing.status, 401)
+    assert.equal(refused.length, 1)
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }

@@ -2598,6 +2598,7 @@ export class Run extends DurableObject<Env> {
           }),
       },
       path,
+      ...(this.config().payer === 'plan' ? { plan: true } : {}),
       provider,
       request: forwarded,
       search,
