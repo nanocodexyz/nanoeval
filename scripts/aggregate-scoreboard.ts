@@ -496,6 +496,7 @@ function tb41CacheToEntries(cache: HarborTb41Cache): Scoreboard.ScoreEntry[] {
       'harbor-tb41-' + slug([item.agent, item.model, item.effort].filter(Boolean).join('-'))
     return {
       agentVersion: item.agentVersion,
+      backend: 'docker',
       build: null,
       ci95,
       comparable: Scoreboard.isComparableModel(item.model),
@@ -504,11 +505,16 @@ function tb41CacheToEntries(cache: HarborTb41Cache): Scoreboard.ScoreEntry[] {
       effort: item.effort,
       errored: 0,
       errors: [],
+      executionMode: 'container',
       failed: Math.max(0, item.nTrials - item.successes),
+      firstEnvSec: null,
       harness: item.agent,
       id,
       kind: 'competitor',
       label: [item.agent, item.model, item.effort].filter(Boolean).join(' · '),
+      meanDurationSec: null,
+      medianDurationSec: null,
+      medianSetupSec: null,
       model: item.model,
       pareto: false,
       passed: item.successes,
@@ -536,6 +542,7 @@ function deepSweCacheToEntries(cache: HarborDeepSweCache): Scoreboard.ScoreEntry
       item.totalCostUsd !== null && stats.passed > 0 ? item.totalCostUsd / stats.passed : null
     return {
       agentVersion: null,
+      backend: 'docker',
       build: null,
       ci95: stats.ci95,
       comparable: Scoreboard.isComparableModel(item.model),
@@ -544,11 +551,16 @@ function deepSweCacheToEntries(cache: HarborDeepSweCache): Scoreboard.ScoreEntry
       effort: item.effort,
       errored: 0,
       errors: [],
+      executionMode: 'container',
       failed: stats.scored - stats.passed,
+      firstEnvSec: null,
       harness: item.agent,
       id: item.id,
       kind: 'competitor',
       label: item.label,
+      meanDurationSec: null,
+      medianDurationSec: null,
+      medianSetupSec: null,
       model: item.model,
       pareto: false,
       passed: stats.passed,
@@ -594,7 +606,29 @@ async function loadRunsFromWorker(options: {
   const ids = (Array.isArray(listed) ? listed : (listed.runs ?? [])).map((row) => row.id)
   return mapPool(ids, {
     concurrency: 6,
-    fn: (id) => fetchJson<Scoreboard.RunSnapshot>(base + '/v1/runs/' + id, headers),
+    fn: async (id) => {
+      const run = await fetchJson<Scoreboard.RunSnapshot>(base + '/v1/runs/' + id, headers)
+      const resultsPayload = await fetchJson<{ attempts?: readonly Scoreboard.RunAttempt[] }>(
+        base + '/v1/runs/' + id + '/results',
+        headers,
+      ).catch(() => undefined)
+      if (!resultsPayload?.attempts?.length) return run
+      const byId = new Map(resultsPayload.attempts.map((item) => [item.id, item]))
+      return {
+        ...run,
+        attempts: run.attempts.map((attempt) => {
+          const detail = byId.get(attempt.id)
+          if (!detail) return attempt
+          return {
+            ...attempt,
+            finishedAt: detail.finishedAt,
+            sandbox: detail.sandbox,
+            startedAt: detail.startedAt,
+            timing: detail.timing,
+          }
+        }),
+      }
+    },
   })
 }
 
@@ -616,7 +650,16 @@ function fmtUsd(value: number | null | undefined): string {
   return '$' + value.toFixed(2)
 }
 
+function fmtSec(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '–'
+  if (value < 60) return value.toFixed(1) + 's'
+  const mins = Math.floor(value / 60)
+  const rem = Math.round(value % 60)
+  return mins + 'm ' + String(rem).padStart(2, '0') + 's'
+}
+
 function seriesColor(entry: Scoreboard.ScoreEntry): string {
+  if (entry.harness === 'nanocode' && entry.executionMode === 'sandboxless') return '#0284c7'
   if (entry.harness === 'nanocode') return '#0f766e'
   if (Scoreboard.isPiHarness(entry.harness)) return '#d97706'
   const lower = entry.harness.toLowerCase()
@@ -946,6 +989,7 @@ export function renderHtml(input: {
   const { costSweep, deepswe, generatedAt, tb41, title } = input
   const dateOnly = generatedAt.slice(0, 10)
   const ncTb41 = tb41.entries.filter((entry) => entry.harness === 'nanocode')
+  const ncSandboxlessTb41 = ncTb41.filter((entry) => entry.executionMode === 'sandboxless')
   const piTb41 = tb41.entries.filter((entry) => Scoreboard.isPiHarness(entry.harness))
   const nanoevalTb41 = tb41.entries.filter((entry) => entry.source === 'nanoeval')
   const bestNc = [...ncTb41]
@@ -1018,6 +1062,9 @@ export function renderHtml(input: {
         '<td>' +
         escapeHtml(entry.harness) +
         (entry.build ? ' <code>' + escapeHtml(entry.build.slice(0, 7)) + '</code>' : '') +
+        (entry.source === 'nanoeval' && entry.backend
+          ? ' <code>' + escapeHtml(entry.backend) + '</code>'
+          : '') +
         '</td>' +
         '<td>' +
         escapeHtml(entry.model) +
@@ -1116,6 +1163,60 @@ export function renderHtml(input: {
         '</td>' +
         '</tr>',
     )
+    .join('\n')
+
+  const sandboxlessRows = tb41.backendComparisons
+    .map((cmp) => {
+      const speedupText =
+        cmp.speedupFactor !== null ? ' (' + cmp.speedupFactor.toFixed(2) + '×)' : ''
+      const costDeltaText =
+        cmp.costDeltaPct !== null
+          ? ' (' + (cmp.costDeltaPct >= 0 ? '+' : '') + cmp.costDeltaPct.toFixed(0) + '%)'
+          : ''
+      return (
+        '<tr>' +
+        '<td>' +
+        escapeHtml(cmp.model) +
+        '</td>' +
+        '<td class="n">' +
+        cmp.overlapTasks +
+        '</td>' +
+        '<td class="n">' +
+        escapeHtml(fmtPct(cmp.sandboxlessScore)) +
+        '</td>' +
+        '<td class="n">' +
+        escapeHtml(fmtPct(cmp.containerScore)) +
+        '</td>' +
+        '<td class="n">' +
+        (cmp.deltaPoints >= 0 ? '+' : '') +
+        cmp.deltaPoints.toFixed(1) +
+        ' pp</td>' +
+        '<td class="n">' +
+        cmp.ahead +
+        ' / ' +
+        cmp.tied +
+        ' / ' +
+        cmp.behind +
+        '</td>' +
+        '<td class="n">' +
+        escapeHtml(
+          fmtUsd(cmp.sandboxlessCostPerPass) +
+            ' vs ' +
+            fmtUsd(cmp.containerCostPerPass) +
+            costDeltaText,
+        ) +
+        '</td>' +
+        '<td class="n">' +
+        escapeHtml(
+          fmtSec(cmp.sandboxlessMedianSec) + ' vs ' + fmtSec(cmp.containerMedianSec) + speedupText,
+        ) +
+        '</td>' +
+        '<td class="n">' +
+        escapeHtml(fmtSec(cmp.sandboxlessSetupSec) + ' vs ' + fmtSec(cmp.containerSetupSec)) +
+        '</td>' +
+        '</tr>'
+      )
+    })
     .join('\n')
 
   const perTaskRows = tb41.perTask
@@ -1362,6 +1463,19 @@ export function renderHtml(input: {
     costRows +
     '\n          </tbody>\n' +
     '        </table>\n' +
+    '        <h2 id="sandboxless">Sandboxless vs Container (nanocode TB 4.1)</h2>\n' +
+    '        <p>Side-by-side comparison of embedded virtual workspaces (<code>workspace</code>, zero containers) against container-isolated <code>nanocode</code> runs (<code>ns</code> / <code>krun</code>) across pass rate, unit cost ($/pass), median attempt latency, and environment setup time on exact overlapping tasks.</p>\n' +
+    (sandboxlessRows
+      ? '        <table class="results l-page">\n' +
+        '          <caption>nanocode sandboxless (workspace) vs container (ns/krun) on overlapping Terminal-Bench 4.1 tasks.</caption>\n' +
+        '          <thead>\n' +
+        '            <tr><th>Model</th><th class="n">Overlap</th><th class="n">Sandboxless</th><th class="n">Container</th><th class="n">Delta</th><th class="n">W / T / L</th><th class="n">$/pass (ws vs ctr)</th><th class="n">Latency (ws vs ctr)</th><th class="n">Setup (ws vs ctr)</th></tr>\n' +
+        '          </thead>\n' +
+        '          <tbody>\n' +
+        sandboxlessRows +
+        '\n          </tbody>\n' +
+        '        </table>\n'
+      : '        <p><em>Pending first scored sandboxless (<code>workspace</code>) runs across GPT-6.2 Sol/Astra and Claude Opus 5.5, Sonnet 5.5, and Fable 5.2; this table populates automatically as sandboxless arms land.</em></p>\n') +
     '        <h2 id="per-task">Complete 66-task Terminal-Bench 4.1 matrix</h2>\n' +
     '        <p>All 66 Harbor v4.1.0 tasks joined across every major competitor (5 attempts per task) and current nanocode arms. Three tasks require H100 GPUs (GPU) and one requires an MCP service (MCP); the remaining 62 are CPU tasks.</p>\n' +
     '        <table class="l-page">\n' +
@@ -1419,6 +1533,9 @@ export function renderHtml(input: {
     ' TB 4.1 · ' +
     piDeepSwe.length +
     ' DeepSWE</dd></div>\n' +
+    '          <div><dt>Sandboxless</dt><dd>' +
+    ncSandboxlessTb41.length +
+    ' TB 4.1 arms</dd></div>\n' +
     '        </dl>\n' +
     '        <nav aria-label="Contents">\n' +
     '          <h2>Contents</h2>\n' +
@@ -1426,6 +1543,7 @@ export function renderHtml(input: {
     '            <li><a href="#summary">Summary</a></li>\n' +
     '            <li><a href="#tb41">Terminal-Bench 4.1</a></li>\n' +
     '            <li><a href="#cost-sweep">Cost-per-pass sweep</a></li>\n' +
+    '            <li><a href="#sandboxless">Sandboxless vs Container</a></li>\n' +
     '            <li><a href="#per-task">66-task matrix</a></li>\n' +
     '            <li><a href="#deepswe">DeepSWE v1.1</a></li>\n' +
     '            <li><a href="#errors">Errors &amp; gaps</a></li>\n' +
@@ -1535,7 +1653,19 @@ async function main(): Promise<void> {
     }
   }
 
+  const ncTb41Entries = tb41Entries.filter((entry) => entry.harness === 'nanocode')
+  const backendPairs: { containerId: string; sandboxlessId: string }[] = []
+  for (const wsArm of ncTb41Entries.filter((entry) => entry.executionMode === 'sandboxless')) {
+    const key = modelKey(wsArm.model)
+    if (!key) continue
+    const ctrArm = [...ncTb41Entries]
+      .filter((entry) => entry.executionMode === 'container' && modelKey(entry.model) === key)
+      .sort((left, right) => right.tasksCovered - left.tasksCovered)[0]
+    if (ctrArm) backendPairs.push({ containerId: ctrArm.id, sandboxlessId: wsArm.id })
+  }
+
   const tb41 = Scoreboard.assembleSuite({
+    backendPairs,
     comparisons,
     entries: tb41Entries,
     suite: 'terminal-bench',

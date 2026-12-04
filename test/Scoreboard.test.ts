@@ -148,6 +148,7 @@ describe('Scoreboard', () => {
       t2Pass: number,
     ): Scoreboard.ScoreEntry => ({
       agentVersion: null,
+      backend: 'docker',
       build: null,
       ci95: 0,
       comparable: Scoreboard.isComparableModel(model),
@@ -156,11 +157,16 @@ describe('Scoreboard', () => {
       effort: 'max',
       errored: 0,
       errors: [],
+      executionMode: 'container',
       failed: 10 - t1Pass - t2Pass,
+      firstEnvSec: null,
       harness: 'test',
       id,
       kind: 'competitor',
       label: id,
+      meanDurationSec: null,
+      medianDurationSec: null,
+      medianSetupSec: null,
       model,
       pareto: false,
       passed: t1Pass + t2Pass,
@@ -255,5 +261,112 @@ describe('Scoreboard', () => {
     Assert.equal(entry.agentVersion, 'Pi')
     Assert.equal(entry.score, 0.5)
     Assert.equal(entry.costPerPass, 4.5)
+  })
+
+  it('compares sandboxless workspace vs container nanocode runs across pass rate, cost, and latency', () => {
+    const wsRun: Scoreboard.RunSnapshot = {
+      agents: { 'nc-sol': { costUsd: 2.0 } },
+      attempts: [
+        {
+          agent: 'nc-sol',
+          finishedAt: 25_000,
+          id: 'a1',
+          n: 1,
+          outcome: 'passed',
+          reward: 1,
+          sandbox: { backend: 'workspace' },
+          startedAt: 5_000,
+          task: 'terminal-bench/t1',
+          timing: { environmentSetup: { finishedAt: 5_500, startedAt: 5_000 } },
+        },
+        {
+          agent: 'nc-sol',
+          finishedAt: 30_000,
+          id: 'a2',
+          n: 1,
+          outcome: 'passed',
+          reward: 1,
+          sandbox: { backend: 'workspace' },
+          startedAt: 10_000,
+          task: 'terminal-bench/t2',
+          timing: { environmentSetup: { finishedAt: 10_500, startedAt: 10_000 } },
+        },
+      ],
+      id: 'run-ws-1',
+      state: 'finished',
+    }
+    const ctrRun: Scoreboard.RunSnapshot = {
+      agents: { 'nc-sol': { costUsd: 4.0 } },
+      attempts: [
+        {
+          agent: 'nc-sol',
+          finishedAt: 70_000,
+          id: 'b1',
+          n: 1,
+          outcome: 'passed',
+          reward: 1,
+          sandbox: { backend: 'ns' },
+          startedAt: 10_000,
+          task: 'terminal-bench/t1',
+          timing: { environmentSetup: { finishedAt: 18_000, startedAt: 10_000 } },
+        },
+        {
+          agent: 'nc-sol',
+          finishedAt: 70_000,
+          id: 'b2',
+          n: 1,
+          outcome: 'failed',
+          reward: 0,
+          sandbox: { backend: 'ns' },
+          startedAt: 10_000,
+          task: 'terminal-bench/t2',
+          timing: { environmentSetup: { finishedAt: 18_000, startedAt: 10_000 } },
+        },
+      ],
+      id: 'run-ctr-1',
+      state: 'finished',
+    }
+    const ws = Scoreboard.mergeNanoevalGroup(
+      {
+        agent: 'nc-sol',
+        effort: 'max',
+        id: 'nc-sol-ws',
+        kind: 'stock',
+        label: 'nanocode · GPT-6.2 Sol (workspace)',
+        model: 'GPT-6.2 Sol',
+        runIds: ['run-ws-1'],
+        suite: 'terminal-bench',
+      },
+      [wsRun],
+    )
+    const ctr = Scoreboard.mergeNanoevalGroup(
+      {
+        agent: 'nc-sol',
+        effort: 'max',
+        id: 'nc-sol-ctr',
+        kind: 'stock',
+        label: 'nanocode · GPT-6.2 Sol (ns)',
+        model: 'GPT-6.2 Sol',
+        runIds: ['run-ctr-1'],
+        suite: 'terminal-bench',
+      },
+      [ctrRun],
+    )
+    Assert.equal(ws.backend, 'workspace')
+    Assert.equal(ws.executionMode, 'sandboxless')
+    Assert.equal(ws.medianDurationSec, 20)
+    Assert.equal(ws.medianSetupSec, 0.5)
+    Assert.equal(ctr.backend, 'ns')
+    Assert.equal(ctr.executionMode, 'container')
+    Assert.equal(ctr.medianDurationSec, 60)
+    Assert.equal(ctr.medianSetupSec, 8)
+
+    const cmp = Scoreboard.compareSandboxlessVsContainer(ws, ctr)
+    Assert.equal(cmp.overlapTasks, 2)
+    Assert.equal(cmp.deltaPoints, 50)
+    Assert.equal(cmp.speedupFactor, 3)
+    Assert.equal(cmp.costDeltaPct, -75)
+    Assert.equal(cmp.ahead, 1)
+    Assert.equal(cmp.tied, 1)
   })
 })

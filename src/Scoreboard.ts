@@ -1,18 +1,39 @@
 export type AttemptOutcome = 'active' | 'errored' | 'failed' | 'passed' | 'unclaimed'
 
+export type ExecutionMode = 'container' | 'sandboxless' | 'unknown'
+
+export type TimingPhase = {
+  finishedAt: number
+  startedAt: number
+}
+
 export type RunAttempt = {
   agent: string
+  durationMs?: number
   error?: string
   failure?: {
     kind: string
     message: string
   }
+  finishedAt?: number
   id: string
   n: number
   outcome: AttemptOutcome | null
   phase?: string
   reward: number | null
+  sandbox?: {
+    backend?: string
+    provider?: string
+  } | null
+  startedAt?: number
   task: string
+  timing?: {
+    agentExecution?: TimingPhase
+    agentSetup?: TimingPhase
+    environmentSetup?: TimingPhase
+    judge?: TimingPhase
+    verifier?: TimingPhase
+  }
 }
 
 export type RunAgentSummary = {
@@ -57,16 +78,30 @@ export type RunSnapshot = {
   }
   rerunOf?: string | null
   reruns?: readonly string[]
+  runners?: readonly {
+    capabilities?: {
+      backend?: string
+    } | null
+  }[]
   spend?: {
     modelUsd?: number
     sandboxUsd?: number
     toolsUsd?: number
+  }
+  start?: {
+    agentMs?: number | null
+    claimMs?: number | null
+    environmentMs?: number | null
+    modelMs?: number | null
+    runnerMs?: number | null
+    verdictMs?: number | null
   }
   state?: string
 }
 
 export type ArmGroup = {
   agent?: string
+  backend?: string
   build?: string
   effort: string
   harness?: string
@@ -94,6 +129,7 @@ export type ErrorBreakdown = {
 
 export type ScoreEntry = {
   agentVersion: string | null
+  backend: string | null
   build: string | null
   ci95: number
   comparable: boolean
@@ -102,15 +138,20 @@ export type ScoreEntry = {
   effort: string
   errored: number
   errors: readonly ErrorBreakdown[]
+  executionMode: ExecutionMode
   failed: number
+  firstEnvSec: number | null
   harness: string
   id: string
   kind: 'baseline' | 'competitor' | 'cost-sweep' | 'stock'
   label: string
+  meanDurationSec: number | null
+  medianDurationSec: number | null
+  medianSetupSec: number | null
   model: string
   pareto: boolean
   passed: number
-  perTask: Record<string, { passed: number; scored: number }>
+  perTask: Record<string, { durationSec?: number | null; passed: number; scored: number }>
   pooledRate: number | null
   runIds: readonly string[]
   score: number
@@ -145,7 +186,33 @@ export type SameTaskComparison = {
   tied: number
 }
 
+export type BackendComparison = {
+  ahead: number
+  behind: number
+  containerBackend: string | null
+  containerCostPerPass: number | null
+  containerId: string
+  containerLabel: string
+  containerMedianSec: number | null
+  containerScore: number
+  containerSetupSec: number | null
+  costDeltaPct: number | null
+  deltaPoints: number
+  model: string
+  overlapTasks: number
+  sandboxlessBackend: string | null
+  sandboxlessCostPerPass: number | null
+  sandboxlessId: string
+  sandboxlessLabel: string
+  sandboxlessMedianSec: number | null
+  sandboxlessScore: number
+  sandboxlessSetupSec: number | null
+  speedupFactor: number | null
+  tied: number
+}
+
 export type SuiteScoreboard = {
+  backendComparisons: readonly BackendComparison[]
   comparisons: readonly SameTaskComparison[]
   entries: readonly ScoreEntry[]
   oracle: {
@@ -163,6 +230,88 @@ export type SuiteScoreboard = {
 export const gpuTasks = new Set(['fp8-rmsnorm-gemm', 'jax-speedrun-gpu', 'math-eval-grader'])
 
 export const mcpTasks = new Set(['medical-claims-processing'])
+
+export function isSandboxlessBackend(backend: string | null | undefined): boolean {
+  if (!backend) return false
+  const lower = backend.trim().toLowerCase()
+  return lower === 'workspace' || lower === 'sandboxless' || lower === 'virtual-workspace'
+}
+
+export function classifyExecutionMode(backend: string | null | undefined): ExecutionMode {
+  if (!backend) return 'unknown'
+  if (isSandboxlessBackend(backend)) return 'sandboxless'
+  const lower = backend.trim().toLowerCase()
+  if (
+    lower === 'ns' ||
+    lower === 'krun' ||
+    lower === 'modal' ||
+    lower === 'docker' ||
+    lower === 'e2b' ||
+    lower === 'container'
+  ) {
+    return 'container'
+  }
+  return 'unknown'
+}
+
+export function inferRunBackend(run: RunSnapshot): string | null {
+  const counts = new Map<string, number>()
+  for (const attempt of run.attempts) {
+    const backend = attempt.sandbox?.backend?.trim().toLowerCase()
+    if (backend) counts.set(backend, (counts.get(backend) ?? 0) + 1)
+  }
+  if (counts.size > 0) {
+    return [...counts.entries()].sort((left, right) => right[1] - left[1])[0]![0]
+  }
+  for (const runner of run.runners ?? []) {
+    const backend = runner.capabilities?.backend?.trim().toLowerCase()
+    if (backend) counts.set(backend, (counts.get(backend) ?? 0) + 1)
+  }
+  if (counts.size > 0) {
+    return [...counts.entries()].sort((left, right) => right[1] - left[1])[0]![0]
+  }
+  return null
+}
+
+function median(values: readonly number[]): number | null {
+  if (values.length === 0) return null
+  const sorted = [...values].sort((left, right) => left - right)
+  const mid = Math.floor(sorted.length / 2)
+  if (sorted.length % 2 === 1) return sorted[mid]!
+  return (sorted[mid - 1]! + sorted[mid]!) / 2
+}
+
+function phaseSec(phase: TimingPhase | undefined): number | null {
+  if (!phase) return null
+  const delta = phase.finishedAt - phase.startedAt
+  return Number.isFinite(delta) && delta >= 0 ? delta / 1000 : null
+}
+
+function attemptDurationSec(attempt: RunAttempt): number | null {
+  if (
+    typeof attempt.durationMs === 'number' &&
+    Number.isFinite(attempt.durationMs) &&
+    attempt.durationMs >= 0
+  ) {
+    return attempt.durationMs / 1000
+  }
+  if (
+    typeof attempt.startedAt === 'number' &&
+    typeof attempt.finishedAt === 'number' &&
+    Number.isFinite(attempt.finishedAt - attempt.startedAt) &&
+    attempt.finishedAt >= attempt.startedAt
+  ) {
+    return (attempt.finishedAt - attempt.startedAt) / 1000
+  }
+  return null
+}
+
+function attemptSetupSec(attempt: RunAttempt): number | null {
+  const envSec = phaseSec(attempt.timing?.environmentSetup)
+  const agentSetupSec = phaseSec(attempt.timing?.agentSetup)
+  if (envSec === null && agentSetupSec === null) return null
+  return (envSec ?? 0) + (agentSetupSec ?? 0)
+}
 
 export function isPiHarness(harness: string): boolean {
   const lower = harness.trim().toLowerCase()
@@ -269,10 +418,20 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
   const harness = group.harness ?? 'nanocode'
   const isNanocode = harness === 'nanocode'
   let inferredBuild = group.build ?? null
+  let inferredBackend = group.backend?.trim().toLowerCase() ?? null
+  const envStartSamples: number[] = []
   let anyRunning = false
 
   for (const run of ordered) {
     if (run.state === 'running') anyRunning = true
+    if (!inferredBackend) inferredBackend = inferRunBackend(run)
+    if (
+      typeof run.start?.environmentMs === 'number' &&
+      Number.isFinite(run.start.environmentMs) &&
+      run.start.environmentMs >= 0
+    ) {
+      envStartSamples.push(run.start.environmentMs / 1000)
+    }
     if (isNanocode && !inferredBuild && run.nanocode?.harness) {
       const match = /nanocode ([0-9a-f]{7,12})/.exec(run.nanocode.harness)
       if (match) inferredBuild = match[1]!
@@ -315,7 +474,11 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
     }
   }
 
-  const perTask: Record<string, { passed: number; scored: number }> = {}
+  const perTask: Record<string, { durationSec?: number | null; passed: number; scored: number }> =
+    {}
+  const taskDurSums = new Map<string, { count: number; sum: number }>()
+  const durations: number[] = []
+  const setups: number[] = []
   let errored = 0
   let failed = 0
   let passed = 0
@@ -333,6 +496,16 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
       } else {
         failed += 1
       }
+      const durSec = attemptDurationSec(attempt)
+      if (durSec !== null) {
+        durations.push(durSec)
+        const acc = taskDurSums.get(task) ?? { count: 0, sum: 0 }
+        acc.sum += durSec
+        acc.count += 1
+        taskDurSums.set(task, acc)
+      }
+      const setupSec = attemptSetupSec(attempt)
+      if (setupSec !== null) setups.push(setupSec)
       perTask[task] = bucket
     } else if (attempt.outcome === 'errored') {
       errored += 1
@@ -341,6 +514,10 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
     } else {
       unclaimed += 1
     }
+  }
+  for (const [task, acc] of taskDurSums.entries()) {
+    const bucket = perTask[task]
+    if (bucket && acc.count > 0) bucket.durationSec = acc.sum / acc.count
   }
 
   const stats = computeTaskMean(perTask)
@@ -352,8 +529,15 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
   const errors = [...errorCounts.values()].sort((left, right) => right.count - left.count)
   const state = anyRunning || active > 0 || unclaimed > 0 ? 'running' : 'finished'
 
+  const meanDurationSec =
+    durations.length > 0 ? durations.reduce((sum, v) => sum + v, 0) / durations.length : null
+  const medianDurationSec = median(durations)
+  const medianSetupSec = median(setups)
+  const firstEnvSec = envStartSamples.length > 0 ? Math.min(...envStartSamples) : null
+
   return {
     agentVersion: inferredBuild ? harness + ' ' + inferredBuild : isNanocode ? null : harness,
+    backend: inferredBackend,
     build: inferredBuild,
     ci95: stats.ci95,
     comparable: isComparableModel(group.model),
@@ -362,11 +546,16 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
     effort: group.effort,
     errored,
     errors,
+    executionMode: classifyExecutionMode(inferredBackend),
     failed,
+    firstEnvSec,
     harness,
     id: group.id,
     kind: group.kind,
     label: group.label,
+    meanDurationSec,
+    medianDurationSec,
+    medianSetupSec,
     model: group.model,
     pareto: false,
     passed,
@@ -525,7 +714,49 @@ export function compareSameTasks(arm: ScoreEntry, baseline: ScoreEntry): SameTas
   }
 }
 
+export function compareSandboxlessVsContainer(
+  sandboxless: ScoreEntry,
+  container: ScoreEntry,
+): BackendComparison {
+  const base = compareSameTasks(sandboxless, container)
+  const costDeltaPct =
+    sandboxless.costPerPass !== null && container.costPerPass !== null && container.costPerPass > 0
+      ? ((sandboxless.costPerPass - container.costPerPass) / container.costPerPass) * 100
+      : null
+  const speedupFactor =
+    sandboxless.medianDurationSec !== null &&
+    container.medianDurationSec !== null &&
+    sandboxless.medianDurationSec > 0
+      ? container.medianDurationSec / sandboxless.medianDurationSec
+      : null
+  return {
+    ahead: base.ahead,
+    behind: base.behind,
+    containerBackend: container.backend,
+    containerCostPerPass: container.costPerPass,
+    containerId: container.id,
+    containerLabel: container.label,
+    containerMedianSec: container.medianDurationSec,
+    containerScore: base.baselineScore,
+    containerSetupSec: container.medianSetupSec ?? container.firstEnvSec,
+    costDeltaPct,
+    deltaPoints: base.deltaPoints,
+    model: sandboxless.model,
+    overlapTasks: base.overlapTasks,
+    sandboxlessBackend: sandboxless.backend,
+    sandboxlessCostPerPass: sandboxless.costPerPass,
+    sandboxlessId: sandboxless.id,
+    sandboxlessLabel: sandboxless.label,
+    sandboxlessMedianSec: sandboxless.medianDurationSec,
+    sandboxlessScore: base.armScore,
+    sandboxlessSetupSec: sandboxless.medianSetupSec ?? sandboxless.firstEnvSec,
+    speedupFactor,
+    tied: base.tied,
+  }
+}
+
 export function assembleSuite(input: {
+  backendPairs?: readonly { containerId: string; sandboxlessId: string }[]
   comparisons?: readonly { armId: string; baselineId: string }[]
   entries: readonly ScoreEntry[]
   suite: 'deep-swe' | 'terminal-bench'
@@ -544,7 +775,16 @@ export function assembleSuite(input: {
     const baseline = byId.get(pair.baselineId)
     if (arm && baseline) comparisons.push(compareSameTasks(arm, baseline))
   }
+  const backendComparisons: BackendComparison[] = []
+  for (const pair of input.backendPairs ?? []) {
+    const sandboxless = byId.get(pair.sandboxlessId)
+    const container = byId.get(pair.containerId)
+    if (sandboxless && container) {
+      backendComparisons.push(compareSandboxlessVsContainer(sandboxless, container))
+    }
+  }
   return {
+    backendComparisons,
     comparisons,
     entries: marked,
     oracle: matrix.oracle,
