@@ -248,6 +248,9 @@ const options: App.create.Options<Env> = {
       },
     }),
   headless: true,
+  // The gate log keeps no event pages yet, and every attempt's usage and trajectory read them, so
+  // sessions stay on the turn log.
+  gateLog: false,
   // No hedge for the app: a session runs the hedge policy nanocode defaults to, unless its agent
   // names hedgeCapPercent, which limits below gives to that agent's sessions alone.
   limits: async (opened, env): Promise<Opened> => {

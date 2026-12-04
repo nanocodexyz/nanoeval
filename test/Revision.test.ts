@@ -252,11 +252,9 @@ test('the Worker bundles the WASM core of the package it declares, and refuses o
   const root = Path.resolve(import.meta.dirname, '..')
   const layout = Path.join(directory, 'layout')
   const built = Path.join(layout, 'swapped')
-  Fs.mkdirSync(Path.join(layout, 'node_modules'), { recursive: true })
-  Fs.symlinkSync(
-    Path.join(root, 'node_modules', 'nanocode-ts'),
-    Path.join(layout, 'node_modules', 'nanocode-ts'),
-  )
+  // The copied package resolves its dependencies, such as sql.js, where an installed one would.
+  Fs.mkdirSync(layout, { recursive: true })
+  Fs.symlinkSync(Path.join(root, 'node_modules'), Path.join(layout, 'node_modules'))
   Fs.cpSync(Path.join(root, 'node_modules', 'nanocode-ts'), built, { recursive: true })
   Fs.writeFileSync(
     Path.join(built, 'dist', Revision.coreFile),
