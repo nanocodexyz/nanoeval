@@ -589,7 +589,9 @@ export async function isolateFs(
 export async function run(input: run.Input): Promise<Ran> {
   const { exec } = input
   let targetFs: FileSystem.FileSystem = input.fs
-  const activeFetch = exec.offline ? denyFetch : fetch
+  const activeFetch: typeof fetch = exec.offline
+    ? denyFetch
+    : (input, init) => globalThis.fetch(input, init)
   const commands = { ...Node.commands({ fetch: activeFetch }), ...rootCommands }
   const python: Python.Options = {
     maxBytes: 1024 ** 3,

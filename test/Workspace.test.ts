@@ -1256,3 +1256,34 @@ test('separate verifier unpacks tests before overlaying agent artifacts and pres
   const result = await attempt({ read, solve: true, task: task! })
   assert.deepEqual(result.verdict, { reward: 1 }, result.log)
 })
+
+test('online workspace wraps globalThis.fetch so strict this-checking fetch never throws Illegal invocation', async () => {
+  const origFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = function (this: unknown): Promise<Response> {
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError('Illegal invocation: function called with incorrect this reference')
+    }
+    calls++
+    return Promise.resolve(new Response('ok-from-worker-fetch', { status: 200 }))
+  } as typeof fetch
+  try {
+    const fs = MemoryFileSystem.create()
+    const ran = await Workspace.run({
+      exec: {
+        cwd: '/',
+        env: {},
+        files: [],
+        offline: false,
+        script: 'curl -fsS https://example.com/ok',
+        timeoutMs: 10_000,
+      },
+      fs,
+    })
+    assert.equal(ran.code, 0, ran.stderr)
+    assert.equal(ran.stdout, 'ok-from-worker-fetch')
+    assert.equal(calls, 1)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

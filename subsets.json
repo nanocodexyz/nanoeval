@@ -240,6 +240,23 @@
       "sound-change-cascade",
       "telecom-entity-resolution"
     ],
+    "sandboxless-worker": [
+      "bun-sourcemap-leak",
+      "cargo-flight-dispatch",
+      "embedding-drift-monitor",
+      "fin-saccr-rwa",
+      "foodstuff-beta-activity",
+      "glycan-ms2-elucidation",
+      "hof-topology-interpenetration",
+      "html-js-filter",
+      "interleaved-vigenere",
+      "music-harmony",
+      "ontology-kg-querying",
+      "risk-scorer-replay",
+      "session-window-debug",
+      "shadow-relay",
+      "sound-change-cascade"
+    ],
     "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"]
   },
   "terminal-bench-4.1-workspace": {
@@ -264,6 +281,23 @@
       "shadow-relay",
       "sound-change-cascade",
       "telecom-entity-resolution"
+    ],
+    "sandboxless-worker": [
+      "bun-sourcemap-leak",
+      "cargo-flight-dispatch",
+      "embedding-drift-monitor",
+      "fin-saccr-rwa",
+      "foodstuff-beta-activity",
+      "glycan-ms2-elucidation",
+      "hof-topology-interpenetration",
+      "html-js-filter",
+      "interleaved-vigenere",
+      "music-harmony",
+      "ontology-kg-querying",
+      "risk-scorer-replay",
+      "session-window-debug",
+      "shadow-relay",
+      "sound-change-cascade"
     ],
     "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"]
   }
