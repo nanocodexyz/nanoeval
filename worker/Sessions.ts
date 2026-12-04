@@ -326,7 +326,37 @@ const removed = { code: 1000, reason: 'session deleted' }
 
 const owner = 'owner'
 
-function sessionOf(hosted: Hosted) {
+export const sessionProxyPrefix = '/session-proxy'
+
+function localNamespace(
+  namespace: DurableObjectNamespace,
+  selfId: DurableObjectId,
+  self: unknown,
+): DurableObjectNamespace {
+  return {
+    get: (id: DurableObjectId, options?: Parameters<DurableObjectNamespace['get']>[1]) =>
+      id.equals(selfId) ? (self as DurableObjectStub) : namespace.get(id, options),
+    getByName: (name: string, options?: Parameters<DurableObjectNamespace['get']>[1]) => {
+      const id = namespace.idFromName(name)
+      return id.equals(selfId) ? (self as DurableObjectStub) : namespace.get(id, options)
+    },
+    idFromName: (name: string) => namespace.idFromName(name),
+    idFromString: (id: string) => namespace.idFromString(id),
+    jurisdiction: (jurisdiction: DurableObjectJurisdiction) => namespace.jurisdiction(jurisdiction),
+    newUniqueId: (options?: DurableObjectNamespaceNewUniqueIdOptions) =>
+      namespace.newUniqueId(options),
+  } as DurableObjectNamespace
+}
+
+type Dispatch = (
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  selfId: DurableObjectId,
+  self: unknown,
+) => Promise<Response>
+
+function sessionOf(hosted: Hosted, dispatch: Dispatch) {
   const destroy = inherited<Destroy>(hosted, {
     missing: 'delete a session in its object',
     name: 'destroy',
@@ -390,6 +420,28 @@ function sessionOf(hosted: Hosted) {
 
     override async fetch(request: Request): Promise<Response> {
       if (this.detached) return Storage.json({ error: removed.reason }, 410)
+      const url = new URL(request.url)
+      if (url.pathname.startsWith(sessionProxyPrefix + '/')) {
+        const target = new URL(request.url)
+        target.pathname = url.pathname.slice(sessionProxyPrefix.length)
+        const response = await dispatch(
+          new Request(target, request),
+          this.env,
+          this.ctx as unknown as ExecutionContext,
+          this.ctx.id,
+          this,
+        )
+        if (!request.headers.has(Telemetry.header) || !response.ok) return response
+        const page = await response.json<{ has_more: boolean; next_cursor: number }>()
+        return Storage.json({
+          ...page,
+          telemetry: Telemetry.read(this.sql, {
+            after: Number(target.searchParams.get('after') ?? '0'),
+            last: !page.has_more,
+            through: page.next_cursor,
+          }),
+        })
+      }
       const response = await super.fetch(request)
       if (response.body && response.headers.get('content-type') === 'text/event-stream')
         return this.streamed(response)
@@ -398,7 +450,7 @@ function sessionOf(hosted: Hosted) {
       return Storage.json({
         ...page,
         telemetry: Telemetry.read(this.sql, {
-          after: Number(new URL(request.url).searchParams.get('after') ?? '0'),
+          after: Number(url.searchParams.get('after') ?? '0'),
           last: !page.has_more,
           through: page.next_cursor,
         }),
@@ -442,9 +494,20 @@ function sessionOf(hosted: Hosted) {
   }
 }
 
-export const AgentSession = sessionOf(nanocode.AgentSession)
+export const AgentSession = sessionOf(nanocode.AgentSession, (request, env, ctx, selfId, self) => {
+  const target: Env = { ...env, SESSIONS: localNamespace(env.SESSIONS, selfId, self) }
+  delete target.SESSION_POOL
+  return nanocode.fetch(request, target, ctx)
+})
 
-export class WorkspaceSession extends sessionOf(workspaces.AgentSession) {
+export class WorkspaceSession extends sessionOf(
+  workspaces.AgentSession,
+  (request, env, ctx, selfId, self) => {
+    const target: Env = { ...env, SESSIONS: localNamespace(env.WORKSPACES!, selfId, self) }
+    delete target.SESSION_POOL
+    return workspaces.fetch(request, target, ctx)
+  },
+) {
   override async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname !== Workspace.execPath) return super.fetch(request)
     const exec = (await request.json()) as Workspace.Exec

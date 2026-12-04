@@ -4,7 +4,7 @@ import * as Telemetry from '../src/Telemetry.ts'
 import * as Turn from '../src/Turn.ts'
 import * as Workspace from '../src/Workspace.ts'
 import { account, type Env } from './Env.ts'
-import { nanocode, workspaces } from './Sessions.ts'
+import { nanocode, sessionProxyPrefix, workspaces } from './Sessions.ts'
 
 export class LostError extends Error {
   override name = 'Harness.LostError'
@@ -36,13 +36,21 @@ function app(env: Env) {
   return workspaced.has(env) ? workspaces : nanocode
 }
 
-async function call(env: Env, path: string, init: RequestInit = {}): Promise<Response> {
-  return app(env).fetch(
-    new Request('https://nanoeval.internal' + path, {
+function stubOf(env: Env, name: string): DurableObjectStub {
+  return env.SESSIONS.get(env.SESSIONS.idFromName(JSON.stringify([account, name])))
+}
+
+async function call(
+  env: Env,
+  name: string,
+  suffix: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  return stubOf(env, name).fetch(
+    new Request('https://nanoeval.internal' + sessionProxyPrefix + session(name) + suffix, {
       ...init,
       headers: { ...init.headers, authorization: 'Bearer ' + env.ACCESS_TOKEN },
     }),
-    env,
   )
 }
 
@@ -58,7 +66,7 @@ const session = (name: string) => '/sessions/' + encodeURIComponent(name)
 
 export async function token(env: Env, name: string): Promise<string> {
   const minted = await json<{ token: string }>(
-    await call(env, session(name) + '/hands', { method: 'POST' }),
+    await call(env, name, '/hands', { method: 'POST' }),
     'minting a hand token',
   )
   return minted.token
@@ -66,7 +74,7 @@ export async function token(env: Env, name: string): Promise<string> {
 
 export async function warm(env: Env, name: string, turn: Turn.Turn): Promise<void> {
   const { prompt: _prompt, request_id: _requestId, ...preview } = Turn.body(turn)
-  const response = await call(env, session(name) + '/warm', {
+  const response = await call(env, name, '/warm', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(preview),
@@ -75,16 +83,16 @@ export async function warm(env: Env, name: string, turn: Turn.Turn): Promise<voi
 }
 
 export async function hands(env: Env, name: string): Promise<readonly string[]> {
-  const listed = await json<{ hands: string[] }>(
-    await call(env, session(name) + '/hands'),
+  const listed = await json<{ hands: Array<string | { name: string }> }>(
+    await call(env, name, '/hands'),
     'listing hands',
   )
-  return listed.hands
+  return listed.hands.map((entry) => (typeof entry === 'string' ? entry : entry.name))
 }
 
 export async function submit(env: Env, name: string, turn: Turn.Turn): Promise<Report> {
   return json<Report>(
-    await call(env, session(name) + '/turns', {
+    await call(env, name, '/turns', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(Turn.body(turn)),
@@ -94,7 +102,7 @@ export async function submit(env: Env, name: string, turn: Turn.Turn): Promise<R
 }
 
 export async function turn(env: Env, name: string, requestId: string): Promise<Report> {
-  const response = await call(env, session(name) + '/turns/' + encodeURIComponent(requestId))
+  const response = await call(env, name, '/turns/' + encodeURIComponent(requestId))
   if (response.status === 404)
     throw new LostError(
       'the session ' +
@@ -108,11 +116,9 @@ export async function turn(env: Env, name: string, requestId: string): Promise<R
 }
 
 export async function cancel(env: Env, name: string, requestId: string): Promise<void> {
-  const response = await call(
-    env,
-    session(name) + '/turns/' + encodeURIComponent(requestId) + '/cancel',
-    { method: 'POST' },
-  )
+  const response = await call(env, name, '/turns/' + encodeURIComponent(requestId) + '/cancel', {
+    method: 'POST',
+  })
   await response.body?.cancel()
 }
 
@@ -131,7 +137,7 @@ export async function events(
       next_cursor: number
       telemetry?: Telemetry.Row[]
     }>(
-      await call(env, session(name) + '/events?after=' + after + '&limit=' + env.EVENT_PAGE_SIZE, {
+      await call(env, name, '/events?after=' + after + '&limit=' + env.EVENT_PAGE_SIZE, {
         headers: { [Telemetry.header]: '1' },
       }),
       'reading events',
@@ -145,7 +151,8 @@ export async function events(
 export async function watch(env: Env, name: string, input: watch.Input): Promise<watch.Seen> {
   const response = await call(
     env,
-    session(name) + '/events?after=' + input.after + '&limit=' + env.EVENT_PAGE_SIZE,
+    name,
+    '/events?after=' + input.after + '&limit=' + env.EVENT_PAGE_SIZE + '&live=1',
     { headers: { accept: 'text/event-stream' } },
   )
   if (!response.ok || !response.body)

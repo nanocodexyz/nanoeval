@@ -21,10 +21,10 @@ export { AgentSession, EvalsObject as Evals, PlanVault, Pool, Run, WorkspaceSess
 const json = Storage.json
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url)
     if (url.pathname === '/health') return json({ ok: true })
-    if (url.pathname.startsWith('/sessions/')) return nanocode.fetch(request, env)
+    if (url.pathname.startsWith('/sessions/')) return nanocode.fetch(request, env, ctx)
 
     const [, v1, resource, ...path] = url.pathname.split('/')
     if (v1 !== 'v1' || !resource) return json({ error: 'route not found' }, 404)
