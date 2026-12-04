@@ -209,7 +209,7 @@ test('the bootstrap of a remote sandbox checks the runtime and starts its runner
   const home = Path.join(root, 'home')
   const started = await start(home, sha256(bytes))
   assert.equal(started.status, 0, started.stderr)
-  assert.deepEqual(seen, ['Bearer runner-token', '/runner/runs/run-1/blobs/' + sha256(bytes)])
+  assert.deepEqual(seen, ['Bearer runner-token', '/v1/runs/run-1/runner/blobs/' + sha256(bytes)])
   assert.deepEqual(JSON.parse(Fs.readFileSync(Path.join(home, 'cache.started'), 'utf8')), {
     argv: ['runner', '--detach', '--config', Path.join(home, Bootstrap.files.config)],
     hand: Path.join(home, 'cache', 'runtime', sha256(bytes), Bootstrap.files.hand),

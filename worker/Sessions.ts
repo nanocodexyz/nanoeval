@@ -22,11 +22,16 @@ import * as Storage from './Storage.ts'
 import * as WorkersAi from './WorkersAi.ts'
 import * as Vault from './Vault.ts'
 
-const internal = new WeakSet<Request>()
+export async function authorized(request: Request, env: Env): Promise<boolean> {
+  const header = request.headers.get('authorization') ?? ''
+  if (!env.ACCESS_TOKEN || !header.startsWith('Bearer ')) return false
 
-export function internalRequest(request: Request): Request {
-  internal.add(request)
-  return request
+  const encoder = new TextEncoder()
+  const [actual, expected] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(header.slice('Bearer '.length))),
+    crypto.subtle.digest('SHA-256', encoder.encode(env.ACCESS_TOKEN)),
+  ])
+  return crypto.subtle.timingSafeEqual(actual, expected)
 }
 
 function refuse(message: string): Response {
@@ -52,7 +57,7 @@ export const revision =
   (bound as Env).NANOCODE_TS_REVISION || Pins.pinned(manifest.dependencies['nanocode-ts'])
 
 const options: App.create.Options<Env> = {
-  authenticate: (request) => (internal.has(request) ? account : null),
+  authenticate: async (request, env) => ((await authorized(request, env)) ? account : null),
   egress: (env) =>
     Forward.create({
       fetch: async (request, dispatch) => {

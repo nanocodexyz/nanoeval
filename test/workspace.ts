@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { type ChildProcess, spawn } from 'node:child_process'
+import * as Crypto from 'node:crypto'
 import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -375,6 +376,7 @@ async function stop(child: ChildProcess): Promise<void> {
 async function main(): Promise<void> {
   Fs.rmSync(out, { force: true, recursive: true })
   Fs.mkdirSync(out, { recursive: true })
+  const token = Crypto.randomBytes(16).toString('hex')
   const model = await listen(async (request, response) => {
     try {
       const raw = (await read(request)).toString()
@@ -396,13 +398,14 @@ async function main(): Promise<void> {
   const worker = await wrangler({
     port: kept.port,
     vars: {
+      ACCESS_TOKEN: token,
       ANTHROPIC_API_KEY: 'scripted',
       ANTHROPIC_BASE_URL: model.url,
       TICK_MS: String(tickMs),
     },
   })
   try {
-    const api = client({ url: worker.url })
+    const api = client({ token, url: worker.url })
     const imported = await Import.cases(cases(), {
       cache: Path.join(out, 'cache'),
       converter: {
@@ -413,7 +416,7 @@ async function main(): Promise<void> {
         unpack: () => Promise.reject(new Error('a workspace import unpacks no disk')),
       },
       format: 'workspace',
-      store: blobStore('r2', { url: worker.url }),
+      store: blobStore('r2', { token, url: worker.url }),
     })
     assert.ok(imported.tasks.every((task) => task.environment.kind === 'workspace'))
     const { version } = await api.putVersion('e2e-workspace', {

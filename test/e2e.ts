@@ -1566,6 +1566,7 @@ async function main(): Promise<void> {
   })
   const vars: Record<string, string> = {
     ...harness.vars,
+    ACCESS_TOKEN: token,
     COMMIT: 'the-commit-of-the-lane',
     LOCAL_SANDBOX_TOKEN: sandboxToken,
     LOCAL_SANDBOX_URL: sandboxd.url,
@@ -1700,7 +1701,7 @@ async function main(): Promise<void> {
         ...(forward ? ['--slot-forward', forward] : []),
         ...extra,
       ],
-      { env: process.env, stdio: ['ignore', output, output] },
+      { env: { ...process.env, NANOEVAL_TOKEN: token }, stdio: ['ignore', output, output] },
     )
     Fs.closeSync(output)
     const entry = { child, home, name }
@@ -1736,7 +1737,7 @@ async function main(): Promise<void> {
         '--slot-env',
         Path.join(out, 'slot.env'),
       ],
-      { env: process.env, stdio: ['ignore', output, output] },
+      { env: { ...process.env, NANOEVAL_TOKEN: token }, stdio: ['ignore', output, output] },
     )
     Fs.closeSync(output)
     const entry = { child, home, name }
@@ -1780,6 +1781,7 @@ async function main(): Promise<void> {
         process.execPath,
         [Path.resolve('cli/nanoeval.ts'), ...args, '--url', url],
         {
+          env: { ...process.env, NANOEVAL_TOKEN: token },
           stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         },
       )
@@ -2754,6 +2756,7 @@ async function main(): Promise<void> {
             runners.shift()
             const output = Fs.openSync(Path.join(out, 'runner-' + runner.name + '.log'), 'a')
             const resumed = spawn(process.execPath, runner.child.spawnargs.slice(1), {
+              env: { ...process.env, NANOEVAL_TOKEN: token },
               stdio: ['ignore', output, output],
             })
             Fs.closeSync(output)

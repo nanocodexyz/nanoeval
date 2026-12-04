@@ -4,6 +4,7 @@ import type * as WorkersAi from './WorkersAi.ts'
 import type { PlanVault } from './Vault.ts'
 
 export type Env = App.Env & {
+  ACCESS_TOKEN: string
   ANTHROPIC_API_KEY?: string
   ANTHROPIC_AUTH_TOKEN?: string
   ANTHROPIC_BASE_URL?: string

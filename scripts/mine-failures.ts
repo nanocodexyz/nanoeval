@@ -17,7 +17,7 @@ and write report.md, report.json and cases.json under --out (output/mine by defa
 named by its id or a unique prefix of it. Everything fetched is kept under --out/cache, and
 --offline reads only that. --classify codex asks codex exec, signed in as its user, for each
 class instead of the heuristic, and keeps the heuristic scores beside its answer. NANOEVAL_URL
-names the Worker.`
+and NANOEVAL_TOKEN name the Worker.`
 
 export class UsageError extends Error {
   override name = 'MineFailures.UsageError'
@@ -30,6 +30,7 @@ export class FetchError extends Error {
 type Options = {
   cache: string
   offline: boolean
+  token: string
   url: string
 }
 
@@ -48,7 +49,9 @@ async function cached(options: Options, file: string, path: string): Promise<str
   )
     return null
   if (options.offline) throw new FetchError('--offline and the cache has no ' + target)
-  const response = await fetch(options.url + path)
+  const response = await fetch(options.url + path, {
+    headers: { authorization: 'Bearer ' + options.token },
+  })
   await Fs.mkdir(Path.dirname(target), { recursive: true })
   if (response.status === 404) {
     await Fs.writeFile(absent, '')
@@ -215,6 +218,7 @@ async function main(): Promise<void> {
       out: { default: 'output/mine', type: 'string' },
       runs: { type: 'string' },
       tail: { default: '20', type: 'string' },
+      token: { default: process.env['NANOEVAL_TOKEN'], type: 'string' },
       url: { default: process.env['NANOEVAL_URL'], type: 'string' },
     },
   })
@@ -225,11 +229,14 @@ async function main(): Promise<void> {
   if (!values.runs) throw new UsageError('--runs is required\n\n' + usage)
   if (values.classify !== 'heuristic' && values.classify !== 'codex')
     throw new UsageError('--classify is heuristic or codex, not ' + values.classify)
-  if (!values.offline && !values.url)
-    throw new UsageError('NANOEVAL_URL (or --url) names the Worker, unless --offline')
+  if (!values.offline && (!values.url || !values.token))
+    throw new UsageError(
+      'NANOEVAL_URL and NANOEVAL_TOKEN (or --url and --token) name the Worker, unless --offline',
+    )
   const options: Options = {
     cache: Path.join(values.out, 'cache'),
     offline: values.offline ?? false,
+    token: values.token ?? '',
     url: (values.url ?? '').replace(/\/+$/, ''),
   }
   const concurrency = count(values.concurrency, 'concurrency')

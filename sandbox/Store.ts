@@ -220,10 +220,7 @@ export function remote(options: remote.Options): Store {
   const call = async (path: string, init: RequestInit, accept: readonly number[] = []) => {
     const response = await send(base + path, {
       ...init,
-      headers: {
-        ...init.headers,
-        ...(options.token ? { authorization: 'Bearer ' + options.token } : {}),
-      },
+      headers: { ...init.headers, authorization: 'Bearer ' + options.token },
     })
     if (!response.ok && !accept.includes(response.status))
       throw new RequestError(
@@ -319,7 +316,7 @@ export declare namespace remote {
     base: string
     fetch?(input: string, init?: RequestInit): Promise<Response>
     resumeMs?: number
-    token?: string
+    token: string
   }
 }
 

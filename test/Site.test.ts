@@ -323,7 +323,7 @@ test('a run named by its id is read from the Worker once, kept in the site and h
     const out = Path.join(directory, 'site')
     await assert.rejects(
       Command.site({ commit: undefined, manifest: file, out }),
-      /--url is required: the manifest names the run two of a Worker/,
+      /--url and --token are required: the manifest names the run two of a Worker/,
     )
     const asked: string[] = []
     const written = await Command.site({
