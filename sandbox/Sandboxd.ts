@@ -165,29 +165,87 @@ export async function start(options: Options): Promise<Server> {
     }
 
     if (!match[2] && request.method === 'DELETE' && machine) {
+      const cache = options.env?.['NANOEVAL_CACHE']
+      const patterns = [
+        quote(directory + '/slot.sh'),
+        quote(directory + '/cache/runtime/') + '*' + quote('/slot.sh'),
+        ...(cache ? [quote(cache + '/runtime/') + '*' + quote('/slot.sh')] : []),
+      ]
       await there(
-        'cd ' +
-          quote(directory) +
-          ' && if [ -f slot.sh ]; then NANOEVAL_HOME=' +
-          quote(directory) +
-          ' bash slot.sh destroy; fi; rm -rf ' +
-          quote(directory),
+        [
+          'home=' + quote(directory),
+          'slot=""',
+          'for p in ' + patterns.join(' ') + '; do',
+          '  if [ -f "$p" ]; then slot="$p"; break; fi',
+          'done',
+          'if [ -n "$slot" ]; then',
+          '  NANOEVAL_HOME="$home" bash "$slot" destroy || true',
+          'elif [ -f "$home/runner.pid" ]; then',
+          '  pid=$(cat "$home/runner.pid" 2>/dev/null || true)',
+          '  if [ -n "$pid" ]; then',
+          '    kill -TERM -- -"$pid" "$pid" 2>/dev/null || true',
+          '    sleep 0.1',
+          '    kill -KILL -- -"$pid" "$pid" 2>/dev/null || true',
+          '  fi',
+          'fi',
+          'for _ in 1 2 3 4 5; do',
+          '  [ -e "$home" ] || break',
+          '  rm -rf "$home" 2>/dev/null && break',
+          '  sleep 0.1',
+          'done',
+          'rm -rf "$home"',
+        ].join('\n'),
       )
       return { status: 200, value: { deleted: true } }
     }
     if (!match[2] && request.method === 'DELETE') {
-      const script = Path.join(directory, 'slot.sh')
-      const scripted = await Fs.stat(script).then(
-        () => true,
-        () => false,
-      )
-      if (scripted)
-        await run('bash slot.sh destroy', {
-          cwd: directory,
+      const findSlotScript = async (): Promise<string | undefined> => {
+        const direct = Path.join(directory, 'slot.sh')
+        if (
+          await Fs.stat(direct).then(
+            (stat) => stat.isFile(),
+            () => false,
+          )
+        )
+          return direct
+        const runtimeDirs = [
+          Path.join(directory, 'cache', 'runtime'),
+          ...(options.env?.['NANOEVAL_CACHE']
+            ? [Path.join(options.env['NANOEVAL_CACHE'], 'runtime')]
+            : []),
+        ]
+        for (const base of runtimeDirs) {
+          const entries = await Fs.readdir(base).catch(() => [])
+          for (const entry of entries) {
+            const candidate = Path.join(base, entry, 'slot.sh')
+            if (
+              await Fs.stat(candidate).then(
+                (stat) => stat.isFile(),
+                () => false,
+              )
+            )
+              return candidate
+          }
+        }
+        return undefined
+      }
+      const script = await findSlotScript()
+      if (script) {
+        await run('bash ' + quote(script) + ' destroy', {
+          cwd: '/',
           env: { ...env, NANOEVAL_HOME: directory },
           timeoutMs: options.execTimeoutMs,
         }).catch(() => undefined)
-      await Fs.rm(directory, { force: true, recursive: true })
+      }
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          await Fs.rm(directory, { force: true, recursive: true })
+          break
+        } catch {
+          if (attempt === 4) await Fs.rm(directory, { force: true, recursive: true })
+          else await new Promise((resolve) => setTimeout(resolve, 100))
+        }
+      }
       return { status: 200, value: { deleted: true } }
     }
     return { status: 405, value: { error: 'method not allowed' } }

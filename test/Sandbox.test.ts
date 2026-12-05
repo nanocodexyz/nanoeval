@@ -801,3 +801,60 @@ test('a dir slot forks into branches that start from what its workspace held and
   )
   await provider.kill(created.handle)
 })
+
+test('deleting a sandbox with a bundled runtime runs slot.sh destroy from NANOEVAL_CACHE and removes the directory', async () => {
+  const base = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-sandboxd-bundled-'))
+  const sandboxes = Path.join(base, 'sandboxes')
+  const cache = Path.join(base, 'cache')
+  const runtimeDir = Path.join(cache, 'runtime', 'digest123')
+  const marker = Path.join(base, 'destroyed.txt')
+  Fs.mkdirSync(runtimeDir, { recursive: true })
+  Fs.writeFileSync(
+    Path.join(runtimeDir, 'slot.sh'),
+    '#!/usr/bin/env bash\nset -eu\nprintf "%s %s\\n" "$1" "$NANOEVAL_HOME" >> ' +
+      Sandbox.quote(marker) +
+      '\nrm -rf "$NANOEVAL_HOME"\n',
+    { mode: 0o755 },
+  )
+  for (const useMachine of [false, true]) {
+    Fs.rmSync(marker, { force: true })
+    const bundled = await Sandboxd.start({
+      env: { NANOEVAL_CACHE: cache },
+      execTimeoutMs: 30_000,
+      host: '127.0.0.1',
+      ...(useMachine
+        ? {
+            machine: {
+              exec: async (command, opts) => {
+                const out = spawnSync('bash', ['-c', command], {
+                  cwd: opts.cwd,
+                  env: { ...process.env, ...opts.env },
+                  input: opts.input,
+                  timeout: opts.timeoutMs,
+                })
+                return {
+                  exitCode: out.status ?? 1,
+                  stderr: out.stderr?.toString() ?? '',
+                  stdout: out.stdout?.toString() ?? '',
+                }
+              },
+            },
+          }
+        : {}),
+      port: 0,
+      root: sandboxes,
+      token,
+    })
+    try {
+      const provider = Local.create({ token, url: bundled.url })
+      const created = await provider.create({ metadata: {}, template: undefined, timeoutSec: 60 })
+      assert.ok(Fs.existsSync(created.handle.home))
+      await provider.kill(created.handle)
+      assert.ok(!Fs.existsSync(created.handle.home), 'sandbox directory was not removed')
+      assert.equal(Fs.readFileSync(marker, 'utf8').trim(), 'destroy ' + created.handle.home)
+    } finally {
+      await bundled.close()
+    }
+  }
+  Fs.rmSync(base, { force: true, recursive: true })
+})
