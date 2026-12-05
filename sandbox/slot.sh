@@ -654,6 +654,7 @@ halt() {
     compose_firewall_del "$link"
     ip link delete "$link" 2>/dev/null || true
   fi
+  if [ -s "$dir/net.index" ]; then ip link delete "nv$(cat "$dir/net.index")s0" 2>/dev/null || true; fi
   if [ -s "$dir/cgroup" ]; then empty "$(cat "$dir/cgroup")"; fi
   rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/net.gw" "$dir/net.index" "$dir/net.mode" "$dir/ns.pid" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
 }
@@ -1268,7 +1269,7 @@ separate() {
       done 7<"$dir/separate/artifacts"
       halt "$dir"
       reach "$dir" verifier
-      rm -f "$dir/env" "$dir/forked" "$dir/upper.ext4"
+      rm -rf "$dir/compose" "$dir/ctl/hosts" "$dir/env" "$dir/forked" "$dir/hostname" "$dir/shm" "$dir/upper.ext4"
       boot "$dir" "$slot" "${args[1]}" "$cpus" "$memory" "${args[4]}" "$storage" "$base"
       if [ -f "$rt/trust" ]; then
         vm "$dir" exec --socket vm.sock --user 0 -- sh -c "$trusted" sh || die 'the verifier slot cannot add the CA bundle of the machine to its image'
