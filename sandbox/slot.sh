@@ -275,9 +275,11 @@ firewall() {
 table ip nanoeval
 delete table ip nanoeval
 table ip nanoeval {
+  chain compose {
+  }
   chain forward {
     type filter hook forward priority filter; policy accept;
-    iifname "nev*" meta iif == meta oif accept
+    jump compose
     iifname "nev*" oifname "nev*" drop
     iifname "nev*" oifname != "nev*" accept
     oifname "nev*" ct state established,related accept
@@ -295,6 +297,20 @@ table ip nanoeval {
 EOF
 }
 
+compose_firewall_add() {
+  local link=$1
+  nft -f - 2>/dev/null <<EOF || true
+add rule ip nanoeval compose iifname "$link" oifname "$link" accept comment "$link"
+EOF
+}
+
+compose_firewall_del() {
+  local link=$1 handle
+  while IFS= read -r handle; do
+    [ -n "$handle" ] && nft delete rule ip nanoeval compose handle "$handle" 2>/dev/null || true
+  done < <(nft -a list chain ip nanoeval compose 2>/dev/null | awk -v c="\"$link\"" '$0 ~ ("comment " c " # handle ") { print $NF }')
+}
+
 setup_ns() {
   local network=$1 tool
   namespaces
@@ -306,7 +322,7 @@ setup_ns() {
     awk '$1 == "nameserver" && $2 !~ /^127\./ && $2 != "::1"' /etc/resolv.conf >"$krun/resolv.conf"
     [ -s "$krun/resolv.conf" ] || die 'the private network of ns slots needs a nameserver that is not on the loopback of the machine'
     printf '1\n' >/proc/sys/net/ipv4/ip_forward
-    if ! nft list chain ip nanoeval forward 2>/dev/null | grep -q 'oifname != "nev\*" accept'; then firewall; fi
+    if ! nft list chain ip nanoeval forward 2>/dev/null | grep -q 'jump compose'; then firewall; fi
   else
     awk '$1 == "nameserver"' /etc/resolv.conf >"$krun/resolv.conf"
     [ -s "$krun/resolv.conf" ] || die 'the ns backend found no nameserver in /etc/resolv.conf'
@@ -629,11 +645,15 @@ boot() {
 }
 
 halt() {
-  local dir=$1
+  local dir=$1 link
   compose_down "$dir"
   stop_process "$dir" vm.pid
   stop_process "$dir" use.pid
-  if [ -s "$dir/link" ]; then ip link delete "$(cat "$dir/link")" 2>/dev/null || true; fi
+  if [ -s "$dir/link" ]; then
+    link=$(cat "$dir/link")
+    compose_firewall_del "$link"
+    ip link delete "$link" 2>/dev/null || true
+  fi
   if [ -s "$dir/cgroup" ]; then empty "$(cat "$dir/cgroup")"; fi
   rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/net.gw" "$dir/net.index" "$dir/net.mode" "$dir/ns.pid" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
 }
@@ -923,6 +943,8 @@ namespace() {
   printf '%s\n' "$gw" >"$dir/net.gw"
   if [ "$(cat "$dir/net.mode" 2>/dev/null)" = bridge ]; then
     local net_service='' off=3 svc svc_ip
+    compose_firewall_del "nev$index"
+    compose_firewall_add "nev$index"
     net_service=$(cat "$dir/compose/main.network_service" 2>/dev/null || true)
     ip link add "nv${index}s0" type veth peer name eth0 netns "$child"
     ip link set "nv${index}s0" master "nev$index"
@@ -1435,14 +1457,18 @@ cmd_prune() {
 }
 
 cmd_destroy() {
-  local cgroup dir mount
+  local cgroup dir link mount
   stop_process "$home" runner.pid
   for dir in "$home" "$home"/slots/*/; do
     compose_down "$dir"
     reap "$dir"
     stop_process "$dir" relay.pid
     stop_process "$dir" vm.pid
-    if [ -s "$dir/link" ]; then ip link delete "$(cat "$dir/link")" 2>/dev/null || true; fi
+    if [ -s "$dir/link" ]; then
+      link=$(cat "$dir/link")
+      compose_firewall_del "$link"
+      ip link delete "$link" 2>/dev/null || true
+    fi
     cgroup=$(cat "$dir/cgroup" 2>/dev/null) || cgroup=''
     if [ -n "$cgroup" ]; then empty "$cgroup"; fi
   done

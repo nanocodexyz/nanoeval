@@ -41,7 +41,8 @@ function refuse(message: string): Response {
   )
 }
 
-type Opened = App.create.Limits & Pick<Contracts.AgentConfiguration, 'cell_yield_ms' | 'hedge'>
+type Opened = App.create.Limits &
+  Pick<Contracts.AgentConfiguration, 'cell_yield_ms' | 'headless' | 'hedge'>
 
 async function agentOf(env: Env, session: Proxy.Session): Promise<Config.Agent> {
   const answer = await env.RUNS.get(env.RUNS.idFromName(session.run)).fetch(
@@ -255,7 +256,19 @@ const options: App.create.Options<Env> = {
     const session = Proxy.session(opened.authority.session_name ?? '')
     const agent = session && session.judge === undefined ? await agentOf(env, session) : undefined
     const ms = Config.cellYield(agent, env.CELL_YIELD_MS ?? (bound as Env).CELL_YIELD_MS)
+    const headless =
+      agent?.codesign !== false ||
+      Boolean(
+        agent?.finishCheck ||
+        agent?.foldFinish ||
+        agent?.briefFinish ||
+        agent?.persistFinish ||
+        agent?.finishAmbiguity ||
+        agent?.finishRetries !== undefined ||
+        agent?.lateFinishCheckMs !== undefined,
+      )
     return {
+      ...(headless ? { headless } : {}),
       ...(ms === undefined ? {} : { cell_yield_ms: ms }),
       ...(agent?.hedgeCapPercent === undefined
         ? {}
