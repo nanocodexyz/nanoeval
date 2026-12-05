@@ -28,6 +28,7 @@ const realSetTimeout = globalThis.setTimeout
 const realClearTimeout = globalThis.clearTimeout
 const realSetInterval = globalThis.setInterval
 const realClearInterval = globalThis.clearInterval
+const realSetImmediate = globalThis.setImmediate
 const realDateNow = Date.now
 
 export function create(startMs = 1_700_000_000_000): Clock {
@@ -88,6 +89,12 @@ export function create(startMs = 1_700_000_000_000): Clock {
   const drain = async (rounds = 12): Promise<void> => {
     for (let round = 0; round < rounds; round++) {
       await new Promise<void>((resolve) => queueMicrotask(resolve))
+    }
+    for (let tick = 0; tick < 4; tick++) {
+      await new Promise<void>((resolve) => realSetImmediate(resolve))
+      for (let round = 0; round < 4; round++) {
+        await new Promise<void>((resolve) => queueMicrotask(resolve))
+      }
     }
   }
 
@@ -151,7 +158,7 @@ export function create(startMs = 1_700_000_000_000): Clock {
           if (idleYields < 30) {
             idleYields++
             await new Promise<void>((resolve) =>
-              idleYields <= 10 ? setImmediate(resolve) : realSetTimeout(resolve, 1),
+              idleYields <= 10 ? realSetImmediate(resolve) : realSetTimeout(resolve, 1),
             )
             await drain()
             continue

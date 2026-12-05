@@ -306,12 +306,35 @@ function inferEffort(name: string): string {
   return ''
 }
 
+const deepSweInfraTokens = [
+  'environment',
+  'docker',
+  'container',
+  'sandbox',
+  'daytona',
+  'modal',
+  'e2b',
+  'krun',
+  'verifier',
+  'cancelled',
+  'keyboardinterrupt',
+  'infra',
+  'imagepull',
+  'disk',
+  'quota',
+  'ratelimit',
+  '429',
+  '502',
+  '503',
+  '530',
+]
+
 function isDeepSweInfraError(exceptionType: string | null): boolean {
   if (!exceptionType) return false
   const lower = exceptionType.toLowerCase()
   if (lower.includes('timeout') && lower.includes('agent')) return false
   if (lower.includes('contextlength') || lower.includes('maxtokens')) return false
-  return true
+  return deepSweInfraTokens.some((token) => lower.includes(token))
 }
 
 async function loadDeepSweHarbor(options: {
@@ -485,8 +508,8 @@ async function loadDeepSweHarbor(options: {
 function tb41CacheToEntries(cache: HarborTb41Cache): Scoreboard.ScoreEntry[] {
   return cache.entries.map((item) => {
     const stats = Scoreboard.computeTaskMean(item.perTask)
-    const score = item.harborAccuracy > 0 ? item.harborAccuracy / 100 : stats.score
-    const ci95 = item.ci95 > 0 ? item.ci95 / 100 : stats.ci95
+    const score = stats.tasksCovered > 0 ? stats.score : item.harborAccuracy / 100
+    const ci95 = stats.tasksCovered > 0 ? stats.ci95 : item.ci95 / 100
     const costPerTrial =
       item.totalCostUsd !== null && item.nTrials > 0 ? item.totalCostUsd / item.nTrials : null
     const costPerPass =
@@ -1333,9 +1356,10 @@ function paretoSvg(entries) {
   const padT = 22, padB = 42, padL = 52, padR = 24;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
+  const fullSuiteTasks = (D.tb41.tasks || []).length || 66;
   const pts = entries.filter(e =>
     e.comparable &&
-    e.tasksCovered >= 16 &&
+    e.tasksCovered >= fullSuiteTasks &&
     !isGemini(e) &&
     typeof e.costPerPass === 'number' &&
     e.costPerPass > 0 &&
@@ -1475,7 +1499,15 @@ document.getElementById('mainLegend').innerHTML = [
 ].map(([c, l]) => '<span><span class="sw" style="background:' + c + '"></span>' + esc(l) + '</span>').join('');
 
 const tbEntries = D.tb41.entries || [];
-const validTbEntries = tbEntries.filter(e => e.comparable && (e.source === 'harbor' || e.tasksCovered >= 16));
+const tbTotalTasks = (D.tb41.tasks || []).length || 66;
+const validTbEntries = tbEntries.filter(e => e.comparable && (e.source === 'harbor' || e.tasksCovered >= tbTotalTasks));
+const h2hTbEntries = tbEntries.filter(e => e.comparable && (e.source === 'harbor' || e.tasksCovered > 0));
+
+function taskRate(bucket) {
+  return bucket && typeof bucket.scored === 'number' && bucket.scored > 0
+    ? bucket.passed / bucket.scored
+    : null;
+}
 
 function pickBestArm(list) {
   return [...list].sort((a, b) => {
@@ -1485,7 +1517,9 @@ function pickBestArm(list) {
 }
 
 function sharedOverlapScore(arms) {
-  const taskSets = arms.map(a => new Set(Object.keys(a.perTask || {})));
+  const taskSets = arms.map(
+    a => new Set(Object.keys(a.perTask || {}).filter(t => taskRate(a.perTask[t]) !== null)),
+  );
   if (!taskSets.length) return { count: 0, scores: {} };
   const shared = [...taskSets[0]].filter(t => taskSets.every(s => s.has(t)));
   const scores = {};
@@ -1495,7 +1529,7 @@ function sharedOverlapScore(arms) {
       continue;
     }
     let sum = 0;
-    for (const t of shared) sum += a.perTask[t].rate;
+    for (const t of shared) sum += taskRate(a.perTask[t]);
     scores[a.id] = sum / shared.length;
   }
   return { count: shared.length, scores };
@@ -1516,7 +1550,7 @@ function renderH2h() {
 
   for (const fam of families) {
     const nativeArm = tbEntries.find(e => e.id === fam.nativeId);
-    const ncCtr = pickBestArm(validTbEntries.filter(e => e.harness === 'nanocode' && e.executionMode !== 'sandboxless' && e.kind !== 'cost-sweep' && modelKey(e.model) === fam.key));
+    const ncCtr = pickBestArm(h2hTbEntries.filter(e => e.harness === 'nanocode' && e.executionMode !== 'sandboxless' && e.kind !== 'cost-sweep' && modelKey(e.model) === fam.key));
     const ncWs = pickBestArm(tbEntries.filter(e => e.harness === 'nanocode' && e.executionMode === 'sandboxless' && e.tasksCovered > 0 && modelKey(e.model) === fam.key));
     const piArm = pickBestArm(tbEntries.filter(e => isPi(e.harness) && e.tasksCovered > 0 && modelKey(e.model) === fam.key));
 
@@ -1728,6 +1762,11 @@ function renderCostSweep() {
 
   const topP = passSorted[0];
   const lowC = costSorted[0];
+  const codexRef = sweep.find(e => e.harness === 'Codex' && typeof e.costPerPass === 'number' && e.costPerPass > 0);
+  const lowCRatio =
+    lowC && codexRef && lowC.costPerPass > 0 && codexRef.costPerPass > lowC.costPerPass
+      ? ' — <b>' + (codexRef.costPerPass / lowC.costPerPass).toFixed(1) + '×</b> cheaper than Codex max (' + fmtUsd(codexRef.costPerPass) + '/pass).'
+      : '.';
   document.getElementById('sweepGrid').innerHTML =
     vCard(
       'GPT-6.2 Sol — Pass Rate by Effort',
@@ -1738,7 +1777,7 @@ function renderCostSweep() {
     ) +
     vCard(
       'GPT-6.2 Sol — Cost per Pass ($/pass)',
-      lowC ? 'Cheapest: <b>' + esc(lowC.label) + '</b> at <span class="agent-txt">' + fmtUsd(lowC.costPerPass) + '/pass</span> — <b>1.6×</b> cheaper than Codex max ($1.72/pass).' : '',
+      lowC ? 'Cheapest: <b>' + esc(lowC.label) + '</b> at <span class="agent-txt">' + fmtUsd(lowC.costPerPass) + '/pass</span>' + lowCRatio : '',
       vBarSvg(costItems, { aria: 'Cost sweep dollar per pass', height: 242, log, padB: 52, sort: 'asc', width: 520, yFmt: fmtTickUsd }),
       '<span class="dir">↓ lower</span>',
       log ? 'log' : 'linear',
@@ -1764,8 +1803,8 @@ function renderSandboxless() {
       { best: c.containerScore > c.sandboxlessScore, color: 'var(--nc)', disp: fmtPct(c.containerScore), isNc: true, label: 'Container', label2: c.containerBackend || 'ns/krun', v: c.containerScore * 100 },
     ];
     const latItems = [
-      { best: (c.sandboxlessMedianDurationSec ?? 1e9) <= (c.containerMedianDurationSec ?? 1e9), color: 'var(--nc-alt)', disp: fmtSec(c.sandboxlessMedianDurationSec), isNc: true, label: 'Sandboxless', label2: 'workspace', v: c.sandboxlessMedianDurationSec },
-      { best: (c.containerMedianDurationSec ?? 1e9) < (c.sandboxlessMedianDurationSec ?? 1e9), color: 'var(--nc)', disp: fmtSec(c.containerMedianDurationSec), isNc: true, label: 'Container', label2: c.containerBackend || 'ns/krun', v: c.containerMedianDurationSec },
+      { best: (c.sandboxlessMedianSec ?? 1e9) <= (c.containerMedianSec ?? 1e9), color: 'var(--nc-alt)', disp: fmtSec(c.sandboxlessMedianSec), isNc: true, label: 'Sandboxless', label2: 'workspace', v: c.sandboxlessMedianSec },
+      { best: (c.containerMedianSec ?? 1e9) < (c.sandboxlessMedianSec ?? 1e9), color: 'var(--nc)', disp: fmtSec(c.containerMedianSec), isNc: true, label: 'Container', label2: c.containerBackend || 'ns/krun', v: c.containerMedianSec },
     ];
     html += vCard(
       c.model + ' — Pass Rate (' + c.overlapTasks + ' shared tasks)',
@@ -1776,7 +1815,7 @@ function renderSandboxless() {
     );
     html += vCard(
       c.model + ' — Median Wall Latency',
-      'Sandboxless <span class="agent-txt">' + fmtSec(c.sandboxlessMedianDurationSec) + '</span> vs Container <b>' + fmtSec(c.containerMedianDurationSec) + '</b>',
+      'Sandboxless <span class="agent-txt">' + fmtSec(c.sandboxlessMedianSec) + '</span> vs Container <b>' + fmtSec(c.containerMedianSec) + '</b>',
       vBarSvg(latItems, { height: 215, sort: 'asc', width: 420, yFmt: fmtTickSec }),
       '<span class="dir">↓ lower</span>',
       'linear',
@@ -1862,7 +1901,7 @@ function renderTb41Table() {
   const rows = [...tbEntries, ...(D.costSweep || []).filter(e => e.kind === 'cost-sweep')]
     .filter(e => {
       if (showAll) return true;
-      if (e.source === 'nanoeval') return e.tasksCovered >= 16 || e.kind === 'cost-sweep';
+      if (e.source === 'nanoeval') return e.tasksCovered >= tbTotalTasks || e.kind === 'cost-sweep';
       if (isGemini(e)) return false;
       if (e.id === 'harbor-tb41-github-copilot-copilot-fusion-max') return true;
       return flagshipKeys.has(modelKey(e.model)) && e.effort === 'max';
@@ -1881,7 +1920,7 @@ function renderTb41Table() {
 
 function renderMatrix() {
   const cols = [
-    ...validTbEntries.filter(e => e.harness === 'nanocode' && e.kind !== 'cost-sweep').slice(0, 6).map(e => ({
+    ...h2hTbEntries.filter(e => e.harness === 'nanocode' && e.kind !== 'cost-sweep').slice(0, 6).map(e => ({
       id: e.id,
       label: (e.executionMode === 'sandboxless' ? 'nc(ws) ' : 'nc ') + shortModel(e.model),
     })),
@@ -1903,7 +1942,7 @@ function renderMatrix() {
 
   const rowsHtml = [];
   for (const t of tasks) {
-    const vals = activeCols.map(c => byId.get(c.id).perTask?.[t]?.rate ?? null);
+    const vals = activeCols.map(c => taskRate(byId.get(c.id).perTask?.[t]));
     const present = vals.filter(v => v !== null);
     if (diffOnly && present.length >= 2) {
       const mn = Math.min(...present);

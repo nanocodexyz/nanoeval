@@ -1,3 +1,4 @@
+import * as Crypto from 'node:crypto'
 import * as Os from 'node:os'
 import * as WorkerThreads from 'node:worker_threads'
 import * as Scenarios from './Scenarios.ts'
@@ -27,6 +28,7 @@ type Aggregate = {
   totalAttempts: number
   totalEvictions: number
   totalStaleFenced: number
+  traces: Array<{ hash: string; scenario: string; seed: number }>
 }
 
 function emptyAggregate(): Aggregate {
@@ -39,6 +41,7 @@ function emptyAggregate(): Aggregate {
     totalAttempts: 0,
     totalEvictions: 0,
     totalStaleFenced: 0,
+    traces: [],
   }
 }
 
@@ -53,6 +56,7 @@ function mergeAggregate(target: Aggregate, source: Aggregate): void {
   target.totalAttempts += source.totalAttempts
   target.totalEvictions += source.totalEvictions
   target.totalStaleFenced += source.totalStaleFenced
+  target.traces.push(...source.traces)
 }
 
 function parseArgs(argv: readonly string[]): Options {
@@ -107,6 +111,7 @@ async function runBatch(input: WorkerInput): Promise<Aggregate> {
       aggregate.totalEvictions += metrics.doEvictions
       aggregate.totalStaleFenced += metrics.staleClaimsFenced
       aggregate.totalApiKeyLeaks += metrics.apiKeyLeaks
+      aggregate.traces.push({ hash: metrics.traceHash, scenario: name, seed })
       if (input.verbose) {
         console.log(
           'pass seed=' +
@@ -118,7 +123,9 @@ async function runBatch(input: WorkerInput): Promise<Aggregate> {
             ' maxSubreq=' +
             metrics.maxSubrequests +
             ' maxDepth=' +
-            metrics.maxDepth,
+            metrics.maxDepth +
+            ' trace=' +
+            metrics.traceHash,
         )
       }
     } catch (error) {
@@ -194,7 +201,6 @@ async function main(): Promise<void> {
     options.jobs ??
     (seedList.length <= 1 ? 1 : Math.min(Os.availableParallelism(), 4, seedList.length))
 
-  const startedAt = performance.now()
   const aggregate = emptyAggregate()
   try {
     if (workers <= 1) {
@@ -232,17 +238,22 @@ async function main(): Promise<void> {
     return
   }
 
-  const elapsedMs = Math.round(performance.now() - startedAt)
   const summary = Object.entries(aggregate.counts)
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([name, count]) => name + '=' + count)
     .join(' ')
+  const traceDigest = Crypto.createHash('sha256')
+    .update(
+      JSON.stringify(
+        aggregate.traces.sort((a, b) => a.seed - b.seed || a.scenario.localeCompare(b.scenario)),
+      ),
+    )
+    .digest('hex')
+    .slice(0, 16)
   console.log(
     'DST passed: ' +
       seedList.length +
-      ' seed(s) in ' +
-      elapsedMs +
-      ' ms (' +
+      ' seed(s) (' +
       workers +
       ' worker' +
       (workers === 1 ? '' : 's') +
@@ -261,7 +272,9 @@ async function main(): Promise<void> {
       ' | maxSubreq=' +
       aggregate.maxSubrequests +
       ' | maxDepth=' +
-      aggregate.maxDepth,
+      aggregate.maxDepth +
+      ' | trace=' +
+      traceDigest,
   )
 }
 

@@ -51,9 +51,10 @@ export type SessionState = {
 export function createSessionClass(options: {
   faults: SessionFaults
   namespace: 'SESSIONS' | 'WORKSPACES'
+  stats?: { directCalls: number; proxyCalls: number }
   world: Runtime.World
 }): Runtime.SimDoClass {
-  const { faults, namespace, world } = options
+  const { faults, namespace, stats, world } = options
   const { clock, prng } = world
 
   return class SimSession {
@@ -291,11 +292,13 @@ export function createSessionClass(options: {
       }
 
       if (!url.pathname.startsWith('/session-proxy/sessions/')) {
+        if (stats) stats.directCalls++
         world.recordViolation(
           'Session called without /session-proxy prefix (would run inside Run DO): ' + url.pathname,
         )
         return Response.json({ error: 'missing session-proxy prefix' }, { status: 400 })
       }
+      if (stats) stats.proxyCalls++
 
       const auth = request.headers.get('authorization')
       if (auth !== 'Bearer ' + String(this.env['ACCESS_TOKEN'] ?? '')) {
