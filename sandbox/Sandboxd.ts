@@ -171,31 +171,60 @@ export async function start(options: Options): Promise<Server> {
         quote(directory + '/cache/runtime/') + '*' + quote('/slot.sh'),
         ...(cache ? [quote(cache + '/runtime/') + '*' + quote('/slot.sh')] : []),
       ]
-      await there(
+      const removed = await there(
         [
           'home=' + quote(directory),
+          'real=$(readlink -f "$home" 2>/dev/null || printf "%s" "$home")',
+          'if [ -f "$home/runner.pid" ]; then',
+          '  pid=$(cat "$home/runner.pid" 2>/dev/null || true)',
+          '  case "$pid" in ""|*[!0-9]*) pid="" ;; esac',
+          '  if [ -n "$pid" ] && [ "$(readlink "/proc/$pid/cwd" 2>/dev/null || true)" = "$real" ]; then',
+          '    kill -KILL -- -"$pid" "$pid" 2>/dev/null || true',
+          '    pkill -KILL -s "$pid" 2>/dev/null || true',
+          '  fi',
+          'fi',
           'slot=""',
           'for p in ' + patterns.join(' ') + '; do',
           '  if [ -f "$p" ]; then slot="$p"; break; fi',
           'done',
           'if [ -n "$slot" ]; then',
           '  NANOEVAL_HOME="$home" bash "$slot" destroy || true',
-          'elif [ -f "$home/runner.pid" ]; then',
-          '  pid=$(cat "$home/runner.pid" 2>/dev/null || true)',
-          '  if [ -n "$pid" ]; then',
-          '    kill -TERM -- -"$pid" "$pid" 2>/dev/null || true',
-          '    sleep 0.1',
-          '    kill -KILL -- -"$pid" "$pid" 2>/dev/null || true',
-          '  fi',
           'fi',
-          'for _ in 1 2 3 4 5; do',
+          'kill_home() {',
+          '  _kh_keep=" "',
+          '  _kh_p=$$',
+          '  while [ -n "$_kh_p" ] && [ "$_kh_p" -gt 1 ]; do',
+          '    _kh_keep="$_kh_keep$_kh_p "',
+          '    _kh_ppid=$(awk \'{ sub(/.*\\) /, ""); print $2 }\' "/proc/$_kh_p/stat" 2>/dev/null || true)',
+          '    case "$_kh_ppid" in ""|*[!0-9]*) break ;; esac',
+          '    [ "$_kh_ppid" != "$_kh_p" ] || break',
+          '    _kh_p=$_kh_ppid',
+          '  done',
+          '  for _kh_dir in /proc/[0-9]*; do',
+          '    _kh_p=${_kh_dir#/proc/}',
+          '    case "$_kh_keep" in *" $_kh_p "*) continue ;; esac',
+          '    _kh_cwd=$(readlink "/proc/$_kh_p/cwd" 2>/dev/null || true)',
+          '    case "$_kh_cwd" in "$real"|"$real"/*) kill -KILL "$_kh_p" 2>/dev/null || true ;; esac',
+          '  done',
+          '}',
+          'unmount_home() {',
+          '  awk -v home="$real/" \'index($2, home) == 1 { print $2 }\' /proc/mounts 2>/dev/null | sort -r | while IFS= read -r _uh_m; do',
+          '    [ -n "$_uh_m" ] && umount -l "$_uh_m" 2>/dev/null || true',
+          '  done',
+          '}',
+          'for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do',
           '  [ -e "$home" ] || break',
-          '  rm -rf "$home" 2>/dev/null && break',
+          '  unmount_home',
+          '  rm -rf "$home" 2>/dev/null && [ ! -e "$home" ] && break',
+          '  kill_home',
           '  sleep 0.1',
           'done',
-          'rm -rf "$home"',
+          '[ ! -e "$home" ] || rm -rf "$home"',
         ].join('\n'),
       )
+      if (removed.exitCode !== 0) {
+        return { status: 500, value: { error: removed.stderr || 'failed to delete sandbox' } }
+      }
       return { status: 200, value: { deleted: true } }
     }
     if (!match[2] && request.method === 'DELETE') {
@@ -230,6 +259,23 @@ export async function start(options: Options): Promise<Server> {
         return undefined
       }
       const script = await findSlotScript()
+      const stopRunnerGroup = async () => {
+        const raw = await Fs.readFile(Path.join(directory, 'runner.pid'), 'utf8').catch(() => '')
+        const pid = Number(raw.trim())
+        if (!Number.isInteger(pid) || pid <= 1) return
+        const [realDir, procCwd] = await Promise.all([
+          Fs.realpath(directory).catch(() => undefined),
+          Fs.readlink('/proc/' + pid + '/cwd').catch(() => undefined),
+        ])
+        if (realDir && procCwd && procCwd !== realDir) return
+        try {
+          process.kill(-pid, 'SIGKILL')
+        } catch {}
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch {}
+      }
+      await stopRunnerGroup()
       if (script) {
         await run('bash ' + quote(script) + ' destroy', {
           cwd: '/',
@@ -237,12 +283,12 @@ export async function start(options: Options): Promise<Server> {
           timeoutMs: options.execTimeoutMs,
         }).catch(() => undefined)
       }
-      for (let attempt = 0; attempt < 5; attempt++) {
+      for (let attempt = 0; attempt < 20; attempt++) {
         try {
           await Fs.rm(directory, { force: true, recursive: true })
           break
         } catch {
-          if (attempt === 4) await Fs.rm(directory, { force: true, recursive: true })
+          if (attempt === 19) await Fs.rm(directory, { force: true, recursive: true })
           else await new Promise((resolve) => setTimeout(resolve, 100))
         }
       }

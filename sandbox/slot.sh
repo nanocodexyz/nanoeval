@@ -127,6 +127,60 @@ stop_process() {
   tail --pid="$pid" -f /dev/null -s 0.01
 }
 
+wait_dead() {
+  local pid=$1 i stat
+  for ((i = 0; i < 100; i++)); do
+    [ -d "/proc/$pid" ] || return 0
+    stat=$(awk '{ sub(/.*\) /, ""); print $1 }' "/proc/$pid/stat" 2>/dev/null) || return 0
+    [ "$stat" = Z ] && return 0
+    sleep 0.01
+  done
+}
+
+stop_group() {
+  local dir=$1 pid real
+  pid=$(cat "$dir/$2" 2>/dev/null) || return 0
+  [[ $pid =~ ^[0-9]+$ ]] || return 0
+  real=$(readlink -f "$dir" 2>/dev/null) || return 0
+  [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$real" ] || return 0
+  kill -KILL -- -"$pid" "$pid" 2>/dev/null || true
+  pkill -KILL -s "$pid" 2>/dev/null || true
+  wait_dead "$pid"
+}
+
+stop_home_processes() {
+  local real=$1 keep=' ' p=$BASHPID ppid cwd
+  local -a pids=()
+  while [[ $p =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ]; do
+    keep="$keep$p "
+    ppid=$(awk '{ sub(/.*\) /, ""); print $2 }' "/proc/$p/stat" 2>/dev/null) || break
+    [ -n "$ppid" ] && [ "$ppid" != "$p" ] || break
+    p=$ppid
+  done
+  for p in /proc/[0-9]*; do
+    p=${p#/proc/}
+    case $keep in *" $p "*) continue ;; esac
+    cwd=$(readlink "/proc/$p/cwd" 2>/dev/null) || continue
+    case $cwd in
+      "$real" | "$real"/*)
+        kill -KILL "$p" 2>/dev/null || true
+        pids+=("$p")
+        ;;
+    esac
+  done
+  for p in "${pids[@]}"; do
+    wait_dead "$p"
+  done
+}
+
+unmount_home() {
+  local real=$1 mount
+  while IFS= read -r mount; do
+    [ -n "$mount" ] || continue
+    umount -l "$mount" 2>/dev/null || true
+  done < <(awk -v home="$real/" 'index($2, home) == 1 { print $2 }' /proc/mounts 2>/dev/null | sort -r)
+}
+
 forwards() {
   local forward
   for forward in ${NANOEVAL_SLOT_FORWARD:-}; do
@@ -1458,26 +1512,37 @@ cmd_prune() {
 }
 
 cmd_destroy() {
-  local cgroup dir link mount
-  stop_process "$home" runner.pid
+  local attempt cgroup dir link real
+  real=$(readlink -f "$home" 2>/dev/null) || real=$home
+  stop_group "$home" runner.pid
   for dir in "$home" "$home"/slots/*/; do
-    compose_down "$dir"
-    reap "$dir"
-    stop_process "$dir" relay.pid
-    stop_process "$dir" vm.pid
+    [ -d "$dir" ] || continue
+    compose_down "$dir" || true
+    reap "$dir" || true
+    stop_process "$dir" relay.pid || true
+    stop_process "$dir" vm.pid || true
+    stop_process "$dir" use.pid || true
     if [ -s "$dir/link" ]; then
-      link=$(cat "$dir/link")
-      compose_firewall_del "$link"
-      ip link delete "$link" 2>/dev/null || true
+      link=$(cat "$dir/link" 2>/dev/null) || link=''
+      if [ -n "$link" ]; then
+        compose_firewall_del "$link" || true
+        ip link delete "$link" 2>/dev/null || true
+      fi
     fi
     cgroup=$(cat "$dir/cgroup" 2>/dev/null) || cgroup=''
-    if [ -n "$cgroup" ]; then empty "$cgroup"; fi
+    if [ -n "$cgroup" ]; then empty "$cgroup" || true; fi
   done
-  pkill -f "$home/rt/nanocode hand" >/dev/null 2>&1 || true
+  pkill -KILL -f "$home/rt/nanocode hand" >/dev/null 2>&1 || true
   pkill -KILL -f "$krun/nanoeval-krun vm " >/dev/null 2>&1 || true
-  while IFS= read -r mount; do
-    umount -l "$mount"
-  done < <(awk -v home="$home/" 'index($2, home) == 1 { print $2 }' /proc/mounts | sort -r)
+  stop_home_processes "$real"
+  unmount_home "$real"
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    [ -e "$home" ] || return 0
+    rm -rf "$home" 2>/dev/null && [ ! -e "$home" ] && return 0
+    stop_home_processes "$real"
+    unmount_home "$real"
+    sleep 0.1
+  done
   rm -rf "$home"
 }
 
