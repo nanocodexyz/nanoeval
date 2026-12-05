@@ -705,8 +705,8 @@ compose_boot() {
   if [ -s "$home/limits" ]; then
     cgroup=$(cat "$home/limits")/$(key "$at")
     mkdir -p "$cgroup"
-    mem=$(cat "$dir/compose/$name.memory" "$dir/memory" 2>/dev/null | head -n 1)
-    svcpus=$(cat "$dir/compose/$name.cpus" "$dir/vcpus" 2>/dev/null | head -n 1)
+    if [ -s "$dir/compose/$name.memory" ]; then mem=$(cat "$dir/compose/$name.memory"); else mem=$(cat "$dir/memory" 2>/dev/null || true); fi
+    if [ -s "$dir/compose/$name.cpus" ]; then svcpus=$(cat "$dir/compose/$name.cpus"); else svcpus=$(cat "$dir/vcpus" 2>/dev/null || true); fi
     if [ -n "$mem" ]; then
       printf '%sM\n' "$mem" >"$cgroup/memory.max"
       if [ -f "$cgroup/memory.swap.max" ]; then printf '0\n' >"$cgroup/memory.swap.max"; fi

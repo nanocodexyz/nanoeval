@@ -251,6 +251,7 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
 
 const options: App.create.Options<Env> = {
   authenticate: async (request, env) => ((await authorized(request, env)) ? account : null),
+  durableSubagents: true,
   egress,
   limits: async (opened, env): Promise<Opened> => {
     const session = Proxy.session(opened.authority.session_name ?? '')
