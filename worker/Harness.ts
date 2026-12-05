@@ -46,10 +46,24 @@ async function call(
   suffix: string,
   init: RequestInit = {},
 ): Promise<Response> {
+  const headers = new Headers(init.headers)
+  headers.set('authorization', 'Bearer ' + env.ACCESS_TOKEN)
+  // Route session turns and reads through the stateless Worker (SELF service binding)
+  // so AgentRuntime runs in horizontally-scaled Worker isolates while the Session DO
+  // sleeps during LLM I/O. Telemetry-annotated /events reads still pass through the DO.
+  if (env.SELF && !headers.has(Telemetry.header)) {
+    const prefix = workspaced.has(env) ? '/workspaces' : ''
+    return env.SELF.fetch(
+      new Request('https://nanoeval.internal' + prefix + session(name) + suffix, {
+        ...init,
+        headers,
+      }),
+    )
+  }
   return stubOf(env, name).fetch(
     new Request('https://nanoeval.internal' + sessionProxyPrefix + session(name) + suffix, {
       ...init,
-      headers: { ...init.headers, authorization: 'Bearer ' + env.ACCESS_TOKEN },
+      headers,
     }),
   )
 }

@@ -39,6 +39,7 @@ export type Env = App.Env & {
   PYTHON?: Fetcher
   RUN_LOCATION_HINT?: string
   RUNS: DurableObjectNamespace
+  SELF?: Fetcher
   STORE_SECRET?: string
   STORE_URL?: string
   TEMPO_GATEWAY_URL?: string

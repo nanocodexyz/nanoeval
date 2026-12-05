@@ -23,6 +23,7 @@
     { "tag": "v5", "new_sqlite_classes": ["WorkspaceSession"] },
   ],
   "ai": { "binding": "AI" },
+  "services": [{ "binding": "SELF", "service": "nanoeval" }],
   "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "nanoeval-blobs" }],
   "vars": {
     "EVENT_COALESCE_MS": "100",

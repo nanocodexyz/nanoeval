@@ -8,7 +8,7 @@ import * as Evals from './Evals.ts'
 import * as Model from './Model.ts'
 import * as PoolObject from './Pool.ts'
 import { Run } from './Run.ts'
-import { AgentSession, authorized, nanocode, WorkspaceSession } from './Sessions.ts'
+import { AgentSession, authorized, nanocode, workspaces, WorkspaceSession } from './Sessions.ts'
 import * as Storage from './Storage.ts'
 import * as Vault from './Vault.ts'
 
@@ -25,6 +25,14 @@ export default {
     const url = new URL(request.url)
     if (url.pathname === '/health') return json({ ok: true })
     if (url.pathname.startsWith('/sessions/')) return nanocode.fetch(request, env, ctx)
+    if (url.pathname.startsWith('/workspaces/sessions/')) {
+      if (!env.WORKSPACES) return json({ error: 'WORKSPACES namespace not bound' }, 500)
+      const target = new URL(request.url)
+      target.pathname = url.pathname.slice('/workspaces'.length)
+      const workspaceEnv: Env = { ...env, SESSIONS: env.WORKSPACES }
+      delete workspaceEnv.SESSION_POOL
+      return workspaces.fetch(new Request(target, request), workspaceEnv, ctx)
+    }
 
     const [, v1, resource, ...path] = url.pathname.split('/')
     if (v1 !== 'v1' || !resource) return json({ error: 'route not found' }, 404)
