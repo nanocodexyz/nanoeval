@@ -2,6 +2,7 @@ import type * as Atif from './Atif.ts'
 import * as Blocklist from './Blocklist.ts'
 import * as CodexFallback from './CodexFallback.ts'
 import * as Slot from './Slot.ts'
+import type * as Task from './Task.ts'
 
 export type Api = 'chat' | 'messages' | 'responses'
 
@@ -395,7 +396,86 @@ function claudeBlocklist(options: Options): string[] {
   ]
 }
 
-export type Options = { blocklist?: Blocklist.List; closed?: boolean; url: string }
+export type Options = {
+  blocklist?: Blocklist.List
+  closed?: boolean
+  mcpServers?: readonly Task.McpServer[]
+  url: string
+}
+
+const mcpEnd = 'NANOEVAL_MCP_CONFIG'
+
+export function nanocodeMcpConfig(servers: readonly Task.McpServer[]): string {
+  return JSON.stringify(
+    {
+      mcpServers: Object.fromEntries(
+        servers.map((server) => [
+          server.name,
+          {
+            ...(server.headers && Object.keys(server.headers).length
+              ? { headers: server.headers }
+              : {}),
+            type: 'http',
+            url: server.url,
+          },
+        ]),
+      ),
+    },
+    null,
+    2,
+  )
+}
+
+export function claudeMcpConfig(servers: readonly Task.McpServer[]): string {
+  return JSON.stringify(
+    {
+      mcpServers: Object.fromEntries(
+        servers.map((server) => [
+          server.name,
+          {
+            ...(server.headers && Object.keys(server.headers).length
+              ? { headers: server.headers }
+              : {}),
+            type: server.transport === 'sse' ? 'sse' : 'http',
+            url: server.url,
+          },
+        ]),
+      ),
+    },
+    null,
+    2,
+  )
+}
+
+export function codexMcpToml(servers: readonly Task.McpServer[]): string[] {
+  const lines: string[] = []
+  for (const server of servers) {
+    lines.push('', '[mcp_servers.' + JSON.stringify(server.name) + ']')
+    lines.push('url = ' + JSON.stringify(server.url))
+    if (server.headers && Object.keys(server.headers).length) {
+      const pairs = Object.entries(server.headers)
+        .sort(([left], [right]) => (left < right ? -1 : 1))
+        .map(([key, value]) => JSON.stringify(key) + ' = ' + JSON.stringify(value))
+      lines.push('http_headers = { ' + pairs.join(', ') + ' }')
+    }
+  }
+  return lines
+}
+
+function writeFileLines(path: string, body: string): string[] {
+  if (body.split('\n').includes(mcpEnd))
+    throw new Error('the MCP configuration ends its own here-document')
+  return ['cat >' + path + " <<'" + mcpEnd + "'", body, mcpEnd]
+}
+
+function claudeMcp(options: Options): string[] {
+  if (!options.mcpServers?.length) return []
+  return writeFileLines('"$NANOEVAL_AGENT_HOME/mcp.json"', claudeMcpConfig(options.mcpServers))
+}
+
+function claudeMcpFlag(options: Options): string[] {
+  return options.mcpServers?.length ? ['--mcp-config "$NANOEVAL_AGENT_HOME/mcp.json"'] : []
+}
 
 const fxApis: Record<Api, { base: string; effort: (level: string) => unknown; protocol: string }> =
   {
@@ -536,11 +616,28 @@ function opencodeLimit(model: string): { limit?: { context: number; output: numb
   return context ? { limit: { context, output: leaderboard.replyLimit } } : {}
 }
 
-function opencodeRun(agent: Agent, url: string): string {
+function opencodeRun(agent: Agent, options: Options): string {
+  const url = options.url
   if (!agent.api) throw new Error('opencode names no API for its model')
   const api = opencodeApis[agent.api]
   const config = {
     autoupdate: false,
+    ...(options.mcpServers?.length
+      ? {
+          mcp: Object.fromEntries(
+            options.mcpServers.map((server) => [
+              server.name,
+              {
+                ...(server.headers && Object.keys(server.headers).length
+                  ? { headers: server.headers }
+                  : {}),
+                type: 'remote',
+                url: server.url,
+              },
+            ]),
+          ),
+        }
+      : {}),
     permission: 'allow',
     provider: {
       nanoeval: {
@@ -639,7 +736,8 @@ function piPrint(agent: Agent, url: string): string {
   )
 }
 
-function stockCodex(agent: Agent, url: string): string {
+function stockCodex(agent: Agent, options: Options): string {
+  const url = options.url
   const root = '"$NANOEVAL_AGENT_RT"/agents/stock-codex/any'
   const catalog = '/tmp/hlb-codex-model-catalog.json'
   const entry = {
@@ -667,6 +765,7 @@ function stockCodex(agent: Agent, url: string): string {
     '',
     '[model_providers.hill-proxy.capabilities]',
     'remote_compaction = "unsupported"',
+    ...(options.mcpServers?.length ? codexMcpToml(options.mcpServers) : []),
   ]
   return (
     [
@@ -732,12 +831,14 @@ function stockClaude(agent: Agent, options: Options): string {
       'mkdir -p $CLAUDE_CONFIG_DIR/debug $CLAUDE_CONFIG_DIR/projects/-app $CLAUDE_CONFIG_DIR/shell-snapshots $CLAUDE_CONFIG_DIR/statsig $CLAUDE_CONFIG_DIR/todos $CLAUDE_CONFIG_DIR/skills',
       'export PATH="${HOME:-/root}/.local/bin:$PATH"',
       ...claudeBlocklist(options),
+      ...claudeMcp(options),
       ...prompt,
       [
         'printf "%s" "$prompt" | "$cli"',
         '--verbose',
         '--output-format=stream-json',
         ...claudeClosed(options),
+        ...claudeMcpFlag(options),
         ...(agent.thinking ? ['--effort ' + quote(agent.thinking)] : []),
         '--permission-mode=bypassPermissions',
         '--print 2>&1',
@@ -765,6 +866,12 @@ export function script(agent: Agent, options: Options): string {
         'export NANOCODE_OPENAI_BASE_URL=' + quote(options.url),
         'export NANOCODE_OPENAI_API_KEY="$' + tokenVariable + '"',
         'export NO_COLOR=1',
+        ...(options.mcpServers?.length
+          ? [
+              'mkdir -p "$NANOCODE_HOME"',
+              ...writeFileLines('"$NANOCODE_HOME/mcp.json"', nanocodeMcpConfig(options.mcpServers)),
+            ]
+          : []),
         ...(harness === 'claude'
           ? [
               'export ' + anthropicMessagesUrl + '=' + quote(options.url + '/v1/messages'),
@@ -789,7 +896,9 @@ export function script(agent: Agent, options: Options): string {
             : contextWindow(agent.model)
               ? ['--context-window ' + contextWindow(agent.model)]
               : []),
-          '--max-output-tokens ' + leaderboard.replyLimit,
+          ...(harness === 'codex' && !contextWindow(agent.model)
+            ? []
+            : ['--max-output-tokens ' + leaderboard.replyLimit]),
           '"$prompt" </dev/null',
         ].join(' '),
       ].join('\n') + '\n'
@@ -797,9 +906,9 @@ export function script(agent: Agent, options: Options): string {
   }
   if (agent.kind === 'fx') return fxAsk(agent, options.url)
   if (agent.kind === 'goose') return gooseRun(agent, options.url)
-  if (agent.kind === 'opencode') return opencodeRun(agent, options.url)
+  if (agent.kind === 'opencode') return opencodeRun(agent, options)
   if (agent.kind === 'pi') return piPrint(agent, options.url)
-  if (agent.kind === 'stock-codex') return stockCodex(agent, options.url)
+  if (agent.kind === 'stock-codex') return stockCodex(agent, options)
   if (agent.kind === 'stock-claude') return stockClaude(agent, options)
   if (agent.kind === 'codex-cli') {
     const provider =
@@ -812,6 +921,15 @@ export function script(agent: Agent, options: Options): string {
       [
         ...preamble,
         'export CODEX_HOME="$NANOEVAL_AGENT_HOME"',
+        ...(options.mcpServers?.length
+          ? [
+              'mkdir -p "$CODEX_HOME"',
+              ...writeFileLines(
+                '"$CODEX_HOME/config.toml"',
+                codexMcpToml(options.mcpServers).slice(1).join('\n'),
+              ),
+            ]
+          : []),
         [
           'exec ' + root + '/any/' + release.entry,
           'exec',
@@ -845,6 +963,7 @@ export function script(agent: Agent, options: Options): string {
       'export ANTHROPIC_AUTH_TOKEN="$' + tokenVariable + '"',
       'export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 IS_SANDBOX=1',
       ...claudeBlocklist(options),
+      ...claudeMcp(options),
       [
         'exec "$cli"',
         '-p',
@@ -852,6 +971,7 @@ export function script(agent: Agent, options: Options): string {
         '--verbose',
         '--dangerously-skip-permissions',
         ...claudeClosed(options),
+        ...claudeMcpFlag(options),
         '--model ' + quote(agent.model),
         ...(agent.thinking ? ['--effort ' + quote(agent.thinking)] : []),
       ].join(' '),

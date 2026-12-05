@@ -149,41 +149,36 @@ test('the configuration takes subagents as false for a claude agent and true for
           }),
         /x has a subagents that is not a boolean/,
       )
-  for (const provider of ['codex', 'codex-cli', 'claude-code', 'nanocode-claude', 'oracle'])
-    assert.throws(
-      () =>
-        Config.parse({
-          ...config,
-          agents: [{ id: 'x', model: 'm', provider, subagents: false }],
-        }),
-      /x has a subagents that is false, which only a claude session takes/,
-    )
-  for (const provider of ['claude', 'codex-cli', 'claude-code', 'nanocode-claude', 'oracle'])
-    assert.throws(
-      () =>
-        Config.parse({
-          ...config,
-          agents: [{ id: 'x', model: 'm', provider, subagents: true }],
-        }),
-      /x has a subagents that is true, which only a codex session takes/,
-    )
+  assert.deepEqual(
+    Config.parse({
+      ...config,
+      agents: [
+        parseAgent('nanox=codex:gpt-6-luna:high:subagents=off'),
+        parseAgent('nanoc=claude:claude-opus-5-5:medium:subagents=on'),
+      ],
+    }).agents.map((agent) => [agent.id, agent.provider, agent.subagents]),
+    [
+      ['nanox', 'codex', false],
+      ['nanoc', 'claude', true],
+    ],
+  )
+  for (const provider of ['codex-cli', 'claude-code', 'nanocode-claude', 'oracle'])
+    for (const subagents of [false, true])
+      assert.throws(
+        () =>
+          Config.parse({
+            ...config,
+            agents: [{ id: 'x', model: 'm', provider, subagents }],
+          }),
+        /x has a subagents, which only claude and codex sessions take/,
+      )
   for (const text of [
-    'nanox=codex:gpt-6-luna:high:subagents=off',
-    'nanox=codex:gpt-6-luna:high:subagents=off',
     'nanox=claude-code:claude-opus-5-5:medium:subagents=off',
-  ])
-    assert.throws(
-      () => Config.parse({ ...config, agents: [parseAgent(text)] }),
-      /nanox has a subagents that is false, which only a claude session takes/,
-    )
-  for (const text of [
-    'nanox=claude:claude-opus-5-5:medium:subagents=on',
-    'nanox=claude-direct:claude-opus-5-5:medium:subagents=on',
     'nanox=codex-cli:gpt-6-luna:high:subagents=on',
   ])
     assert.throws(
       () => Config.parse({ ...config, agents: [parseAgent(text)] }),
-      /nanox has a subagents that is true, which only a codex session takes/,
+      /nanox has a subagents, which only claude and codex sessions take/,
     )
 })
 

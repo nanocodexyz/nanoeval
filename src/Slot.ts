@@ -95,6 +95,7 @@ export function create(options: create.Options) {
       phase: 'agent' | 'hand' | 'judge' | 'setup' | 'solve' | 'up' | 'verify',
       bytes: number,
     ) => call('log', slot, phase, String(bytes)),
+    mcpFile: (slot: string) => home + '/slots/' + slot + '/mcp.json',
     offlineFile: (slot: string) => home + '/slots/' + slot + '/offline',
     oom: (slot: string) => call('oom', slot),
     preflight: (slot: string, timeoutSec: number) =>

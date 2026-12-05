@@ -1271,11 +1271,14 @@ export function parseAgent(text: string): Config.Agent {
   const match = new RegExp(
     '^([^=]+)=(' +
       [
+        'claude-code-mode',
         'claude-direct',
+        'claude-native',
         'claude',
         'codex-code-mode',
         'codex-direct',
         'codex-jobs',
+        'codex-native',
         'codex',
         ...Installed.harnesses,
       ].join('|') +
@@ -1290,11 +1293,33 @@ export function parseAgent(text: string): Config.Agent {
         ', not ' +
         text,
     )
-  const codex = Object.hasOwn(orchestrations, match[2]!)
-  const claudeDirect = match[2] === 'claude-direct'
+  const harness = match[2]!
+  const claudeNative = harness === 'claude-native'
+  const codexNative = harness === 'codex-native'
+  const codex = codexNative || Object.hasOwn(orchestrations, harness)
+  const claudeDirect = harness === 'claude-direct' || claudeNative
+  const claudeCodeMode = harness === 'claude-code-mode'
   const orchestration = claudeDirect ? 'direct' : orchestrations[match[2]!]
   const installed = Installed.harness(match[2]!)
   const named = match.slice(6)
+  const parsedOptions = Object.assign(
+    {},
+    ...agentOptions.map((option, index) => (named[index] ? option.read(named[index]) : {})),
+  ) as Partial<Config.Agent>
+  const nativeDefaults: Partial<Config.Agent> = claudeNative
+    ? {
+        clearingCacheFloors: true,
+        codesign: false,
+        subagents: false,
+      }
+    : codexNative
+      ? {
+          codesign: false,
+          subagents: false,
+          ...(match[5] ? {} : { thinking: Config.codexNativeThinking(match[4]!) }),
+        }
+      : {}
+  const thinking = match[5] ?? nativeDefaults.thinking
   return {
     ...(installed?.api ? { api: installed.api } : {}),
     id: match[1]!,
@@ -1303,14 +1328,12 @@ export function parseAgent(text: string): Config.Agent {
     ...(match[3] ? { preflight: true as const } : {}),
     provider: codex
       ? 'codex'
-      : claudeDirect
+      : claudeDirect || claudeCodeMode
         ? 'claude'
         : (installed?.kind ?? (match[2] as 'claude')),
-    ...(match[5] ? { thinking: match[5] } : {}),
-    ...Object.assign(
-      {},
-      ...agentOptions.map((option, index) => (named[index] ? option.read(named[index]) : {})),
-    ),
+    ...nativeDefaults,
+    ...(thinking ? { thinking } : {}),
+    ...parsedOptions,
   }
 }
 

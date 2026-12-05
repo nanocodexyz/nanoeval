@@ -4371,9 +4371,15 @@ export class Run extends DurableObject<Env> {
       const have = capabilities?.gpu_types ?? []
       return peak.gpuTypes.some((kind) => have.includes(kind))
     }
+    const composeFits = (taskName: string) => {
+      if (!this.task(taskName).compose) return true
+      if (!capabilities) return true
+      return capabilities.backend === 'ns' && capabilities.network === 'private'
+    }
     const claimed = Ledger.claim(this.sql, {
       accepts: (row) =>
         !this.isWorkspace(row) &&
+        composeFits(row.task) &&
         gpuFits(row.task) &&
         fits(row.task) &&
         pace.feeds(row) &&

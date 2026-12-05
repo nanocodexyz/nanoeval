@@ -248,10 +248,11 @@ export function createSessionClass(options: {
 export function createSelfHandler(options: {
   env: () => Record<string, unknown>
   faults: SessionFaults
+  onTurn?: (body: Record<string, unknown>) => void
   stats?: SessionStats
   world: Runtime.World
 }): (request: Request, ctx: { waitUntil(promise: Promise<unknown>): void }) => Promise<Response> {
-  const { env: getEnv, faults, stats, world } = options
+  const { env: getEnv, faults, onTurn, stats, world } = options
   const { clock, prng } = world
 
   type Stub = { fetch(input: RequestInfo, init?: RequestInit): Promise<Response> }
@@ -419,10 +420,11 @@ export function createSelfHandler(options: {
     }
 
     if (resource === 'turns' && !item && request.method === 'POST') {
-      const body = (await request.json()) as {
+      const body = (await request.json()) as Record<string, unknown> & {
         model?: string
         request_id: string
       }
+      onTurn?.(body)
       const existing = state.turns[body.request_id]
       if (existing) {
         if (advanceTurn(state, body.request_id)) await saveState(state)
