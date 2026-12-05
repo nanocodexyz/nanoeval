@@ -366,19 +366,39 @@ export function computeTaskMean(
   let varianceSum = 0
   let passed = 0
   let scored = 0
+  const rates: number[] = []
   for (const item of tasks) {
     const rate = item.passed / item.scored
+    rates.push(rate)
     rateSum += rate
     passed += item.passed
     scored += item.scored
     if (item.scored > 1) varianceSum += (rate * (1 - rate)) / (item.scored - 1)
   }
   const count = tasks.length
+  const mean = rateSum / count
+  const hasSingleTrial = tasks.some((item) => item.scored === 1)
+  let ci95: number
+  if (!hasSingleTrial) {
+    ci95 = (1.96 * Math.sqrt(varianceSum)) / count
+  } else if (tasks.every((item) => item.scored === 1)) {
+    const betweenVar =
+      count > 1 ? rates.reduce((sum, r) => sum + (r - mean) ** 2, 0) / (count - 1) : 0
+    ci95 = count > 1 ? 1.96 * Math.sqrt(betweenVar / count) : 0
+  } else {
+    const mixedVarSum =
+      varianceSum +
+      tasks.reduce(
+        (sum, item, idx) => (item.scored === 1 ? sum + (rates[idx]! - mean) ** 2 : sum),
+        0,
+      )
+    ci95 = (1.96 * Math.sqrt(mixedVarSum)) / count
+  }
   return {
-    ci95: (1.96 * Math.sqrt(varianceSum)) / count,
+    ci95,
     passed,
     pooledRate: scored > 0 ? passed / scored : null,
-    score: rateSum / count,
+    score: mean,
     scored,
     tasksCovered: count,
   }
@@ -404,6 +424,21 @@ function outcomePriority(outcome: AttemptOutcome | null): number {
   if (outcome === 'active') return 3
   if (outcome === 'unclaimed') return 2
   return 1
+}
+
+const agentFaultKinds = new Set([
+  'agent',
+  'agent_out_of_memory',
+  'agent_refusal',
+  'agent_timeout',
+  'budget',
+])
+
+export function isAgentFaultError(attempt: Pick<RunAttempt, 'failure' | 'outcome'>): boolean {
+  return (
+    attempt.outcome === 'errored' &&
+    Boolean(attempt.failure && agentFaultKinds.has(attempt.failure.kind))
+  )
 }
 
 export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]): ScoreEntry {
@@ -459,7 +494,19 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
       const existing = slots.get(slotKey)
       const nextOutcome = attempt.outcome ?? 'unclaimed'
       const prevOutcome = existing?.outcome ?? null
-      if (!existing || outcomePriority(nextOutcome) >= outcomePriority(prevOutcome)) {
+      const prevScored =
+        prevOutcome === 'passed' ||
+        prevOutcome === 'failed' ||
+        (existing !== undefined && isAgentFaultError(existing))
+      // Prefer scored outcomes over active/unclaimed/infra-errored, but NEVER overwrite an
+      // already-scored verdict (passed, failed, or agent-fault error) so failure-only reruns
+      // cannot introduce selection-bias pass-rate inflation.
+      if (
+        !existing ||
+        (!prevScored &&
+          (outcomePriority(nextOutcome) > outcomePriority(prevOutcome) ||
+            nextOutcome === prevOutcome))
+      ) {
         slots.set(slotKey, { ...attempt, outcome: nextOutcome, task })
       }
       if (nextOutcome === 'errored') {
@@ -480,6 +527,7 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
   const durations: number[] = []
   const setups: number[] = []
   let errored = 0
+  let agentErrored = 0
   let failed = 0
   let passed = 0
   let unclaimed = 0
@@ -509,6 +557,22 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
       perTask[task] = bucket
     } else if (attempt.outcome === 'errored') {
       errored += 1
+      if (isAgentFaultError(attempt)) {
+        agentErrored += 1
+        const bucket = perTask[task] ?? { passed: 0, scored: 0 }
+        bucket.scored += 1
+        const durSec = attemptDurationSec(attempt)
+        if (durSec !== null) {
+          durations.push(durSec)
+          const acc = taskDurSums.get(task) ?? { count: 0, sum: 0 }
+          acc.sum += durSec
+          acc.count += 1
+          taskDurSums.set(task, acc)
+        }
+        const setupSec = attemptSetupSec(attempt)
+        if (setupSec !== null) setups.push(setupSec)
+        perTask[task] = bucket
+      }
     } else if (attempt.outcome === 'active') {
       active += 1
     } else {
@@ -521,7 +585,7 @@ export function mergeNanoevalGroup(group: ArmGroup, runs: readonly RunSnapshot[]
   }
 
   const stats = computeTaskMean(perTask)
-  const scored = passed + failed
+  const scored = passed + failed + agentErrored
   const totalRows = slots.size
   const cost = hasCost ? totalCostUsd : null
   const costPerTrial = cost !== null && scored > 0 ? cost / scored : null
@@ -763,7 +827,7 @@ export function assembleSuite(input: {
   tasks: readonly string[]
   version: string
 }): SuiteScoreboard {
-  const minParetoTasks = Math.ceil(input.tasks.length * 0.95)
+  const minParetoTasks = input.tasks.length
   const marked = markPareto(input.entries, minParetoTasks).sort(
     (left, right) => right.score - left.score,
   )

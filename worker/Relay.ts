@@ -141,6 +141,7 @@ export function guardian(
     try {
       response = await next(request)
     } catch (error) {
+      if (request.signal?.aborted) throw error
       consecutiveFailures = 0
       recycle()
       const message = error instanceof Error ? error.message : String(error)
@@ -313,6 +314,10 @@ export function create(options: Options): ((request: Request) => Promise<Respons
           timeoutMs,
           url: targetUrl,
         })
+        if (request.signal?.aborted) {
+          void response.body?.cancel().catch(() => undefined)
+          throw request.signal.reason ?? new DOMException('Aborted', 'AbortError')
+        }
         if (retryableResponse(response)) {
           markUnhealthy({ baseBackoffMs, maxBackoffMs, now: clock(), pool, target })
           if (position < candidates.length - 1) {

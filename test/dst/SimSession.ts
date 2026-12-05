@@ -1,3 +1,7 @@
+import * as Crypto from 'node:crypto'
+import { SqlFileSystem } from 'nanocode-ts/bash'
+import type { Sql as CfSql } from 'nanocode-ts/cloudflare'
+import * as Bytes from '../../src/internal/Bytes.ts'
 import * as Proxy from '../../src/Proxy.ts'
 import * as Workspace from '../../src/Workspace.ts'
 import type * as Runtime from './Runtime.ts'
@@ -11,6 +15,7 @@ export type SessionFaults = {
   midStreamResetProbability?: number
   slowHandAttachMs?: number
   turnDurationMs?: [min: number, max: number]
+  useSqlFileSystem?: boolean
   workspaceExecErrorProbability?: number
 }
 
@@ -22,7 +27,9 @@ export type SessionState = {
     request_id: string
     seq: number
   }>
+  fileHashes: Record<string, string>
   files: Record<string, string>
+  sqlFsVerified: number
   hands: string[]
   handsMinted: number
   nextSeq: number
@@ -44,9 +51,10 @@ export type SessionState = {
 export function createSessionClass(options: {
   faults: SessionFaults
   namespace: 'SESSIONS' | 'WORKSPACES'
+  stats?: { directCalls: number; proxyCalls: number }
   world: Runtime.World
 }): Runtime.SimDoClass {
-  const { faults, namespace, world } = options
+  const { faults, namespace, stats, world } = options
   const { clock, prng } = world
 
   return class SimSession {
@@ -70,7 +78,9 @@ export function createSessionClass(options: {
       return {
         detached: false,
         events: [],
+        fileHashes: {},
         files: {},
+        sqlFsVerified: 0,
         hands: [],
         handsMinted: 0,
         nextSeq: 1,
@@ -183,13 +193,95 @@ export function createSessionClass(options: {
           return new Response('transient workspace error', { status: 503 })
         }
         const exec = (await request.json()) as Workspace.Exec
-        if (exec.files) {
-          for (const [filePath, data] of exec.files) state.files[filePath] = data
-          this.save(state)
-        }
         const collected: [string, string][] = []
-        if (exec.collect !== undefined) {
-          collected.push(['reward.txt', Buffer.from('1\n').toString('base64')])
+        if (faults.useSqlFileSystem) {
+          const { Sql } = await import('nanocode-ts/cloudflare')
+          const sqlHost = Sql.create({
+            sql: {
+              exec: (query, ...bindings) => {
+                const cursor = this.ctx.storage.sql.exec(query, ...bindings)
+                return {
+                  raw: () =>
+                    (cursor.raw() as unknown as ReturnType<CfSql.Cursor['raw']>)[Symbol.iterator](),
+                  rowsRead: 0,
+                  rowsWritten: 0,
+                }
+              },
+            },
+            transactionSync: (closure) => this.ctx.storage.transactionSync(closure),
+          })
+          const sqlFs = SqlFileSystem.create(sqlHost, { scope: 'workspace' })
+          for (const [existingPath, expectedHash] of Object.entries(state.fileHashes)) {
+            const actual = await sqlFs.read(existingPath).catch(() => undefined)
+            if (!actual) {
+              world.recordViolation(
+                'SqlFileSystem missing file after persistence/eviction in ' +
+                  this.ctx.id.name +
+                  ': ' +
+                  existingPath,
+              )
+            } else {
+              const actualHash = Crypto.createHash('sha256').update(actual).digest('hex')
+              if (actualHash !== expectedHash) {
+                world.recordViolation(
+                  'SqlFileSystem corruption in ' +
+                    this.ctx.id.name +
+                    ' at ' +
+                    existingPath +
+                    ': expected ' +
+                    expectedHash +
+                    ' got ' +
+                    actualHash,
+                )
+              } else {
+                state.sqlFsVerified++
+              }
+            }
+          }
+          if (exec.files) {
+            for (const [filePath, data] of exec.files) {
+              const raw = Bytes.fromBase64(data)
+              const norm = filePath.startsWith('/') ? filePath : '/' + filePath
+              const parts = norm.split('/').filter(Boolean)
+              let dir = ''
+              for (let idx = 0; idx < parts.length - 1; idx++) {
+                dir += '/' + parts[idx]!
+                await sqlFs.mkdir(dir).catch(() => {})
+              }
+              await sqlFs.write(norm, raw)
+              const roundtrip = await sqlFs.read(norm)
+              const expectedHash = Crypto.createHash('sha256').update(raw).digest('hex')
+              const roundtripHash = Crypto.createHash('sha256').update(roundtrip).digest('hex')
+              if (roundtripHash !== expectedHash) {
+                world.recordViolation(
+                  'SqlFileSystem write/read mismatch in ' + this.ctx.id.name + ': ' + norm,
+                )
+              }
+              state.fileHashes[norm] = expectedHash
+              state.sqlFsVerified++
+            }
+          }
+          if (exec.collect !== undefined) {
+            await sqlFs.mkdir('/logs').catch(() => {})
+            await sqlFs.mkdir('/logs/verifier').catch(() => {})
+            const rewardBytes = Bytes.fromText('1\n')
+            await sqlFs.write('/logs/verifier/reward.txt', rewardBytes)
+            const readBack = await sqlFs.read('/logs/verifier/reward.txt')
+            collected.push(['reward.txt', Bytes.toBase64(readBack)])
+            state.fileHashes['/logs/verifier/reward.txt'] = Crypto.createHash('sha256')
+              .update(rewardBytes)
+              .digest('hex')
+            state.sqlFsVerified++
+          }
+          this.save(state)
+        } else {
+          if (exec.files) {
+            for (const [filePath, data] of exec.files) state.files[filePath] = data
+            this.save(state)
+          }
+          if (exec.collect !== undefined) {
+            collected.push(['reward.txt', Buffer.from('1\n').toString('base64')])
+          }
         }
         return Response.json({
           code: 0,
@@ -200,11 +292,13 @@ export function createSessionClass(options: {
       }
 
       if (!url.pathname.startsWith('/session-proxy/sessions/')) {
+        if (stats) stats.directCalls++
         world.recordViolation(
           'Session called without /session-proxy prefix (would run inside Run DO): ' + url.pathname,
         )
         return Response.json({ error: 'missing session-proxy prefix' }, { status: 400 })
       }
+      if (stats) stats.proxyCalls++
 
       const auth = request.headers.get('authorization')
       if (auth !== 'Bearer ' + String(this.env['ACCESS_TOKEN'] ?? '')) {

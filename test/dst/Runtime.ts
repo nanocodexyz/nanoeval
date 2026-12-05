@@ -3,7 +3,7 @@ import * as Crypto from 'node:crypto'
 import * as Module from 'node:module'
 import { DatabaseSync } from 'node:sqlite'
 import type * as Clock from './Clock.ts'
-import type * as Prng from './Prng.ts'
+import * as Prng from './Prng.ts'
 
 export const maxIsolateBytes = 128 * 1024 * 1024
 export const defaultMaxSubrequestDepth = 16
@@ -106,6 +106,52 @@ let loadedWorker:
   | Promise<{ harness: HarnessExports; sessions: SessionsExports; worker: WorkerExports }>
   | undefined
 
+const realMathRandom = Math.random
+const realGetRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto)
+const realRandomUuid = globalThis.crypto.randomUUID.bind(globalThis.crypto)
+const realWasmInstantiate = WebAssembly.instantiate.bind(WebAssembly)
+const RealWasmInstance = WebAssembly.Instance
+
+function fillDeterministicBytes(prng: Prng.Prng, view: ArrayBufferView): void {
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = prng.int(0, 255)
+  }
+}
+
+function installDeterministicRngHooks(): void {
+  Math.random = () => {
+    const prng = (globalThis as Record<string, unknown>)['__NANOEVAL_DST_PRNG__'] as
+      | Prng.Prng
+      | undefined
+    return prng ? prng.next() : realMathRandom()
+  }
+  Object.defineProperty(globalThis.crypto, 'getRandomValues', {
+    configurable: true,
+    value: <T extends ArrayBufferView | null>(array: T): T => {
+      const prng = (globalThis as Record<string, unknown>)['__NANOEVAL_DST_PRNG__'] as
+        | Prng.Prng
+        | undefined
+      if (!prng || array === null) return realGetRandomValues(array as never) as T
+      fillDeterministicBytes(prng, array)
+      return array
+    },
+    writable: true,
+  })
+  Object.defineProperty(globalThis.crypto, 'randomUUID', {
+    configurable: true,
+    value: (): `${string}-${string}-${string}-${string}-${string}` => {
+      const prng = (globalThis as Record<string, unknown>)['__NANOEVAL_DST_PRNG__'] as
+        | Prng.Prng
+        | undefined
+      return prng
+        ? (prng.uuid() as `${string}-${string}-${string}-${string}-${string}`)
+        : realRandomUuid()
+    },
+    writable: true,
+  })
+}
+
 export function installEnvironmentHooks(): void {
   if (hooksInstalled) return
   hooksInstalled = true
@@ -129,9 +175,124 @@ export function installEnvironmentHooks(): void {
     }
   }
 
+  // Replace async libuv-threadpool crypto.subtle.digest with deterministic microtask Node crypto hash
+  // so concurrent DO requests never race on OS worker-thread completion order.
+  const realDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle)
+  globalThis.crypto.subtle.digest = (async (
+    algorithm: AlgorithmIdentifier,
+    data: BufferSource,
+  ): Promise<ArrayBuffer> => {
+    const name =
+      typeof algorithm === 'string'
+        ? algorithm.toUpperCase()
+        : String(algorithm?.name ?? '').toUpperCase()
+    const nodeAlg =
+      name === 'SHA-256'
+        ? 'sha256'
+        : name === 'SHA-384'
+          ? 'sha384'
+          : name === 'SHA-512'
+            ? 'sha512'
+            : name === 'SHA-1'
+              ? 'sha1'
+              : null
+    if (!nodeAlg) return realDigest(algorithm, data)
+    const view = ArrayBuffer.isView(data)
+      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+      : new Uint8Array(data)
+    const buf = Crypto.createHash(nodeAlg).update(view).digest()
+    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+  }) as typeof globalThis.crypto.subtle.digest
+
+  // Also make HMAC-SHA256 importKey/sign synchronous microtasks so Run.modelToken never races on
+  // libuv threadpool completion order across concurrent attempts.
+  const realImportKey = globalThis.crypto.subtle.importKey.bind(globalThis.crypto.subtle)
+  const realSign = globalThis.crypto.subtle.sign.bind(globalThis.crypto.subtle)
+  const hmacKeys = new WeakMap<object, Uint8Array>()
+  globalThis.crypto.subtle.importKey = (async (
+    format: KeyFormat,
+    keyData: BufferSource | JsonWebKey,
+    algorithm: AlgorithmIdentifier | HmacImportParams | EcKeyImportParams | RsaHashedImportParams,
+    extractable: boolean,
+    keyUsages: readonly KeyUsage[],
+  ): Promise<CryptoKey> => {
+    const algName =
+      typeof algorithm === 'string'
+        ? algorithm.toUpperCase()
+        : String((algorithm as { name?: string })?.name ?? '').toUpperCase()
+    const hashAlg =
+      typeof algorithm === 'object' && algorithm !== null && 'hash' in algorithm
+        ? typeof algorithm.hash === 'string'
+          ? algorithm.hash.toUpperCase()
+          : String((algorithm.hash as { name?: string })?.name ?? '').toUpperCase()
+        : ''
+    if (
+      format === 'raw' &&
+      algName === 'HMAC' &&
+      hashAlg === 'SHA-256' &&
+      keyUsages.every((u) => u === 'sign') &&
+      (ArrayBuffer.isView(keyData) || keyData instanceof ArrayBuffer)
+    ) {
+      const bytes = ArrayBuffer.isView(keyData)
+        ? new Uint8Array(keyData.buffer, keyData.byteOffset, keyData.byteLength).slice()
+        : new Uint8Array(keyData).slice()
+      const fakeKey = {
+        algorithm,
+        extractable,
+        type: 'secret',
+        usages: [...keyUsages],
+      } as unknown as CryptoKey
+      hmacKeys.set(fakeKey, bytes)
+      return fakeKey
+    }
+    return realImportKey(
+      format as never,
+      keyData as never,
+      algorithm as never,
+      extractable,
+      keyUsages as KeyUsage[],
+    )
+  }) as typeof globalThis.crypto.subtle.importKey
+  globalThis.crypto.subtle.sign = (async (
+    algorithm: AlgorithmIdentifier | RsaPssParams | EcdsaParams,
+    key: CryptoKey,
+    data: BufferSource,
+  ): Promise<ArrayBuffer> => {
+    const rawKey = hmacKeys.get(key as unknown as object)
+    if (rawKey) {
+      const view = ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data)
+      const buf = Crypto.createHmac('sha256', rawKey).update(view).digest()
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+    }
+    return realSign(algorithm, key, data)
+  }) as typeof globalThis.crypto.subtle.sign
+
   if (typeof (globalThis as Record<string, unknown>)['IdentityTransformStream'] === 'undefined') {
     ;(globalThis as Record<string, unknown>)['IdentityTransformStream'] = TransformStream
   }
+
+  installDeterministicRngHooks()
+
+  WebAssembly.instantiate = ((...args: unknown[]) => {
+    ;(
+      (globalThis as Record<string, unknown>)['__NANOEVAL_DST_ON_WASM__'] as
+        | (() => void)
+        | undefined
+    )?.()
+    return (realWasmInstantiate as (...callArgs: unknown[]) => Promise<unknown>)(...args)
+  }) as typeof WebAssembly.instantiate
+  WebAssembly.Instance = class DstWasmInstance extends RealWasmInstance {
+    constructor(module: WebAssembly.Module, importObject?: WebAssembly.Imports) {
+      ;(
+        (globalThis as Record<string, unknown>)['__NANOEVAL_DST_ON_WASM__'] as
+          | (() => void)
+          | undefined
+      )?.()
+      super(module, importObject)
+    }
+  } as typeof WebAssembly.Instance
 
   const NativeRequest = globalThis.Request
   globalThis.Request = class DstRequest extends NativeRequest {
@@ -268,6 +429,7 @@ export type World = {
   getDoDatabase(namespace: string, name: string): DatabaseSync | undefined
   getDoInstance(namespace: string, name: string): SimDoInstance | undefined
   getStats(namespace?: string): DoStats[]
+  installDeterminism(rngPrng?: Prng.Prng): () => void
   installFetch(handler: (request: Request) => Promise<Response>): () => void
   maxDepth(): number
   maxSubrequests(): number
@@ -315,6 +477,7 @@ export function createWorld(options: {
   const storage = new AsyncLocalStorage<{ actor: string; invocation: Invocation }>()
   const objects = new Map<string, PersistedDo>()
   const blobs = new Map<string, Uint8Array>()
+  const cryptoPrng = Prng.create(prng.int(1, 0x7fffffff) ^ 0x51a7c3d1)
   const violations: string[] = []
   const activeWaits = new Set<Promise<unknown>>()
   let invocationSeq = 1
@@ -434,8 +597,26 @@ export function createWorld(options: {
     return bytes
   }
 
+  const reportBackgroundError = (where: string, error: unknown): void => {
+    const err = error as { evicted?: boolean; message?: string; retryable?: boolean } | null
+    if (err && (err.evicted === true || err.retryable === true)) return
+    const msg = error instanceof Error ? error.message : String(error)
+    if (
+      msg.includes('Too many subrequests') ||
+      msg.includes('Subrequest depth limit exceeded') ||
+      msg.includes('DO isolate OOM') ||
+      msg.includes('WASM runtime') ||
+      msg.includes('/session-proxy') ||
+      msg.includes('in-process')
+    ) {
+      recordViolation(where + ': ' + msg)
+    }
+  }
+
   const trackWaitUntil = (invocation: Invocation, promise: Promise<unknown>): void => {
-    const wrapped = Promise.resolve(promise).catch(() => undefined)
+    const wrapped = Promise.resolve(promise).catch((error) =>
+      reportBackgroundError('waitUntil', error),
+    )
     invocation.waitUntil.push(wrapped)
     activeWaits.add(wrapped)
     void wrapped.finally(() => activeWaits.delete(wrapped))
@@ -532,7 +713,19 @@ export function createWorld(options: {
               updateMemory(record)
             },
           )
-          const tracked = promise.catch(() => undefined)
+          const tracked = promise.catch((error) => {
+            const err = error as { evicted?: boolean; retryable?: boolean } | null
+            if (
+              err &&
+              (err.evicted === true || err.retryable === true) &&
+              record.alarmAt === null
+            ) {
+              // Cloudflare Durable Objects provide at-least-once alarm delivery across isolate evictions.
+              scheduleAlarm(clock.now() + 100)
+              return
+            }
+            reportBackgroundError('alarm(' + record.namespace + '/' + record.id.name + ')', error)
+          })
           activeWaits.add(tracked)
           void tracked.finally(() => activeWaits.delete(tracked))
         },
@@ -579,7 +772,9 @@ export function createWorld(options: {
         const current = storage.getStore()
         if (current) trackWaitUntil(current.invocation, promise)
         else {
-          const wrapped = Promise.resolve(promise).catch(() => undefined)
+          const wrapped = Promise.resolve(promise).catch((error) =>
+            reportBackgroundError('waitUntil(detached)', error),
+          )
           activeWaits.add(wrapped)
           void wrapped.finally(() => activeWaits.delete(wrapped))
         }
@@ -625,9 +820,14 @@ export function createWorld(options: {
           evictRecord(record)
         }
         record.fetches++
+        // Each target DO isolate gets its own subrequest budget while preserving hop depth.
         const childInvocation: Invocation = {
-          ...invocation,
           depth,
+          id: invocationSeq++,
+          rootKind: invocation.rootKind,
+          rootTarget: to,
+          subrequests: 0,
+          waitUntil: [],
         }
         return storage.run({ actor: to, invocation: childInvocation }, async () => {
           const prevWasmHook = (globalThis as Record<string, unknown>)['__NANOEVAL_DST_ON_WASM__']
@@ -638,7 +838,6 @@ export function createWorld(options: {
           try {
             const live = instantiate(record, ctor, currentEnv)
             const result = await work(live)
-            invocation.subrequests = Math.max(invocation.subrequests, childInvocation.subrequests)
             updateMemory(record)
             return result
           } finally {
@@ -655,6 +854,7 @@ export function createWorld(options: {
             if (prop === 'id') return id
             if (prop === 'fetch') {
               return (input: RequestInfo | URL, init?: RequestInit) => {
+                const from = storage.getStore()?.actor ?? 'external'
                 const request =
                   input instanceof Request
                     ? input
@@ -664,6 +864,28 @@ export function createWorld(options: {
                           ? ({ ...init, duplex: 'half' } as RequestInit)
                           : init,
                       )
+                if (
+                  from.startsWith('RUNS/') &&
+                  (nsName === 'SESSIONS' || nsName === 'WORKSPACES')
+                ) {
+                  const pathname = new URL(request.url).pathname
+                  const allowedWorkspace =
+                    nsName === 'WORKSPACES' && pathname.startsWith('/nanoeval/workspace/')
+                  const allowedDelete = pathname === '/internal/delete'
+                  if (
+                    !pathname.startsWith('/session-proxy/') &&
+                    !allowedWorkspace &&
+                    !allowedDelete
+                  ) {
+                    const violation =
+                      'Run DO called ' +
+                      nsName +
+                      ' without /session-proxy isolation prefix: ' +
+                      pathname
+                    recordViolation(violation)
+                    return Promise.reject(new Error(violation))
+                  }
+                }
                 return invoke(async (instance) => {
                   if (typeof instance.fetch !== 'function')
                     throw new Error(nsName + ' has no fetch handler')
@@ -672,13 +894,29 @@ export function createWorld(options: {
               }
             }
             if (typeof prop === 'string') {
-              return (...args: unknown[]) =>
-                invoke(async (instance) => {
+              return (...args: unknown[]) => {
+                const from = storage.getStore()?.actor ?? 'external'
+                if (
+                  from.startsWith('RUNS/') &&
+                  (nsName === 'SESSIONS' || nsName === 'WORKSPACES')
+                ) {
+                  const violation =
+                    'Run DO executed session harness in-process (invoked RPC ' +
+                    nsName +
+                    '.' +
+                    prop +
+                    ' from ' +
+                    from +
+                    ')'
+                  recordViolation(violation)
+                }
+                return invoke(async (instance) => {
                   const fn = (instance as Record<string, unknown>)[prop]
                   if (typeof fn !== 'function')
                     throw new Error(nsName + ' has no RPC method ' + prop)
                   return (fn as (...callArgs: unknown[]) => Promise<unknown>).apply(instance, args)
                 })
+              }
             }
             return undefined
           },
@@ -890,6 +1128,13 @@ export function createWorld(options: {
     getDoDatabase,
     getDoInstance,
     getStats,
+    installDeterminism(rngPrng = cryptoPrng) {
+      const prev = (globalThis as Record<string, unknown>)['__NANOEVAL_DST_PRNG__']
+      ;(globalThis as Record<string, unknown>)['__NANOEVAL_DST_PRNG__'] = rngPrng
+      return () => {
+        ;(globalThis as Record<string, unknown>)['__NANOEVAL_DST_PRNG__'] = prev
+      }
+    },
     installFetch,
     maxDepth: () => maxDepthSeen,
     maxSubrequests: () => maxSubrequestsSeen,

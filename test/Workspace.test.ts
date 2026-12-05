@@ -1287,3 +1287,55 @@ test('online workspace wraps globalThis.fetch so strict this-checking fetch neve
     globalThis.fetch = origFetch
   }
 })
+
+test('Workspace.eligible strips shell comments before nativePatterns checks', () => {
+  const dummyTask = {
+    checksum: 'x',
+    description: 'x',
+    environment: { allowInternet: false, cpus: 1, env: {}, memoryMb: 256, storageMb: 512 },
+    instruction: 'x',
+    name: 'x',
+    verifier: { allowInternet: false, env: {}, timeoutSec: 60 },
+  } as unknown as Parameters<typeof Workspace.eligible>[0]['task']
+  assert.deepEqual(
+    Workspace.eligible({
+      dockerfile: 'FROM python:3.12-slim\nWORKDIR /app\n',
+      task: dummyTask,
+      tests: '#!/bin/bash\n# omits the reason (e.g. cargo-nextest)\npytest /tests\n',
+    }),
+    { ok: true },
+  )
+  assert.deepEqual(
+    Workspace.eligible({
+      dockerfile: 'FROM python:3.12-slim\nWORKDIR /app\n',
+      task: dummyTask,
+      tests: '#!/bin/bash\ncargo test\n',
+    }),
+    { ok: false, reason: 'requires Rust toolchain' },
+  )
+})
+
+test('WorkspaceDeps parses Poetry deps, filters non-test groups, and provides psutil/rtree', () => {
+  assert.equal(WorkspaceDeps.providedPackages.has('psutil'), true)
+  assert.equal(WorkspaceDeps.providedPackages.has('rtree'), true)
+  const toml = [
+    '[tool.poetry.dependencies]',
+    'python = "^3.11"',
+    'click = "==8.1.7"',
+    '[tool.poetry.group.test.dependencies]',
+    'hypothesis = "^6.0"',
+    '[tool.poetry.group.docs.dependencies]',
+    'sphinx = "^7.0"',
+    '[dependency-groups]',
+    'dev = ["mypy==1.11.0"]',
+    'test = ["freezegun==1.5.1"]',
+  ].join('\n')
+  const testOnly = WorkspaceDeps.parsePyproject(toml, { groups: 'test' })
+    .map((r) => r.name)
+    .sort()
+  assert.deepEqual(testOnly, ['click', 'freezegun', 'hypothesis'])
+  const all = WorkspaceDeps.parsePyproject(toml)
+    .map((r) => r.name)
+    .sort()
+  assert.deepEqual(all, ['click', 'freezegun', 'hypothesis', 'mypy'])
+})

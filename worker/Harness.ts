@@ -12,6 +12,14 @@ export class LostError extends Error {
 
 export class RequestError extends Error {
   override name = 'Harness.RequestError'
+  readonly retryable: boolean
+  readonly status?: number
+
+  constructor(message: string, options: { retryable?: boolean; status?: number } = {}) {
+    super(message)
+    this.retryable = options.retryable ?? false
+    if (options.status !== undefined) this.status = options.status
+  }
 }
 
 export type Report = {
@@ -68,10 +76,15 @@ async function call(
   )
 }
 
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599)
+}
+
 async function json<T>(response: Response, action: string): Promise<T> {
   if (!response.ok)
     throw new RequestError(
       action + ' answered ' + response.status + ': ' + (await response.text()).slice(0, 500),
+      { retryable: isRetryableStatus(response.status), status: response.status },
     )
   return (await response.json()) as T
 }

@@ -369,4 +369,215 @@ describe('Scoreboard', () => {
     Assert.equal(cmp.ahead, 1)
     Assert.equal(cmp.tied, 1)
   })
+
+  it('does not overwrite previously failed attempts when merging failure-only reruns', () => {
+    const parent: Scoreboard.RunSnapshot = {
+      agents: { arm: { costUsd: 0.45 } },
+      attempts: [
+        {
+          agent: 'arm',
+          id: 'a1',
+          n: 1,
+          outcome: 'passed',
+          reward: 1,
+          task: 't1',
+        },
+        {
+          agent: 'arm',
+          id: 'a2',
+          n: 1,
+          outcome: 'failed',
+          reward: 0,
+          task: 't2',
+        },
+        {
+          agent: 'arm',
+          failure: { kind: 'environment', message: 'HTTP 503' },
+          id: 'a3',
+          n: 1,
+          outcome: 'errored',
+          reward: null,
+          task: 't3',
+        },
+      ],
+      counts: { errored: 1, failed: 1, passed: 1 },
+      id: 'run-parent',
+      name: 'parent',
+      state: 'finished',
+    }
+    const selectiveRerun: Scoreboard.RunSnapshot = {
+      agents: { arm: { costUsd: 0.4 } },
+      attempts: [
+        {
+          agent: 'arm',
+          id: 'b2',
+          n: 1,
+          outcome: 'passed',
+          reward: 1,
+          task: 't2',
+        },
+        {
+          agent: 'arm',
+          id: 'b3',
+          n: 1,
+          outcome: 'passed',
+          reward: 1,
+          task: 't3',
+        },
+      ],
+      counts: { passed: 2 },
+      id: 'run-selective-rerun',
+      name: 'rerun',
+      state: 'finished',
+    }
+    const merged = Scoreboard.mergeNanoevalGroup(
+      {
+        agent: 'arm',
+        effort: 'max',
+        harness: 'nanocode',
+        id: 'nc-sel',
+        kind: 'baseline',
+        label: 'nanocode',
+        model: 'GPT-6.2 Sol',
+        runIds: ['run-parent', 'run-selective-rerun'],
+        suite: 'terminal-bench',
+      },
+      [parent, selectiveRerun],
+    )
+    Assert.equal(merged.perTask['t2']?.passed, 0)
+    Assert.equal(merged.perTask['t2']?.scored, 1)
+    Assert.equal(merged.perTask['t3']?.passed, 1)
+    Assert.equal(merged.perTask['t3']?.scored, 1)
+    Assert.equal(merged.passed, 2)
+    Assert.equal(merged.failed, 1)
+    Assert.equal(merged.scored, 3)
+  })
+
+  it('counts agent-fault errors in scored denominator while keeping infra errors separate', () => {
+    const run: Scoreboard.RunSnapshot = {
+      agents: { arm: { costUsd: 0.3 } },
+      attempts: [
+        {
+          agent: 'arm',
+          id: 'a1',
+          n: 1,
+          outcome: 'passed',
+          reward: 1,
+          task: 't1',
+        },
+        {
+          agent: 'arm',
+          failure: { kind: 'agent_out_of_memory', message: 'OOM killed' },
+          id: 'a2',
+          n: 1,
+          outcome: 'errored',
+          reward: null,
+          task: 't2',
+        },
+        {
+          agent: 'arm',
+          failure: { kind: 'environment', message: 'HTTP 429' },
+          id: 'a3',
+          n: 1,
+          outcome: 'errored',
+          reward: null,
+          task: 't3',
+        },
+      ],
+      counts: { errored: 2, passed: 1 },
+      id: 'run-agent-err',
+      name: 'agent-err',
+      state: 'finished',
+    }
+    const merged = Scoreboard.mergeNanoevalGroup(
+      {
+        agent: 'arm',
+        effort: 'max',
+        harness: 'nanocode',
+        id: 'nc-err',
+        kind: 'baseline',
+        label: 'nanocode',
+        model: 'GPT-6.2 Sol',
+        runIds: ['run-agent-err'],
+        suite: 'terminal-bench',
+      },
+      [run],
+    )
+    Assert.equal(merged.scored, 2)
+    Assert.equal(merged.passed, 1)
+    Assert.equal(merged.errored, 2)
+    Assert.equal(merged.tasksCovered, 2)
+    Assert.equal(merged.score, 0.5)
+    Assert.equal(merged.perTask['t2']?.scored, 1)
+    Assert.equal(merged.perTask['t2']?.passed, 0)
+    Assert.equal(merged.perTask['t3'], undefined)
+  })
+
+  it('computes non-zero ci95 on single-trial runs and requires 100% task coverage for Pareto', () => {
+    const singleTrial = Scoreboard.computeTaskMean({
+      t1: { passed: 1, scored: 1 },
+      t2: { passed: 0, scored: 1 },
+      t3: { passed: 1, scored: 1 },
+      t4: { passed: 0, scored: 1 },
+    })
+    Assert.equal(singleTrial.score, 0.5)
+    Assert.ok(
+      singleTrial.ci95 > 0.5 && singleTrial.ci95 < 0.65,
+      'single-trial ci95 must be non-zero',
+    )
+
+    const tasks = Array.from({ length: 20 }, (_, i) => 't' + i)
+    const fullPerTask = Object.fromEntries(tasks.map((t) => [t, { passed: 1, scored: 1 }]))
+    const missingOnePerTask = Object.fromEntries(
+      tasks.slice(0, 19).map((t) => [t, { passed: 1, scored: 1 }]),
+    )
+    const make = (
+      id: string,
+      perTask: Record<string, { passed: number; scored: number }>,
+      costPerPass: number,
+    ): Scoreboard.ScoreEntry => ({
+      agentVersion: null,
+      backend: 'ns',
+      build: null,
+      ci95: 0,
+      comparable: true,
+      costPerPass,
+      costPerTrial: costPerPass,
+      effort: 'max',
+      errored: 0,
+      errors: [],
+      executionMode: 'container',
+      failed: 0,
+      firstEnvSec: null,
+      harness: 'nanocode',
+      id,
+      kind: 'baseline',
+      label: id,
+      meanDurationSec: 10,
+      medianDurationSec: 10,
+      medianSetupSec: null,
+      model: 'GPT-6.2 Sol',
+      pareto: false,
+      passed: Object.keys(perTask).length,
+      perTask,
+      pooledRate: 1,
+      runIds: [],
+      score: 1,
+      scored: Object.keys(perTask).length,
+      source: 'nanoeval',
+      state: 'finished',
+      tasksCovered: Object.keys(perTask).length,
+      totalCostUsd: costPerPass * Object.keys(perTask).length,
+      totalRows: 20,
+      unclaimed: 0,
+    })
+    const suite = Scoreboard.assembleSuite({
+      entries: [make('partial-19', missingOnePerTask, 0.5), make('full-20', fullPerTask, 2.0)],
+      suite: 'terminal-bench',
+      tasks,
+      version: '4.1.0',
+    })
+    Assert.equal(suite.entries.find((e) => e.id === 'partial-19')?.pareto, false)
+    Assert.equal(suite.entries.find((e) => e.id === 'full-20')?.pareto, true)
+  })
 })

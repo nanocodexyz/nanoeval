@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import * as Crypto from 'node:crypto'
 import * as Zlib from 'node:zlib'
 import type * as Config from '../../src/Config.ts'
 import type * as Eval from '../../src/Eval.ts'
@@ -23,6 +24,11 @@ export type ScenarioMetrics = {
   maxSubrequests: number
   name: string
   staleClaimsFenced: number
+  traceHash: string
+}
+
+function sha256Short(value: unknown): string {
+  return Crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16)
 }
 
 const accessToken = 'dst-access-token'
@@ -212,6 +218,7 @@ export async function runWorkspaceStorm(
   const clock = Clock.create(1_730_000_000_000 + (seed % 10_000) * 1000)
   const uninstallClock = clock.install()
   const world = Runtime.createWorld({ clock, prng })
+  const uninstallDeterminism = world.installDeterminism()
   const uninstallFetch = world.installFetch(async (request) => {
     throw new Error('unexpected external fetch in workspaceStorm: ' + request.url)
   })
@@ -219,6 +226,7 @@ export async function runWorkspaceStorm(
   console.error = () => {}
 
   try {
+    const sessionStats = { directCalls: 0, proxyCalls: 0 }
     const sessionFaults: SimSession.SessionFaults = {
       corruptSseProbability: 0.15,
       dropSseProbability: 0.25,
@@ -235,12 +243,22 @@ export async function runWorkspaceStorm(
       RUNS: world.namespace('RUNS', worker.Run),
       SESSIONS: world.namespace(
         'SESSIONS',
-        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'SESSIONS',
+          stats: sessionStats,
+          world,
+        }),
       ),
       TICK_MS: '150',
       WORKSPACES: world.namespace(
         'WORKSPACES',
-        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'WORKSPACES',
+          stats: sessionStats,
+          world,
+        }),
       ),
     })
 
@@ -347,7 +365,21 @@ export async function runWorkspaceStorm(
       finished = polled.data.state === 'finished'
     }
     await world.waitPending()
+    assert.deepEqual(
+      world.violations,
+      [],
+      'runtime invariant violations: ' + world.violations.join('; '),
+    )
     assert.ok(converged || finished, 'workspaceStorm did not converge (seed ' + seed + ')')
+    assert.equal(
+      sessionStats.directCalls,
+      0,
+      'Session DO must never be called without /session-proxy',
+    )
+    assert.ok(
+      sessionStats.proxyCalls > 0,
+      'workspaceStorm must route Harness.call through /session-proxy',
+    )
 
     const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
       expectedCount: count,
@@ -364,10 +396,20 @@ export async function runWorkspaceStorm(
       maxSubrequests: world.maxSubrequests(),
       name: options.name ?? 'workspace-storm',
       staleClaimsFenced: 0,
+      traceHash: sha256Short({
+        attempts: results.attempts.map((a) => ({
+          id: a.id,
+          outcome: a.outcome,
+          reward: a.reward,
+          task: a.task.name,
+        })),
+        runId,
+      }),
     }
   } finally {
     console.error = origError
     uninstallFetch()
+    uninstallDeterminism()
     uninstallClock()
   }
 }
@@ -388,12 +430,251 @@ type SimRunnerState = {
   staleQueue: Array<{ attempt: string; claim: string }>
 }
 
+export async function runWorkspaceAllAtOnce(
+  seed: number,
+  options: { count?: number } = {},
+): Promise<ScenarioMetrics> {
+  const { worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed)
+  const clock = Clock.create(1_740_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallFetch = world.installFetch(async (request) => {
+    throw new Error('unexpected external fetch in workspaceAllAtOnce: ' + request.url)
+  })
+  const origError = console.error
+  console.error = () => {}
+
+  try {
+    const count = options.count ?? prng.int(104, 120)
+    const sessionFaults: SimSession.SessionFaults = {
+      corruptSseProbability: 0.15,
+      dropSseProbability: 0.2,
+      events503Probability: 0.12,
+      midStreamResetProbability: 0.12,
+      turnDurationMs: [30, 120],
+      useSqlFileSystem: true,
+      workspaceExecErrorProbability: 0.1,
+    }
+    const env = world.createEnv({
+      EVALS: world.namespace('EVALS', worker.Evals),
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RUNS: world.namespace('RUNS', worker.Run),
+      SESSIONS: world.namespace(
+        'SESSIONS',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+      ),
+      TICK_MS: '150',
+      WORKSPACES: world.namespace(
+        'WORKSPACES',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+      ),
+    })
+
+    const instructionBlob = await world.putBlob(
+      Bytes.fromText('Solve all sandboxless tasks at full concurrency.\n'),
+    )
+    const sharedFixture = 'x'.repeat(24 * 1024)
+    const tasks: Eval.Task[] = []
+    for (let index = 0; index < count; index++) {
+      const name = 'all-task-' + String(index + 1).padStart(3, '0')
+      const envBlob = await world.putBlob(
+        gzipArchive({
+          'environment/fixture.txt': sharedFixture,
+          'environment/id.txt': name + ':' + seed + '\n',
+        }),
+      )
+      const testsBlob = await world.putBlob(
+        gzipArchive({
+          'tests/expected.txt': name + '\n',
+          'tests/test.sh': '#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n',
+        }),
+      )
+      tasks.push({
+        agent: { timeoutSec: 120 },
+        checksum: 'chk-' + name,
+        description: 'Concurrent sandboxless task ' + name,
+        env: {},
+        environment: { files: envBlob, kind: 'workspace', workdir: '/app' },
+        id: name,
+        instruction: instructionBlob,
+        name,
+        network: { allowInternet: false },
+        resources: { cpus: 1, memoryMb: 256, storageMb: 512 },
+        tests: testsBlob,
+        verifier: { env: {}, timeoutSec: 60 },
+      })
+    }
+
+    const uploaded = await apiJson<{ version: { digest: string } }>(world, {
+      body: { dataset: 'dst-workspace-all', source: {}, tasks },
+      env,
+      method: 'POST',
+      path: '/v1/evals/dst-workspace-all',
+      worker: worker.default,
+    })
+    assert.equal(uploaded.status, 201, 'upload failed: ' + JSON.stringify(uploaded.data))
+
+    const config: Config.Config = {
+      agents: [{ id: 'agent-ws-all', model: 'claude-haiku-4-5', provider: 'claude' }],
+      attempts: 1,
+      budget: { modelUsd: 100, sandboxUsd: 0 },
+      eval: { name: 'dst-workspace-all', version: uploaded.data.version.digest },
+      limits: { attachSec: 60, claims: 4, leaseSec: 15, setupSec: 300, stepRetries: 4 },
+      name: 'dst-workspace-all-at-once',
+      sandbox: {
+        backend: 'workspace',
+        disks: 'keep',
+        max: 0,
+        network: 'host',
+        pollMs: 50,
+        provider: 'local',
+      },
+    }
+
+    const created = await apiJson<{ attempts: number; id: string }>(world, {
+      body: config,
+      env,
+      method: 'POST',
+      path: '/v1/runs',
+      worker: worker.default,
+    })
+    assert.equal(created.status, 201, 'create failed: ' + JSON.stringify(created.data))
+    assert.equal(created.data.attempts, count)
+    const runId = created.data.id
+
+    let finished = false
+    let results: { attempts: Result.Attempt[]; state: string } = { attempts: [], state: 'running' }
+    let steps = 0
+    let healed = false
+    const healAtStep = prng.int(18, 36)
+    let runEvictionsLeft = prng.int(2, 4)
+    let wsEvictionsLeft = prng.int(4, 10)
+    const partitionStart = prng.int(5, 10)
+    const partitionEnd = partitionStart + prng.int(2, 5)
+
+    const converged = await clock.runUntil(() => finished, {
+      maxMs: 900_000,
+      maxSteps: 300_000,
+      onStep: async () => {
+        steps++
+        if (steps === partitionStart) {
+          world.setFaults({
+            partition: (from, to) => from.startsWith('RUNS/') && to.startsWith('WORKSPACES/'),
+          })
+        }
+        if (steps === partitionEnd) {
+          world.setFaults({ partition: undefined })
+        }
+        if (!healed && runEvictionsLeft > 0 && steps % 8 === 0 && prng.bool(0.45)) {
+          world.evict('RUNS', runId)
+          runEvictionsLeft--
+        }
+        if (!healed && wsEvictionsLeft > 0 && steps % 5 === 0) {
+          world.evictRandom(0.15)
+          wsEvictionsLeft--
+        }
+        if (!healed && steps >= healAtStep) {
+          healed = true
+          sessionFaults.corruptSseProbability = 0
+          sessionFaults.dropSseProbability = 0
+          sessionFaults.events503Probability = 0
+          sessionFaults.midStreamResetProbability = 0
+          sessionFaults.workspaceExecErrorProbability = 0
+          world.setFaults({ evictProbability: 0, partition: undefined })
+        }
+        if (steps % 5 === 0 || world.violations.length > 0) {
+          if (world.violations.length > 0) {
+            finished = true
+            return
+          }
+          const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+            env,
+            path: '/v1/runs/' + runId + '/results',
+            worker: worker.default,
+          })
+          if (polled.data.state === 'finished') {
+            results = polled.data
+            finished = true
+          }
+        }
+      },
+    })
+    if (!finished) {
+      const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+        env,
+        path: '/v1/runs/' + runId + '/results',
+        worker: worker.default,
+      })
+      results = polled.data
+      finished = polled.data.state === 'finished'
+    }
+    await world.waitPending()
+    assert.ok(converged || finished, 'workspaceAllAtOnce did not converge (seed ' + seed + ')')
+
+    const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
+      expectedCount: count,
+      results,
+      runId,
+    })
+
+    const wsStats = world.getStats('WORKSPACES')
+    assert.equal(
+      wsStats.length,
+      count,
+      'expected ' + count + ' distinct WorkspaceSession DOs, got ' + wsStats.length,
+    )
+    let totalVerified = 0
+    for (const stat of wsStats) {
+      const db = world.getDoDatabase('WORKSPACES', stat.id)
+      assert.ok(db, 'missing SQLite database for WorkspaceSession ' + stat.id)
+      const rows = db.prepare('SELECT value FROM sim_session WHERE key = ?').all('state') as Array<{
+        value: string
+      }>
+      assert.ok(rows[0], 'missing state for WorkspaceSession ' + stat.id)
+      const sessionState = JSON.parse(rows[0].value) as SimSession.SessionState
+      assert.ok(
+        sessionState.sqlFsVerified >= 2,
+        'expected SqlFileSystem verification in ' + stat.id + ', got ' + sessionState.sqlFsVerified,
+      )
+      totalVerified += sessionState.sqlFsVerified
+    }
+    assert.ok(
+      totalVerified >= count * 2,
+      'expected >= ' + count * 2 + ' SqlFileSystem integrity checks, got ' + totalVerified,
+    )
+
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: count,
+      doEvictions,
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'workspace-all-at-once',
+      staleClaimsFenced: 0,
+      traceHash: sha256Short({
+        count,
+        seed,
+        totalVerified,
+        wsCount: wsStats.length,
+      }),
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallClock()
+  }
+}
+
 export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
   const { harness, worker } = await Runtime.loadWorker()
   const prng = Prng.create(seed)
   const clock = Clock.create(1_740_000_000_000 + (seed % 10_000) * 1000)
   const uninstallClock = clock.install()
   const world = Runtime.createWorld({ clock, prng })
+  const uninstallDeterminism = world.installDeterminism()
   const uninstallFetch = world.installFetch(async (request) => {
     throw new Error('unexpected external fetch in runnerChaos: ' + request.url)
   })
@@ -401,6 +682,7 @@ export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
   console.error = () => {}
 
   try {
+    const sessionStats = { directCalls: 0, proxyCalls: 0 }
     const handsAsObjects = prng.bool(0.5)
     const sessionFaults: SimSession.SessionFaults = {
       corruptSseProbability: 0.2,
@@ -419,12 +701,22 @@ export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
       RUNS: world.namespace('RUNS', worker.Run),
       SESSIONS: world.namespace(
         'SESSIONS',
-        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'SESSIONS',
+          stats: sessionStats,
+          world,
+        }),
       ),
       TICK_MS: '200',
       WORKSPACES: world.namespace(
         'WORKSPACES',
-        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'WORKSPACES',
+          stats: sessionStats,
+          world,
+        }),
       ),
     })
 
@@ -797,11 +1089,28 @@ export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
               const sessionName = decodeURIComponent(
                 new URL(sessionRes.data.url.replace(/^ws/, 'http')).pathname.split('/')[2]!,
               )
-              const listed = await harness.hands(env, sessionName)
+              // Wait for hand attach so listed is non-empty (avoid vacuous [].every).
+              if (sessionFaults.slowHandAttachMs) {
+                await clock.advance(sessionFaults.slowHandAttachMs + 5)
+              }
+              const prevMode = sessionFaults.handsAsObjects
+              sessionFaults.handsAsObjects = false
+              const listedStrings = await harness.hands(env, sessionName)
               assert.ok(
-                Array.isArray(listed) && listed.every((item) => typeof item === 'string'),
-                'Harness.hands must normalize both string[] and {name}[] shapes',
+                listedStrings.length > 0 &&
+                  listedStrings.every((item) => typeof item === 'string') &&
+                  listedStrings.includes('slot'),
+                'Harness.hands must preserve string[] hand names',
               )
+              sessionFaults.handsAsObjects = true
+              const listedObjects = await harness.hands(env, sessionName)
+              assert.ok(
+                listedObjects.length > 0 &&
+                  listedObjects.every((item) => typeof item === 'string') &&
+                  listedObjects.includes('slot'),
+                'Harness.hands must normalize {name}[] objects to string[]',
+              )
+              sessionFaults.handsAsObjects = prevMode
               handsShapeChecked = true
             }
             entry.phase = 'agent'
@@ -880,8 +1189,23 @@ export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
     }
 
     await world.waitPending()
+    assert.deepEqual(
+      world.violations,
+      [],
+      'runtime invariant violations: ' + world.violations.join('; '),
+    )
     assert.ok(finished, 'runnerChaos did not converge (seed ' + seed + ')')
+    assert.ok(handsShapeChecked, 'runnerChaos must verify Harness.hands normalization')
     assert.ok(staleClaimsFenced > 0, 'runnerChaos must exercise stale-claim 410 fencing')
+    assert.equal(
+      sessionStats.directCalls,
+      0,
+      'Session DO must never be called without /session-proxy',
+    )
+    assert.ok(
+      sessionStats.proxyCalls > 0,
+      'runnerChaos must route Harness.call through /session-proxy',
+    )
 
     const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
       expectedCount: count,
@@ -898,10 +1222,21 @@ export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
       maxSubrequests: world.maxSubrequests(),
       name: 'runner-chaos',
       staleClaimsFenced,
+      traceHash: sha256Short({
+        attempts: results.attempts.map((a) => ({
+          id: a.id,
+          outcome: a.outcome,
+          reward: a.reward,
+          task: a.task.name,
+        })),
+        runId,
+        staleClaimsFenced,
+      }),
     }
   } finally {
     console.error = origError
     uninstallFetch()
+    uninstallDeterminism()
     uninstallClock()
   }
 }
@@ -1251,6 +1586,80 @@ export async function runRelayChaos(seed: number): Promise<ScenarioMetrics> {
       'half-open probe concurrency must be <= 1, saw ' + maxProbeConcurrency,
     )
 
+    // Deterministic circuit-breaker verification: tripped containers MUST be skipped during backoff,
+    // double backoff on failed half-open probe, and recover once healed.
+    {
+      for (const node of containers) node.mode = 'healthy'
+      pool.clear()
+      const cbKey = 'circuit-breaker-key-' + seed
+      const primaryName = Relay.name({ CHATGPT_RELAY_INSTANCES: String(relayCount) }, cbKey)
+      const primaryNode = containers.find((node) => node.name === primaryName)!
+      primaryNode.mode = 'unavailable-503'
+
+      const hitsBeforeTrip = primaryNode.requests
+      const tripped = await callRelay({ body: 'cb-trip', key: cbKey })
+      assert.equal(tripped.status, 200, 'failover must succeed when primary returns 503')
+      assert.equal(
+        primaryNode.requests,
+        hitsBeforeTrip + 1,
+        'primary container should be attempted once before tripping circuit breaker',
+      )
+      const trippedHealth = pool.get(primaryName)
+      assert.ok(
+        trippedHealth && trippedHealth.failures >= 1 && trippedHealth.unhealthyUntil > clock.now(),
+        'Relay circuit breaker must mark failing container unhealthy with future unhealthyUntil',
+      )
+
+      const hitsDuringOpen = primaryNode.requests
+      for (let i = 0; i < 6; i++) {
+        await clock.advance(100)
+        const res = await callRelay({ body: 'cb-open-' + i, key: cbKey })
+        assert.equal(res.status, 200)
+      }
+      assert.equal(
+        primaryNode.requests,
+        hitsDuringOpen,
+        'Relay circuit breaker must skip unhealthy container during backoff window',
+      )
+
+      await clock.advance(600)
+      const probeFail = await callRelay({ body: 'cb-probe-fail', key: cbKey })
+      assert.equal(probeFail.status, 200)
+      assert.equal(
+        primaryNode.requests,
+        hitsDuringOpen + 1,
+        'Relay circuit breaker must send one half-open probe after backoff expires',
+      )
+      const doubledHealth = pool.get(primaryName)
+      assert.ok(
+        doubledHealth &&
+          doubledHealth.failures >= 2 &&
+          doubledHealth.unhealthyUntil >= clock.now() + 1_500,
+        'Relay circuit breaker must double backoff after failed half-open probe',
+      )
+
+      const hitsDuringDoubled = primaryNode.requests
+      await clock.advance(1_200)
+      const stillSkipped = await callRelay({ body: 'cb-doubled', key: cbKey })
+      assert.equal(stillSkipped.status, 200)
+      assert.equal(
+        primaryNode.requests,
+        hitsDuringDoubled,
+        'Relay circuit breaker must honor doubled exponential backoff',
+      )
+
+      primaryNode.mode = 'healthy'
+      await clock.advance(1_200)
+      const recoveredCb = await callRelay({ body: 'cb-recovered', key: cbKey })
+      assert.equal(recoveredCb.status, 200)
+      assert.equal(
+        primaryNode.requests,
+        hitsDuringDoubled + 1,
+        'healed container must receive recovery probe',
+      )
+      assert.equal(pool.get(primaryName), undefined, 'successful probe must close circuit breaker')
+    }
+
     return {
       apiKeyLeaks: 0,
       attemptsCompleted: totalRequests + 4,
@@ -1260,6 +1669,11 @@ export async function runRelayChaos(seed: number): Promise<ScenarioMetrics> {
       maxSubrequests: totalRequests,
       name: 'relay-chaos',
       staleClaimsFenced: 0,
+      traceHash: sha256Short({
+        destroyCalls: containers.map((node) => node.destroyCalls),
+        requests: containers.map((node) => node.requests),
+        totalRequests,
+      }),
     }
   } finally {
     uninstallClock()
@@ -1272,6 +1686,7 @@ export async function runPlanVaultAuth(seed: number): Promise<ScenarioMetrics> {
   const clock = Clock.create(1_760_000_000_000 + (seed % 10_000) * 1000)
   const uninstallClock = clock.install()
   const world = Runtime.createWorld({ clock, prng })
+  const uninstallDeterminism = world.installDeterminism()
 
   let apiKeyLeaks = 0
   let tokenVersion = 0
@@ -1616,9 +2031,17 @@ export async function runPlanVaultAuth(seed: number): Promise<ScenarioMetrics> {
       maxSubrequests: world.maxSubrequests(),
       name: 'planvault-auth',
       staleClaimsFenced: 0,
+      traceHash: sha256Short({
+        activeAccessToken,
+        apiKeyLeaks,
+        refreshTokenCalls,
+        stormSize,
+        tokenVersion,
+      }),
     }
   } finally {
     uninstallFetch()
+    uninstallDeterminism()
     uninstallClock()
   }
 }
