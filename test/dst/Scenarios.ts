@@ -189,11 +189,24 @@ function assertRunInvariants(
 
   const runStats = world.getStats('RUNS')
   for (const stat of runStats) {
-    assert.equal(stat.wasmInstantiations, 0, 'Run DO must never instantiate WASM runtimes')
     assert.ok(
       stat.peakMemoryBytes < Runtime.maxIsolateBytes,
       'Run DO exceeded 128 MiB: ' + stat.peakMemoryBytes,
     )
+  }
+  for (const ns of ['RUNS', 'SESSIONS', 'WORKSPACES'] as const) {
+    for (const stat of world.getStats(ns)) {
+      assert.equal(
+        stat.wasmInstantiations,
+        0,
+        ns + ' DO must never instantiate WASM runtimes (' + stat.id + ')',
+      )
+      assert.equal(
+        stat.modelFetches,
+        0,
+        ns + ' DO must never make external model fetches (' + stat.id + ')',
+      )
+    }
   }
 
   const runInstance = world.getDoInstance('RUNS', input.runId) as
@@ -234,7 +247,7 @@ export async function runWorkspaceStorm(
   console.error = () => {}
 
   try {
-    const sessionStats = { directCalls: 0, proxyCalls: 0 }
+    const sessionStats = { directCalls: 0, selfCalls: 0 }
     const sessionFaults: SimSession.SessionFaults = {
       corruptSseProbability: 0.15,
       dropSseProbability: 0.25,
@@ -244,11 +257,20 @@ export async function runWorkspaceStorm(
       turnDurationMs: [60, 220],
       workspaceExecErrorProbability: 0,
     }
-    const env = world.createEnv({
+    let env!: Record<string, unknown>
+    env = world.createEnv({
       EVALS: world.namespace('EVALS', worker.Evals),
       PLANS: world.namespace('PLANS', worker.PlanVault),
       POOL: world.namespace('POOL', worker.Pool),
       RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService(
+        SimSession.createSelfHandler({
+          env: () => env,
+          faults: sessionFaults,
+          stats: sessionStats,
+          world,
+        }),
+      ),
       SESSIONS: world.namespace(
         'SESSIONS',
         SimSession.createSessionClass({
@@ -382,12 +404,9 @@ export async function runWorkspaceStorm(
     assert.equal(
       sessionStats.directCalls,
       0,
-      'Session DO must never be called without /session-proxy',
+      'Session DO must never be called directly instead of SELF',
     )
-    assert.ok(
-      sessionStats.proxyCalls > 0,
-      'workspaceStorm must route Harness.call through /session-proxy',
-    )
+    assert.ok(sessionStats.selfCalls > 0, 'workspaceStorm must route Harness.call through SELF')
 
     const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
       expectedCount: count,
@@ -455,6 +474,7 @@ export async function runWorkspaceAllAtOnce(
 
   try {
     const count = options.count ?? prng.int(104, 120)
+    const sessionStats = { directCalls: 0, selfCalls: 0 }
     const sessionFaults: SimSession.SessionFaults = {
       corruptSseProbability: 0.15,
       dropSseProbability: 0.2,
@@ -464,19 +484,38 @@ export async function runWorkspaceAllAtOnce(
       useSqlFileSystem: true,
       workspaceExecErrorProbability: 0.1,
     }
-    const env = world.createEnv({
+    let env!: Record<string, unknown>
+    env = world.createEnv({
       EVALS: world.namespace('EVALS', worker.Evals),
       PLANS: world.namespace('PLANS', worker.PlanVault),
       POOL: world.namespace('POOL', worker.Pool),
       RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService(
+        SimSession.createSelfHandler({
+          env: () => env,
+          faults: sessionFaults,
+          stats: sessionStats,
+          world,
+        }),
+      ),
       SESSIONS: world.namespace(
         'SESSIONS',
-        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'SESSIONS',
+          stats: sessionStats,
+          world,
+        }),
       ),
       TICK_MS: '150',
       WORKSPACES: world.namespace(
         'WORKSPACES',
-        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'WORKSPACES',
+          stats: sessionStats,
+          world,
+        }),
       ),
     })
 
@@ -690,7 +729,7 @@ export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
   console.error = () => {}
 
   try {
-    const sessionStats = { directCalls: 0, proxyCalls: 0 }
+    const sessionStats = { directCalls: 0, selfCalls: 0 }
     const handsAsObjects = prng.bool(0.5)
     const sessionFaults: SimSession.SessionFaults = {
       corruptSseProbability: 0.2,
@@ -702,11 +741,20 @@ export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
       slowHandAttachMs: prng.pick([0, 30, 80]),
       turnDurationMs: [50, 180],
     }
-    const env = world.createEnv({
+    let env!: Record<string, unknown>
+    env = world.createEnv({
       EVALS: world.namespace('EVALS', worker.Evals),
       PLANS: world.namespace('PLANS', worker.PlanVault),
       POOL: world.namespace('POOL', worker.Pool),
       RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService(
+        SimSession.createSelfHandler({
+          env: () => env,
+          faults: sessionFaults,
+          stats: sessionStats,
+          world,
+        }),
+      ),
       SESSIONS: world.namespace(
         'SESSIONS',
         SimSession.createSessionClass({
@@ -1208,12 +1256,9 @@ export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
     assert.equal(
       sessionStats.directCalls,
       0,
-      'Session DO must never be called without /session-proxy',
+      'Session DO must never be called directly instead of SELF',
     )
-    assert.ok(
-      sessionStats.proxyCalls > 0,
-      'runnerChaos must route Harness.call through /session-proxy',
-    )
+    assert.ok(sessionStats.selfCalls > 0, 'runnerChaos must route Harness.call through SELF')
 
     const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
       expectedCount: count,
@@ -2058,6 +2103,259 @@ export async function runScale200(seed: number): Promise<ScenarioMetrics> {
   return runWorkspaceStorm(seed, { count: 200, name: 'scale-200' })
 }
 
+function anthropicSse(reply: string): Response {
+  const payload = [
+    'event: message_start\n' +
+      'data: ' +
+      JSON.stringify({
+        message: {
+          content: [],
+          id: 'msg_dst',
+          model: 'claude-haiku-4-5',
+          role: 'assistant',
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 1 },
+        },
+        type: 'message_start',
+      }) +
+      '\n\n',
+    'event: content_block_start\n' +
+      'data: {"content_block":{"text":"","type":"text"},"index":0,"type":"content_block_start"}\n\n',
+    'event: content_block_delta\n' +
+      'data: ' +
+      JSON.stringify({
+        delta: { text: reply, type: 'text_delta' },
+        index: 0,
+        type: 'content_block_delta',
+      }) +
+      '\n\n',
+    'event: content_block_stop\n' + 'data: {"index":0,"type":"content_block_stop"}\n\n',
+    'event: message_delta\n' +
+      'data: {"delta":{"stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"output_tokens":5}}\n\n',
+    'event: message_stop\n' + 'data: {"type":"message_stop"}\n\n',
+  ].join('')
+  return new Response(payload, {
+    headers: { 'content-type': 'text/event-stream' },
+    status: 200,
+  })
+}
+
+export async function runWorkerDoIsolation(seed: number): Promise<ScenarioMetrics> {
+  const { harness, worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed)
+  const clock = Clock.create(1_760_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallDeterminism = world.installDeterminism()
+
+  let selfRecoverCalls = 0
+  let modelCalls = 0
+  const seenRecovery = new Set<string>()
+  const crashTarget = new Map<string, { id: string; ns: 'SESSIONS' | 'WORKSPACES' }>()
+
+  const uninstallFetch = world.installFetch(async (request) => {
+    modelCalls++
+    const bodyText = await request.text()
+    for (const tag of ['RECOVER_AGENT', 'RECOVER_WORKSPACE']) {
+      if (bodyText.includes(tag) && !seenRecovery.has(tag)) {
+        seenRecovery.add(tag)
+        // Simulate Worker + DO eviction mid-flight: evict the DO and drop the Worker's stream
+        // so the Worker exits before committing a terminal state, leaving DO alarm() -> SELF /recover
+        // to resume the turn on a fresh stateless Worker invocation.
+        const target = crashTarget.get(tag)
+        if (target) world.evict(target.ns, target.id)
+        throw Object.assign(new Error('worker crashed mid-stream'), {
+          evicted: true,
+          retryable: true,
+        })
+      }
+      if (bodyText.includes(tag)) {
+        return anthropicSse('recovered ' + tag)
+      }
+    }
+    return anthropicSse('ok seed=' + seed)
+  })
+  const origError = console.error
+  console.error = () => {}
+
+  try {
+    let env!: Record<string, unknown>
+    env = world.createEnv({
+      ANTHROPIC_API_KEY: 'dst-anthropic-key',
+      EVALS: world.namespace('EVALS', worker.Evals),
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RECOVERY_BACKOFF_MS: '60000',
+      RECOVERY_DELAY_MS: '500',
+      RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService((request, ctx) => {
+        if (new URL(request.url).pathname.endsWith('/recover')) selfRecoverCalls++
+        return worker.default.fetch(request, env, ctx)
+      }),
+      SESSIONS: world.namespace('SESSIONS', worker.AgentSession),
+      WORKSPACES: world.namespace('WORKSPACES', worker.WorkspaceSession),
+    })
+    const wsEnv = harness.workspace(env)
+
+    const settle = async <T>(work: Promise<T>): Promise<T> => {
+      let settled = false
+      let value!: T
+      let failed: unknown
+      let hasError = false
+      void work.then(
+        (result) => {
+          value = result
+          settled = true
+        },
+        (error: unknown) => {
+          failed = error
+          hasError = true
+          settled = true
+        },
+      )
+      for (let step = 0; step < 50 && !settled; step++) {
+        await clock.advance(0)
+      }
+      if (!settled) return work
+      if (hasError) throw failed
+      return value
+    }
+
+    const waitTurnDone = async (
+      targetEnv: Record<string, unknown>,
+      name: string,
+      requestId: string,
+    ): Promise<void> => {
+      for (let step = 0; step < 60; step++) {
+        await clock.advance(100)
+        const report = await harness.turn(targetEnv, name, requestId)
+        if (report.status === 'completed') return
+        if (report.status === 'failed' || report.status === 'cancelled') {
+          throw new Error(
+            'turn ' +
+              requestId +
+              ' on ' +
+              name +
+              ' ended as ' +
+              report.status +
+              ': ' +
+              report.error,
+          )
+        }
+      }
+      throw new Error('turn ' + requestId + ' on ' + name + ' did not complete')
+    }
+
+    const agentName = 'iso-agent-' + seed
+    const wsName = 'iso-ws-' + seed
+    const agentRecName = 'iso-agent-rec-' + seed
+    const wsRecName = 'iso-ws-rec-' + seed
+
+    // 1. Normal turns on both AgentSession and WorkspaceSession (plus events + DO eviction).
+    await settle(
+      harness.submit(env, agentName, {
+        model: 'claude-haiku-4-5',
+        prompt: 'say hello',
+        provider: 'claude',
+        requestId: 'req-agent-1',
+      }),
+    )
+    await waitTurnDone(env, agentName, 'req-agent-1')
+    const agentEvents = await settle(harness.events(env, agentName, 'req-agent-1'))
+    assert.ok(agentEvents.length > 0, 'AgentSession must persist events')
+
+    await settle(
+      harness.submit(wsEnv, wsName, {
+        model: 'claude-haiku-4-5',
+        prompt: 'say hello workspace',
+        provider: 'claude',
+        requestId: 'req-ws-1',
+      }),
+    )
+    await waitTurnDone(wsEnv, wsName, 'req-ws-1')
+    const wsEvents = await settle(harness.events(wsEnv, wsName, 'req-ws-1'))
+    assert.ok(wsEvents.length > 0, 'WorkspaceSession must persist events')
+
+    // 2. Crash-recovery via DO alarm() -> SELF /recover on BOTH AgentSession and WorkspaceSession.
+    crashTarget.set('RECOVER_AGENT', {
+      id: JSON.stringify(['nanoeval', agentRecName]),
+      ns: 'SESSIONS',
+    })
+    crashTarget.set('RECOVER_WORKSPACE', {
+      id: JSON.stringify(['nanoeval', wsRecName]),
+      ns: 'WORKSPACES',
+    })
+    await settle(
+      harness.submit(env, agentRecName, {
+        model: 'claude-haiku-4-5',
+        prompt: 'RECOVER_AGENT',
+        provider: 'claude',
+        requestId: 'req-agent-rec',
+      }),
+    )
+    // Advance past RECOVERY_DELAY_MS without polling so DO alarm() -> SELF /recover fires first.
+    await clock.advance(700)
+    await waitTurnDone(env, agentRecName, 'req-agent-rec')
+
+    await settle(
+      harness.submit(wsEnv, wsRecName, {
+        model: 'claude-haiku-4-5',
+        prompt: 'RECOVER_WORKSPACE',
+        provider: 'claude',
+        requestId: 'req-ws-rec',
+      }),
+    )
+    await clock.advance(700)
+    await waitTurnDone(wsEnv, wsRecName, 'req-ws-rec')
+
+    await world.waitPending()
+
+    assert.ok(
+      selfRecoverCalls >= 2,
+      'DO alarm() must dispatch recovery through SELF for both AgentSession and WorkspaceSession, saw ' +
+        selfRecoverCalls,
+    )
+    assert.deepEqual(
+      world.violations,
+      [],
+      'worker-do-isolation violations: ' + world.violations.join('; '),
+    )
+    for (const ns of ['RUNS', 'SESSIONS', 'WORKSPACES'] as const) {
+      for (const stat of world.getStats(ns)) {
+        assert.equal(
+          stat.wasmInstantiations,
+          0,
+          ns + ' DO must never instantiate WASM runtimes (' + stat.id + ')',
+        )
+        assert.equal(
+          stat.modelFetches,
+          0,
+          ns + ' DO must never make external model fetches (' + stat.id + ')',
+        )
+      }
+    }
+
+    const doEvictions = world.getStats().reduce((sum, stat) => sum + stat.evictions, 0)
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: 4,
+      doEvictions,
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes: 0,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'worker-do-isolation',
+      staleClaimsFenced: 0,
+      traceHash: sha256Short({ modelCalls, seed, selfRecoverCalls }),
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallDeterminism()
+    uninstallClock()
+  }
+}
+
 export async function runComposeMcpScheduling(seed: number): Promise<ScenarioMetrics> {
   const { worker } = await Runtime.loadWorker()
   const prng = Prng.create(seed ^ 0x51a7c0de)
@@ -2080,11 +2378,18 @@ export async function runComposeMcpScheduling(seed: number): Promise<ScenarioMet
       turnDurationMs: [30, 60],
       workspaceExecErrorProbability: 0,
     }
-    const env = world.createEnv({
+    const env: Record<string, unknown> = world.createEnv({
       EVALS: world.namespace('EVALS', worker.Evals),
       PLANS: world.namespace('PLANS', worker.PlanVault),
       POOL: world.namespace('POOL', worker.Pool),
       RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService(
+        SimSession.createSelfHandler({
+          env: () => env,
+          faults: sessionFaults,
+          world,
+        }),
+      ),
       SESSIONS: world.namespace(
         'SESSIONS',
         SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
@@ -2361,17 +2666,24 @@ export async function runLaunchConfigParity(seed: number): Promise<ScenarioMetri
       turnDurationMs: [30, 60],
       workspaceExecErrorProbability: 0,
     }
-    const env = world.createEnv({
+    const env: Record<string, unknown> = world.createEnv({
       EVALS: world.namespace('EVALS', worker.Evals),
       PLANS: world.namespace('PLANS', worker.PlanVault),
       POOL: world.namespace('POOL', worker.Pool),
       RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService(
+        SimSession.createSelfHandler({
+          env: () => env,
+          faults: sessionFaults,
+          onTurn: (body) => recordedTurns.push(body),
+          world,
+        }),
+      ),
       SESSIONS: world.namespace(
         'SESSIONS',
         SimSession.createSessionClass({
           faults: sessionFaults,
           namespace: 'SESSIONS',
-          onTurn: (body) => recordedTurns.push(body),
           world,
         }),
       ),
@@ -2381,7 +2693,6 @@ export async function runLaunchConfigParity(seed: number): Promise<ScenarioMetri
         SimSession.createSessionClass({
           faults: sessionFaults,
           namespace: 'WORKSPACES',
-          onTurn: (body) => recordedTurns.push(body),
           world,
         }),
       ),
@@ -2641,7 +2952,9 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
     const attemptTask = new Map<string, string>()
     const sessionFaults: SimSession.SessionFaults = {
       disconnectedHandMode: (sessionName) => {
-        const bare = sessionName.includes(':') ? sessionName.slice(sessionName.indexOf(':') + 1) : sessionName
+        const bare = sessionName.includes(':')
+          ? sessionName.slice(sessionName.indexOf(':') + 1)
+          : sessionName
         const attemptId = Proxy.session(bare)?.attempt
         if (!attemptId) return 'none'
         const taskName = attemptTask.get(attemptId)
@@ -2653,11 +2966,18 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
       },
       turnDurationMs: [40, 80],
     }
-    const env = world.createEnv({
+    const env: Record<string, unknown> = world.createEnv({
       EVALS: world.namespace('EVALS', worker.Evals),
       PLANS: world.namespace('PLANS', worker.PlanVault),
       POOL: world.namespace('POOL', worker.Pool),
       RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService(
+        SimSession.createSelfHandler({
+          env: () => env,
+          faults: sessionFaults,
+          world,
+        }),
+      ),
       SESSIONS: world.namespace(
         'SESSIONS',
         SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
@@ -2743,97 +3063,102 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
 
     const held = new Map<
       string,
-      { attempt: string; claim: string; phase: 'agent' | 'finish' | 'session' | 'verify'; task: string }
+      {
+        attempt: string
+        claim: string
+        phase: 'agent' | 'finish' | 'session' | 'verify'
+        task: string
+      }
     >()
     let finished = false
     let results: { attempts: Result.Attempt[]; state: string } = { attempts: [], state: 'running' }
 
     for (let round = 0; round < 100 && !finished; round++) {
-        if (held.size < 3) {
-          const claimed = await apiJson<Protocol.ClaimResponse>(world, {
+      if (held.size < 3) {
+        const claimed = await apiJson<Protocol.ClaimResponse>(world, {
+          body: {
+            offer: { capacityMb: 16_384, memoryMb: 8_192, slots: 3 - held.size },
+            report: { freeDiskMb: 50_000, memoryMb: 256, running: held.size },
+            runner: joined.data.runner,
+            waitMs: 0,
+          },
+          env,
+          headers: runnerHeaders,
+          method: 'POST',
+          path: '/v1/runs/' + runId + '/runner/claims',
+          worker: worker.default,
+        })
+        for (const row of claimed.data.rows ?? []) {
+          attemptTask.set(row.id, row.task.name)
+          claimCounts.set(row.id, (claimCounts.get(row.id) ?? 0) + 1)
+          held.set(row.id, {
+            attempt: row.id,
+            claim: row.claim,
+            phase: 'session',
+            task: row.task.name,
+          })
+        }
+      }
+      for (const [id, item] of [...held.entries()]) {
+        if (item.phase === 'session') {
+          const opened = await apiJson<Protocol.Session>(world, {
+            body: { claim: item.claim },
+            env,
+            headers: runnerHeaders,
+            method: 'POST',
+            path: '/v1/runs/' + runId + '/runner/rows/' + id + '/session',
+            worker: worker.default,
+          })
+          if (opened.status === 200) item.phase = 'agent'
+        } else if (item.phase === 'agent') {
+          const polled = await apiJson<Protocol.Agent>(world, {
+            body: { claim: item.claim, instruction: instructionText, waitMs: 250 },
+            env,
+            headers: runnerHeaders,
+            method: 'POST',
+            path: '/v1/runs/' + runId + '/runner/rows/' + id + '/agent',
+            worker: worker.default,
+          })
+          if (polled.status === 200 && polled.data.state === 'completed') {
+            item.phase = 'verify'
+          }
+        } else if (item.phase === 'verify') {
+          const verified = await apiJson<{ ok?: boolean }>(world, {
+            body: { claim: item.claim },
+            env,
+            headers: runnerHeaders,
+            method: 'POST',
+            path: '/v1/runs/' + runId + '/runner/rows/' + id + '/verify',
+            worker: worker.default,
+          })
+          if (verified.status === 200) item.phase = 'finish'
+        } else if (item.phase === 'finish') {
+          const claims = claimCounts.get(id) ?? 1
+          const reward = item.task === 'task-001' && claims >= 2 ? 1 : 0
+          const done = await apiJson<Protocol.Finished>(world, {
             body: {
-              offer: { capacityMb: 16_384, memoryMb: 8_192, slots: 3 - held.size },
-              report: { freeDiskMb: 50_000, memoryMb: 256, running: held.size },
-              runner: joined.data.runner,
-              waitMs: 0,
+              claim: item.claim,
+              verifier: { code: reward === 1 ? 0 : 1, files: ['reward.txt'], reward },
             },
             env,
             headers: runnerHeaders,
             method: 'POST',
-            path: '/v1/runs/' + runId + '/runner/claims',
+            path: '/v1/runs/' + runId + '/runner/rows/' + id + '/finish',
             worker: worker.default,
           })
-          for (const row of claimed.data.rows ?? []) {
-            attemptTask.set(row.id, row.task.name)
-            claimCounts.set(row.id, (claimCounts.get(row.id) ?? 0) + 1)
-            held.set(row.id, {
-              attempt: row.id,
-              claim: row.claim,
-              phase: 'session',
-              task: row.task.name,
-            })
-          }
+          if (done.status === 200) held.delete(id)
         }
-        for (const [id, item] of [...held.entries()]) {
-          if (item.phase === 'session') {
-            const opened = await apiJson<Protocol.Session>(world, {
-              body: { claim: item.claim },
-              env,
-              headers: runnerHeaders,
-              method: 'POST',
-              path: '/v1/runs/' + runId + '/runner/rows/' + id + '/session',
-              worker: worker.default,
-            })
-            if (opened.status === 200) item.phase = 'agent'
-          } else if (item.phase === 'agent') {
-            const polled = await apiJson<Protocol.Agent>(world, {
-              body: { claim: item.claim, instruction: instructionText, waitMs: 250 },
-              env,
-              headers: runnerHeaders,
-              method: 'POST',
-              path: '/v1/runs/' + runId + '/runner/rows/' + id + '/agent',
-              worker: worker.default,
-            })
-            if (polled.status === 200 && polled.data.state === 'completed') {
-              item.phase = 'verify'
-            }
-          } else if (item.phase === 'verify') {
-            const verified = await apiJson<{ ok?: boolean }>(world, {
-              body: { claim: item.claim },
-              env,
-              headers: runnerHeaders,
-              method: 'POST',
-              path: '/v1/runs/' + runId + '/runner/rows/' + id + '/verify',
-              worker: worker.default,
-            })
-            if (verified.status === 200) item.phase = 'finish'
-          } else if (item.phase === 'finish') {
-            const claims = claimCounts.get(id) ?? 1
-            const reward = item.task === 'task-001' && claims >= 2 ? 1 : 0
-            const done = await apiJson<Protocol.Finished>(world, {
-              body: {
-                claim: item.claim,
-                verifier: { code: reward === 1 ? 0 : 1, files: ['reward.txt'], reward },
-              },
-              env,
-              headers: runnerHeaders,
-              method: 'POST',
-              path: '/v1/runs/' + runId + '/runner/rows/' + id + '/finish',
-              worker: worker.default,
-            })
-            if (done.status === 200) held.delete(id)
-          }
-        }
-        const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
-          env,
-          path: '/v1/runs/' + runId + '/results',
-          worker: worker.default,
-        })
-        if (polled.data.state === 'finished') {
-          results = polled.data
-          finished = true
-        }
-        if (!finished) await clock.advance(100)
+      }
+      const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+        env,
+        path: '/v1/runs/' + runId + '/results',
+        worker: worker.default,
+      })
+      if (polled.data.state === 'finished') {
+        results = polled.data
+        finished = true
+      }
+      if (!finished) await clock.advance(100)
     }
     assert.equal(finished, true, 'disconnectedHandRecovery did not converge')
     const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
@@ -2853,7 +3178,11 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
     assert.equal(t2.failure?.kind, 'environment')
     assert.ok(t2.failure?.message.startsWith(Retry.disconnectedHandPrefix))
     const t3 = byTask.get('task-003')!
-    assert.equal(t3.outcome, 'failed', 'recovered mid-turn hand disconnect must keep genuine failed outcome')
+    assert.equal(
+      t3.outcome,
+      'failed',
+      'recovered mid-turn hand disconnect must keep genuine failed outcome',
+    )
     assert.equal(t3.reward, 0)
     assert.equal(t3.claims, undefined, 'recovered attempt must not retry')
     assert.equal(Config.cellYield({ orchestration: 'direct' }, '30000'), undefined)
@@ -2869,7 +3198,12 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
       name: 'disconnected-hand-recovery',
       staleClaimsFenced: 0,
       traceHash: sha256Short({
-        outcomes: results.attempts.map((a) => [a.task.name, a.outcome, a.claims ?? 1, a.failure?.kind]),
+        outcomes: results.attempts.map((a) => [
+          a.task.name,
+          a.outcome,
+          a.claims ?? 1,
+          a.failure?.kind,
+        ]),
       }),
     }
   } finally {

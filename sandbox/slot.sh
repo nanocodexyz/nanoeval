@@ -127,6 +127,60 @@ stop_process() {
   tail --pid="$pid" -f /dev/null -s 0.01
 }
 
+wait_dead() {
+  local pid=$1 i stat
+  for ((i = 0; i < 100; i++)); do
+    [ -d "/proc/$pid" ] || return 0
+    stat=$(awk '{ sub(/.*\) /, ""); print $1 }' "/proc/$pid/stat" 2>/dev/null) || return 0
+    [ "$stat" = Z ] && return 0
+    sleep 0.01
+  done
+}
+
+stop_group() {
+  local dir=$1 pid real
+  pid=$(cat "$dir/$2" 2>/dev/null) || return 0
+  [[ $pid =~ ^[0-9]+$ ]] || return 0
+  real=$(readlink -f "$dir" 2>/dev/null) || return 0
+  [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$real" ] || return 0
+  kill -KILL -- -"$pid" "$pid" 2>/dev/null || true
+  pkill -KILL -s "$pid" 2>/dev/null || true
+  wait_dead "$pid"
+}
+
+stop_home_processes() {
+  local real=$1 keep=' ' p=$BASHPID ppid cwd
+  local -a pids=()
+  while [[ $p =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ]; do
+    keep="$keep$p "
+    ppid=$(awk '{ sub(/.*\) /, ""); print $2 }' "/proc/$p/stat" 2>/dev/null) || break
+    [ -n "$ppid" ] && [ "$ppid" != "$p" ] || break
+    p=$ppid
+  done
+  for p in /proc/[0-9]*; do
+    p=${p#/proc/}
+    case $keep in *" $p "*) continue ;; esac
+    cwd=$(readlink "/proc/$p/cwd" 2>/dev/null) || continue
+    case $cwd in
+      "$real" | "$real"/*)
+        kill -KILL "$p" 2>/dev/null || true
+        pids+=("$p")
+        ;;
+    esac
+  done
+  for p in "${pids[@]}"; do
+    wait_dead "$p"
+  done
+}
+
+unmount_home() {
+  local real=$1 mount
+  while IFS= read -r mount; do
+    [ -n "$mount" ] || continue
+    umount -l "$mount" 2>/dev/null || true
+  done < <(awk -v home="$real/" 'index($2, home) == 1 { print $2 }' /proc/mounts 2>/dev/null | sort -r)
+}
+
 forwards() {
   local forward
   for forward in ${NANOEVAL_SLOT_FORWARD:-}; do
@@ -275,9 +329,11 @@ firewall() {
 table ip nanoeval
 delete table ip nanoeval
 table ip nanoeval {
+  chain compose {
+  }
   chain forward {
     type filter hook forward priority filter; policy accept;
-    iifname "nev*" meta iif == meta oif accept
+    jump compose
     iifname "nev*" oifname "nev*" drop
     iifname "nev*" oifname != "nev*" accept
     oifname "nev*" ct state established,related accept
@@ -295,6 +351,20 @@ table ip nanoeval {
 EOF
 }
 
+compose_firewall_add() {
+  local link=$1
+  nft -f - 2>/dev/null <<EOF || true
+add rule ip nanoeval compose iifname "$link" oifname "$link" accept comment "$link"
+EOF
+}
+
+compose_firewall_del() {
+  local link=$1 handle
+  while IFS= read -r handle; do
+    [ -n "$handle" ] && nft delete rule ip nanoeval compose handle "$handle" 2>/dev/null || true
+  done < <(nft -a list chain ip nanoeval compose 2>/dev/null | awk -v c="\"$link\"" '$0 ~ ("comment " c " # handle ") { print $NF }')
+}
+
 setup_ns() {
   local network=$1 tool
   namespaces
@@ -306,7 +376,7 @@ setup_ns() {
     awk '$1 == "nameserver" && $2 !~ /^127\./ && $2 != "::1"' /etc/resolv.conf >"$krun/resolv.conf"
     [ -s "$krun/resolv.conf" ] || die 'the private network of ns slots needs a nameserver that is not on the loopback of the machine'
     printf '1\n' >/proc/sys/net/ipv4/ip_forward
-    if ! nft list chain ip nanoeval forward 2>/dev/null | grep -q 'oifname != "nev\*" accept'; then firewall; fi
+    if ! nft list chain ip nanoeval forward 2>/dev/null | grep -q 'jump compose'; then firewall; fi
   else
     awk '$1 == "nameserver"' /etc/resolv.conf >"$krun/resolv.conf"
     [ -s "$krun/resolv.conf" ] || die 'the ns backend found no nameserver in /etc/resolv.conf'
@@ -629,11 +699,16 @@ boot() {
 }
 
 halt() {
-  local dir=$1
+  local dir=$1 link
   compose_down "$dir"
   stop_process "$dir" vm.pid
   stop_process "$dir" use.pid
-  if [ -s "$dir/link" ]; then ip link delete "$(cat "$dir/link")" 2>/dev/null || true; fi
+  if [ -s "$dir/link" ]; then
+    link=$(cat "$dir/link")
+    compose_firewall_del "$link"
+    ip link delete "$link" 2>/dev/null || true
+  fi
+  if [ -s "$dir/net.index" ]; then ip link delete "nv$(cat "$dir/net.index")s0" 2>/dev/null || true; fi
   if [ -s "$dir/cgroup" ]; then empty "$(cat "$dir/cgroup")"; fi
   rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/net.gw" "$dir/net.index" "$dir/net.mode" "$dir/ns.pid" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
 }
@@ -685,8 +760,8 @@ compose_boot() {
   if [ -s "$home/limits" ]; then
     cgroup=$(cat "$home/limits")/$(key "$at")
     mkdir -p "$cgroup"
-    mem=$(cat "$dir/compose/$name.memory" "$dir/memory" 2>/dev/null | head -n 1)
-    svcpus=$(cat "$dir/compose/$name.cpus" "$dir/vcpus" 2>/dev/null | head -n 1)
+    if [ -s "$dir/compose/$name.memory" ]; then mem=$(cat "$dir/compose/$name.memory"); else mem=$(cat "$dir/memory" 2>/dev/null || true); fi
+    if [ -s "$dir/compose/$name.cpus" ]; then svcpus=$(cat "$dir/compose/$name.cpus"); else svcpus=$(cat "$dir/vcpus" 2>/dev/null || true); fi
     if [ -n "$mem" ]; then
       printf '%sM\n' "$mem" >"$cgroup/memory.max"
       if [ -f "$cgroup/memory.swap.max" ]; then printf '0\n' >"$cgroup/memory.swap.max"; fi
@@ -923,6 +998,8 @@ namespace() {
   printf '%s\n' "$gw" >"$dir/net.gw"
   if [ "$(cat "$dir/net.mode" 2>/dev/null)" = bridge ]; then
     local net_service='' off=3 svc svc_ip
+    compose_firewall_del "nev$index"
+    compose_firewall_add "nev$index"
     net_service=$(cat "$dir/compose/main.network_service" 2>/dev/null || true)
     ip link add "nv${index}s0" type veth peer name eth0 netns "$child"
     ip link set "nv${index}s0" master "nev$index"
@@ -1246,7 +1323,7 @@ separate() {
       done 7<"$dir/separate/artifacts"
       halt "$dir"
       reach "$dir" verifier
-      rm -f "$dir/env" "$dir/forked" "$dir/upper.ext4"
+      rm -rf "$dir/compose" "$dir/ctl/hosts" "$dir/env" "$dir/forked" "$dir/hostname" "$dir/shm" "$dir/upper.ext4"
       boot "$dir" "$slot" "${args[1]}" "$cpus" "$memory" "${args[4]}" "$storage" "$base"
       if [ -f "$rt/trust" ]; then
         vm "$dir" exec --socket vm.sock --user 0 -- sh -c "$trusted" sh || die 'the verifier slot cannot add the CA bundle of the machine to its image'
@@ -1435,22 +1512,37 @@ cmd_prune() {
 }
 
 cmd_destroy() {
-  local cgroup dir mount
-  stop_process "$home" runner.pid
+  local attempt cgroup dir link real
+  real=$(readlink -f "$home" 2>/dev/null) || real=$home
+  stop_group "$home" runner.pid
   for dir in "$home" "$home"/slots/*/; do
-    compose_down "$dir"
-    reap "$dir"
-    stop_process "$dir" relay.pid
-    stop_process "$dir" vm.pid
-    if [ -s "$dir/link" ]; then ip link delete "$(cat "$dir/link")" 2>/dev/null || true; fi
+    [ -d "$dir" ] || continue
+    compose_down "$dir" || true
+    reap "$dir" || true
+    stop_process "$dir" relay.pid || true
+    stop_process "$dir" vm.pid || true
+    stop_process "$dir" use.pid || true
+    if [ -s "$dir/link" ]; then
+      link=$(cat "$dir/link" 2>/dev/null) || link=''
+      if [ -n "$link" ]; then
+        compose_firewall_del "$link" || true
+        ip link delete "$link" 2>/dev/null || true
+      fi
+    fi
     cgroup=$(cat "$dir/cgroup" 2>/dev/null) || cgroup=''
-    if [ -n "$cgroup" ]; then empty "$cgroup"; fi
+    if [ -n "$cgroup" ]; then empty "$cgroup" || true; fi
   done
-  pkill -f "$home/rt/nanocode hand" >/dev/null 2>&1 || true
+  pkill -KILL -f "$home/rt/nanocode hand" >/dev/null 2>&1 || true
   pkill -KILL -f "$krun/nanoeval-krun vm " >/dev/null 2>&1 || true
-  while IFS= read -r mount; do
-    umount -l "$mount"
-  done < <(awk -v home="$home/" 'index($2, home) == 1 { print $2 }' /proc/mounts | sort -r)
+  stop_home_processes "$real"
+  unmount_home "$real"
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    [ -e "$home" ] || return 0
+    rm -rf "$home" 2>/dev/null && [ ! -e "$home" ] && return 0
+    stop_home_processes "$real"
+    unmount_home "$real"
+    sleep 0.1
+  done
   rm -rf "$home"
 }
 

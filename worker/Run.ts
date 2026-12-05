@@ -5812,7 +5812,8 @@ export class Run extends DurableObject<Env> {
         const usages: Atif.Usage[] = []
         for (const [index, name] of sessions.entries()) {
           const events =
-            prefetchedEvents?.get(name) ?? (await Harness.events(this.sessions(row), name, requestId))
+            prefetchedEvents?.get(name) ??
+            (await Harness.events(this.sessions(row), name, requestId))
           usages.push(Atif.usage(events))
           if (Cascade.fixing(agent, index)) fixUsage.push(usages.at(-1)!)
           const projected = Object.entries(this.projected(row, { events, session: name }))

@@ -165,29 +165,133 @@ export async function start(options: Options): Promise<Server> {
     }
 
     if (!match[2] && request.method === 'DELETE' && machine) {
-      await there(
-        'cd ' +
-          quote(directory) +
-          ' && if [ -f slot.sh ]; then NANOEVAL_HOME=' +
-          quote(directory) +
-          ' bash slot.sh destroy; fi; rm -rf ' +
-          quote(directory),
+      const cache = options.env?.['NANOEVAL_CACHE']
+      const patterns = [
+        quote(directory + '/slot.sh'),
+        quote(directory + '/cache/runtime/') + '*' + quote('/slot.sh'),
+        ...(cache ? [quote(cache + '/runtime/') + '*' + quote('/slot.sh')] : []),
+      ]
+      const removed = await there(
+        [
+          'home=' + quote(directory),
+          'real=$(readlink -f "$home" 2>/dev/null || printf "%s" "$home")',
+          'if [ -f "$home/runner.pid" ]; then',
+          '  pid=$(cat "$home/runner.pid" 2>/dev/null || true)',
+          '  case "$pid" in ""|*[!0-9]*) pid="" ;; esac',
+          '  if [ -n "$pid" ] && [ "$(readlink "/proc/$pid/cwd" 2>/dev/null || true)" = "$real" ]; then',
+          '    kill -KILL -- -"$pid" "$pid" 2>/dev/null || true',
+          '    pkill -KILL -s "$pid" 2>/dev/null || true',
+          '  fi',
+          'fi',
+          'slot=""',
+          'for p in ' + patterns.join(' ') + '; do',
+          '  if [ -f "$p" ]; then slot="$p"; break; fi',
+          'done',
+          'if [ -n "$slot" ]; then',
+          '  NANOEVAL_HOME="$home" bash "$slot" destroy || true',
+          'fi',
+          'kill_home() {',
+          '  _kh_keep=" "',
+          '  _kh_p=$$',
+          '  while [ -n "$_kh_p" ] && [ "$_kh_p" -gt 1 ]; do',
+          '    _kh_keep="$_kh_keep$_kh_p "',
+          '    _kh_ppid=$(awk \'{ sub(/.*\\) /, ""); print $2 }\' "/proc/$_kh_p/stat" 2>/dev/null || true)',
+          '    case "$_kh_ppid" in ""|*[!0-9]*) break ;; esac',
+          '    [ "$_kh_ppid" != "$_kh_p" ] || break',
+          '    _kh_p=$_kh_ppid',
+          '  done',
+          '  for _kh_dir in /proc/[0-9]*; do',
+          '    _kh_p=${_kh_dir#/proc/}',
+          '    case "$_kh_keep" in *" $_kh_p "*) continue ;; esac',
+          '    _kh_cwd=$(readlink "/proc/$_kh_p/cwd" 2>/dev/null || true)',
+          '    case "$_kh_cwd" in "$real"|"$real"/*) kill -KILL "$_kh_p" 2>/dev/null || true ;; esac',
+          '  done',
+          '}',
+          'unmount_home() {',
+          '  awk -v home="$real/" \'index($2, home) == 1 { print $2 }\' /proc/mounts 2>/dev/null | sort -r | while IFS= read -r _uh_m; do',
+          '    [ -n "$_uh_m" ] && umount -l "$_uh_m" 2>/dev/null || true',
+          '  done',
+          '}',
+          'for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do',
+          '  [ -e "$home" ] || break',
+          '  unmount_home',
+          '  rm -rf "$home" 2>/dev/null && [ ! -e "$home" ] && break',
+          '  kill_home',
+          '  sleep 0.1',
+          'done',
+          '[ ! -e "$home" ] || rm -rf "$home"',
+        ].join('\n'),
       )
+      if (removed.exitCode !== 0) {
+        return { status: 500, value: { error: removed.stderr || 'failed to delete sandbox' } }
+      }
       return { status: 200, value: { deleted: true } }
     }
     if (!match[2] && request.method === 'DELETE') {
-      const script = Path.join(directory, 'slot.sh')
-      const scripted = await Fs.stat(script).then(
-        () => true,
-        () => false,
-      )
-      if (scripted)
-        await run('bash slot.sh destroy', {
-          cwd: directory,
+      const findSlotScript = async (): Promise<string | undefined> => {
+        const direct = Path.join(directory, 'slot.sh')
+        if (
+          await Fs.stat(direct).then(
+            (stat) => stat.isFile(),
+            () => false,
+          )
+        )
+          return direct
+        const runtimeDirs = [
+          Path.join(directory, 'cache', 'runtime'),
+          ...(options.env?.['NANOEVAL_CACHE']
+            ? [Path.join(options.env['NANOEVAL_CACHE'], 'runtime')]
+            : []),
+        ]
+        for (const base of runtimeDirs) {
+          const entries = await Fs.readdir(base).catch(() => [])
+          for (const entry of entries) {
+            const candidate = Path.join(base, entry, 'slot.sh')
+            if (
+              await Fs.stat(candidate).then(
+                (stat) => stat.isFile(),
+                () => false,
+              )
+            )
+              return candidate
+          }
+        }
+        return undefined
+      }
+      const script = await findSlotScript()
+      const stopRunnerGroup = async () => {
+        const raw = await Fs.readFile(Path.join(directory, 'runner.pid'), 'utf8').catch(() => '')
+        const pid = Number(raw.trim())
+        if (!Number.isInteger(pid) || pid <= 1) return
+        const [realDir, procCwd] = await Promise.all([
+          Fs.realpath(directory).catch(() => undefined),
+          Fs.readlink('/proc/' + pid + '/cwd').catch(() => undefined),
+        ])
+        if (realDir && procCwd && procCwd !== realDir) return
+        try {
+          process.kill(-pid, 'SIGKILL')
+        } catch {}
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch {}
+      }
+      await stopRunnerGroup()
+      if (script) {
+        await run('bash ' + quote(script) + ' destroy', {
+          cwd: '/',
           env: { ...env, NANOEVAL_HOME: directory },
           timeoutMs: options.execTimeoutMs,
         }).catch(() => undefined)
-      await Fs.rm(directory, { force: true, recursive: true })
+      }
+      for (let attempt = 0; attempt < 20; attempt++) {
+        try {
+          await Fs.rm(directory, { force: true, recursive: true })
+          break
+        } catch {
+          if (attempt === 19) await Fs.rm(directory, { force: true, recursive: true })
+          else await new Promise((resolve) => setTimeout(resolve, 100))
+        }
+      }
       return { status: 200, value: { deleted: true } }
     }
     return { status: 405, value: { error: 'method not allowed' } }

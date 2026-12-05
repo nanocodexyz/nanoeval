@@ -167,7 +167,8 @@ export function isDisconnectedHandMessage(message: string): boolean {
 function toolResultText(value: unknown): string {
   if (typeof value === 'string') return value
   if (Array.isArray(value)) return value.map((item) => toolResultText(item)).join('\n')
-  if (!value || typeof value !== 'object') return value === undefined || value === null ? '' : String(value)
+  if (!value || typeof value !== 'object')
+    return value === undefined || value === null ? '' : String(value)
   const record = value as Record<string, unknown>
   for (const key of ['error', 'message', 'output', 'text']) {
     if (typeof record[key] === 'string') return record[key]

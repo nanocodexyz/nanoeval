@@ -301,8 +301,8 @@ async function wrangler(input: { port: number; vars: Record<string, string> }) {
         ',',
     )
     .replace(
-      '"name": "nanoeval",',
-      '"name": "nanoeval",\n  "services": [{ "binding": "PYTHON", "service": "nanoeval-python" }],',
+      '"services": [{ "binding": "SELF", "service": "nanoeval" }],',
+      '"services": [\n    { "binding": "PYTHON", "service": "nanoeval-python" },\n    { "binding": "SELF", "service": "nanoeval" },\n  ],',
     )
   Fs.writeFileSync(Path.join(out, 'wrangler.jsonc'), config)
   Fs.mkdirSync(Path.join(root, 'output/python'), { recursive: true })

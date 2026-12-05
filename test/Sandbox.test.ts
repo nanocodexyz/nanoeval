@@ -801,3 +801,141 @@ test('a dir slot forks into branches that start from what its workspace held and
   )
   await provider.kill(created.handle)
 })
+
+test('deleting a sandbox with a bundled runtime runs slot.sh destroy from NANOEVAL_CACHE and removes the directory', async () => {
+  const base = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-sandboxd-bundled-'))
+  const sandboxes = Path.join(base, 'sandboxes')
+  const cache = Path.join(base, 'cache')
+  const runtimeDir = Path.join(cache, 'runtime', 'digest123')
+  const marker = Path.join(base, 'destroyed.txt')
+  Fs.mkdirSync(runtimeDir, { recursive: true })
+  Fs.writeFileSync(
+    Path.join(runtimeDir, 'slot.sh'),
+    '#!/usr/bin/env bash\nset -eu\nprintf "%s %s\\n" "$1" "$NANOEVAL_HOME" >> ' +
+      Sandbox.quote(marker) +
+      '\nrm -rf "$NANOEVAL_HOME"\n',
+    { mode: 0o755 },
+  )
+  for (const useMachine of [false, true]) {
+    Fs.rmSync(marker, { force: true })
+    const bundled = await Sandboxd.start({
+      env: { NANOEVAL_CACHE: cache },
+      execTimeoutMs: 30_000,
+      host: '127.0.0.1',
+      ...(useMachine
+        ? {
+            machine: {
+              exec: async (command, opts) => {
+                const out = spawnSync('bash', ['-c', command], {
+                  cwd: opts.cwd,
+                  env: { ...process.env, ...opts.env },
+                  input: opts.input,
+                  timeout: opts.timeoutMs,
+                })
+                return {
+                  exitCode: out.status ?? 1,
+                  stderr: out.stderr?.toString() ?? '',
+                  stdout: out.stdout?.toString() ?? '',
+                }
+              },
+            },
+          }
+        : {}),
+      port: 0,
+      root: sandboxes,
+      token,
+    })
+    try {
+      const provider = Local.create({ token, url: bundled.url })
+      const created = await provider.create({ metadata: {}, template: undefined, timeoutSec: 60 })
+      assert.ok(Fs.existsSync(created.handle.home))
+      await provider.kill(created.handle)
+      assert.ok(!Fs.existsSync(created.handle.home), 'sandbox directory was not removed')
+      assert.equal(Fs.readFileSync(marker, 'utf8').trim(), 'destroy ' + created.handle.home)
+    } finally {
+      await bundled.close()
+    }
+  }
+  Fs.rmSync(base, { force: true, recursive: true })
+})
+
+test('deleting a sandbox kills a detached runner process group and its child mutating slots before removing the directory', async () => {
+  const base = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-sandboxd-race-'))
+  const sandboxes = Path.join(base, 'sandboxes')
+  for (const useMachine of [false, true]) {
+    const raceServer = await Sandboxd.start({
+      execTimeoutMs: 30_000,
+      host: '127.0.0.1',
+      ...(useMachine
+        ? {
+            machine: {
+              exec: async (command, opts) => {
+                const out = spawnSync('bash', ['-c', command], {
+                  cwd: opts.cwd,
+                  env: { ...process.env, ...opts.env },
+                  input: opts.input,
+                  timeout: opts.timeoutMs,
+                })
+                return {
+                  exitCode: out.status ?? 1,
+                  stderr: out.stderr?.toString() ?? '',
+                  stdout: out.stdout?.toString() ?? '',
+                }
+              },
+            },
+          }
+        : {}),
+      port: 0,
+      root: sandboxes,
+      token,
+    })
+    let childPid: number | undefined
+    try {
+      const provider = Local.create({ token, url: raceServer.url })
+      const created = await provider.create({ metadata: {}, template: undefined, timeoutSec: 60 })
+      const runtimeDir = Path.join(created.handle.home, 'cache', 'runtime', 'digest-race')
+      Fs.mkdirSync(runtimeDir, { recursive: true })
+      Fs.writeFileSync(Path.join(runtimeDir, 'slot.sh'), script, { mode: 0o755 })
+      const childPidFile = Path.join(base, 'child-' + String(useMachine) + '.pid')
+      const runner = spawn(
+        'bash',
+        [
+          '-c',
+          'bash -c ' +
+            Sandbox.quote(
+              'echo $$ > "$CHILD_PID_FILE"; while :; do mkdir -p slots/active && printf x > slots/active/phase; sleep 0.01; done',
+            ) +
+            ' & wait',
+        ],
+        {
+          cwd: created.handle.home,
+          detached: true,
+          env: { ...process.env, CHILD_PID_FILE: childPidFile },
+          stdio: 'ignore',
+        },
+      )
+      assert.ok(runner.pid)
+      Fs.writeFileSync(Path.join(created.handle.home, 'runner.pid'), String(runner.pid) + '\n')
+      for (let i = 0; i < 100 && !Fs.existsSync(childPidFile); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      assert.ok(Fs.existsSync(childPidFile), 'child mutator process never started')
+      childPid = Number(Fs.readFileSync(childPidFile, 'utf8').trim())
+      assert.ok(Number.isInteger(childPid) && childPid > 1 && childPid !== runner.pid)
+      await provider.kill(created.handle)
+      assert.ok(!Fs.existsSync(created.handle.home), 'sandbox directory was not removed')
+      assert.throws(
+        () => process.kill(childPid!, 0),
+        'runner child process outlived sandbox delete',
+      )
+    } finally {
+      if (childPid) {
+        try {
+          process.kill(childPid, 'SIGKILL')
+        } catch {}
+      }
+      await raceServer.close()
+    }
+  }
+  Fs.rmSync(base, { force: true, recursive: true })
+})

@@ -393,10 +393,10 @@ test('safetyRefusal detects stop_reason=refusal and infrastructure never retries
 })
 test('disconnected hand tool errors classify as environment errors, trigger retry, and never score as failed', () => {
   for (const msg of [
-    "hand `slot` selected for this session is not connected; nothing was dispatched",
+    'hand `slot` selected for this session is not connected; nothing was dispatched',
     "hand 'slot' selected for this session is not connected; nothing was dispatched",
     "this session's hands are gone; nothing was dispatched",
-    "hand `slot` is not attached (none); nothing was dispatched",
+    'hand `slot` is not attached (none); nothing was dispatched',
     "no hand is selected to run this session's scripts (none); nothing was dispatched",
     'the hand is not connected to its brain',
   ]) {
@@ -411,7 +411,8 @@ test('disconnected hand tool errors classify as environment errors, trigger retr
         event: {
           payload: {
             call_id: 'call_1',
-            result: "hand `slot` selected for this session is not connected; nothing was dispatched",
+            result:
+              'hand `slot` selected for this session is not connected; nothing was dispatched',
             status: 'error',
             tool: 'exec',
           },

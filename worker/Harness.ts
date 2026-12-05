@@ -4,7 +4,7 @@ import * as Telemetry from '../src/Telemetry.ts'
 import * as Turn from '../src/Turn.ts'
 import * as Workspace from '../src/Workspace.ts'
 import { account, type Env } from './Env.ts'
-import { nanocode, sessionProxyPrefix, workspaces } from './Sessions.ts'
+import { nanocode, telemetryPath, workspaces } from './Sessions.ts'
 
 export class LostError extends Error {
   override name = 'Harness.LostError'
@@ -54,10 +54,17 @@ async function call(
   suffix: string,
   init: RequestInit = {},
 ): Promise<Response> {
-  return stubOf(env, name).fetch(
-    new Request('https://nanoeval.internal' + sessionProxyPrefix + session(name) + suffix, {
+  if (!env.SELF) throw new RequestError('this deployment binds no SELF service binding')
+  const headers = new Headers(init.headers)
+  headers.set('authorization', 'Bearer ' + env.ACCESS_TOKEN)
+  // Always route session turns and reads through the stateless Worker (SELF service binding)
+  // so AgentRuntime runs in horizontally-scaled Worker isolates while the Session DO
+  // remains thin and SQLite-only (zero WASM, zero model fetches in DOs).
+  const prefix = workspaced.has(env) ? '/workspaces' : ''
+  return env.SELF.fetch(
+    new Request('https://nanoeval.internal' + prefix + session(name) + suffix, {
       ...init,
-      headers: { ...init.headers, authorization: 'Bearer ' + env.ACCESS_TOKEN },
+      headers,
     }),
   )
 }
@@ -148,14 +155,24 @@ export async function events(
       events: Atif.SessionEvent[]
       has_more: boolean
       next_cursor: number
-      telemetry?: Telemetry.Row[]
     }>(
-      await call(env, name, '/events?after=' + after + '&limit=' + env.EVENT_PAGE_SIZE, {
-        headers: { [Telemetry.header]: '1' },
-      }),
+      await call(env, name, '/events?after=' + after + '&limit=' + env.EVENT_PAGE_SIZE),
       'reading events',
     )
-    all.push(...(page.telemetry ? Telemetry.merge(page.events, page.telemetry) : page.events))
+    const telemetry = await json<Telemetry.Row[]>(
+      await stubOf(env, name).fetch(
+        'https://session.internal' +
+          telemetryPath +
+          '?after=' +
+          after +
+          '&through=' +
+          page.next_cursor +
+          '&last=' +
+          (page.has_more ? '0' : '1'),
+      ),
+      'reading telemetry',
+    )
+    all.push(...(telemetry.length ? Telemetry.merge(page.events, telemetry) : page.events))
     if (!page.has_more || page.next_cursor <= after) return all
     after = page.next_cursor
   }
