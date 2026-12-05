@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import * as Payment from '../src/Payment.ts'
+import * as Result from '../src/Result.ts'
 import * as Retry from '../src/Retry.ts'
 import * as Verdict from '../src/Verdict.ts'
 
@@ -388,5 +389,85 @@ test('safetyRefusal detects stop_reason=refusal and infrastructure never retries
       statuses: [200],
     }),
     undefined,
+  )
+})
+test('disconnected hand tool errors classify as environment errors, trigger retry, and never score as failed', () => {
+  for (const msg of [
+    "hand `slot` selected for this session is not connected; nothing was dispatched",
+    "hand 'slot' selected for this session is not connected; nothing was dispatched",
+    "this session's hands are gone; nothing was dispatched",
+    "hand `slot` is not attached (none); nothing was dispatched",
+    "no hand is selected to run this session's scripts (none); nothing was dispatched",
+    'the hand is not connected to its brain',
+  ]) {
+    assert.equal(Retry.isDisconnectedHandMessage(msg), true, msg)
+  }
+  assert.equal(Retry.isDisconnectedHandMessage('all tests failed on slot 2'), false)
+
+  const disconnectedEvents = [
+    {
+      created_at: 1000,
+      event: {
+        event: {
+          payload: {
+            call_id: 'call_1',
+            result: "hand `slot` selected for this session is not connected; nothing was dispatched",
+            status: 'error',
+            tool: 'exec',
+          },
+          type: 'tool.result',
+        },
+        source: 'agent',
+      },
+      request_id: 'eval',
+      seq: 1,
+    },
+  ]
+  const classified = Retry.disconnectedHand({ at: 2000, events: disconnectedEvents })
+  assert.ok(classified)
+  assert.equal(classified.kind, 'environment')
+  assert.ok(classified.message.startsWith(Retry.disconnectedHandPrefix))
+  assert.equal(Result.outcome(null, classified), 'errored')
+  assert.equal(
+    Retry.infrastructure({ failure: classified, statuses: [200] }),
+    'the hand of the slot disconnected',
+  )
+
+  const recoveredEvents = [
+    ...disconnectedEvents,
+    {
+      created_at: 1500,
+      event: {
+        event: {
+          payload: { call_id: 'call_2', result: 'ok', status: 'ok', tool: 'exec' },
+          type: 'tool.result',
+        },
+        source: 'agent',
+      },
+      request_id: 'eval',
+      seq: 2,
+    },
+  ]
+  assert.equal(Retry.disconnectedHand({ at: 2000, events: recoveredEvents }), undefined)
+  assert.equal(
+    Retry.disconnectedHand({
+      at: 2000,
+      events: disconnectedEvents,
+      failure: { at: 1900, kind: 'budget', message: 'budget reached' },
+    }),
+    undefined,
+  )
+  const directFailure = Retry.disconnectedHand({
+    at: 2000,
+    failure: {
+      at: 1900,
+      kind: 'agent',
+      message: "hand 'slot' selected for this session is not connected; nothing was dispatched",
+    },
+  })
+  assert.equal(directFailure?.kind, 'environment')
+  assert.equal(
+    Retry.infrastructure({ failure: directFailure!, statuses: [200] }),
+    'the hand of the slot disconnected',
   )
 })

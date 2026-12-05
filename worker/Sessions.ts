@@ -5,7 +5,7 @@ import { App, Forward } from 'nanocode-ts/cloudflare'
 import manifest from '../package.json' with { type: 'json' }
 import type * as Atif from '../src/Atif.ts'
 import * as Blocklist from '../src/Blocklist.ts'
-import type * as Config from '../src/Config.ts'
+import * as Config from '../src/Config.ts'
 import * as Logins from '../src/Logins.ts'
 import * as Pins from '../src/Pins.ts'
 import * as Plans from '../src/Plans.ts'
@@ -41,7 +41,6 @@ function refuse(message: string): Response {
   )
 }
 
-const cellYieldMs = (bound as Env).CELL_YIELD_MS
 
 type Opened = App.create.Limits & Pick<Contracts.AgentConfiguration, 'cell_yield_ms' | 'hedge'>
 
@@ -256,7 +255,7 @@ const options: App.create.Options<Env> = {
   limits: async (opened, env): Promise<Opened> => {
     const session = Proxy.session(opened.authority.session_name ?? '')
     const agent = session && session.judge === undefined ? await agentOf(env, session) : undefined
-    const ms = agent?.cellYieldMs ?? (cellYieldMs ? Number(cellYieldMs) : undefined)
+    const ms = Config.cellYield(agent, env.CELL_YIELD_MS ?? (bound as Env).CELL_YIELD_MS)
     return {
       ...(ms === undefined ? {} : { cell_yield_ms: ms }),
       ...(agent?.hedgeCapPercent === undefined

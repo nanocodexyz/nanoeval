@@ -8,6 +8,7 @@ import type * as Runtime from './Runtime.ts'
 
 export type SessionFaults = {
   corruptSseProbability?: number
+  disconnectedHandMode?: (sessionName: string) => 'disconnected' | 'none' | 'recovered'
   dropSseProbability?: number
   events503Probability?: number
   forgottenProbability?: number
@@ -109,11 +110,47 @@ export function createSessionClass(options: {
       })
     }
 
-    private advanceTurn(state: SessionState, requestId: string): void {
+    private advanceTurn(state: SessionState, requestId: string, sessionName: string): void {
       const turn = state.turns[requestId]
       if (!turn) return
       if (turn.status === 'running' && clock.now() >= turn.completeAt) {
         turn.status = 'completed'
+        const handMode = faults.disconnectedHandMode?.(sessionName) ?? 'none'
+        if (handMode === 'disconnected' || handMode === 'recovered') {
+          this.pushEvent(state, {
+            event: {
+              event: {
+                payload: {
+                  call_id: 'call_disc_1',
+                  result:
+                    'hand `slot` selected for this session is not connected; nothing was dispatched',
+                  status: 'error',
+                  tool: 'exec',
+                },
+                type: 'tool.result',
+              },
+              source: 'agent',
+            },
+            requestId,
+          })
+        }
+        if (handMode === 'recovered') {
+          this.pushEvent(state, {
+            event: {
+              event: {
+                payload: {
+                  call_id: 'call_ok_2',
+                  result: 'Exit code: 0\nOutput:\nok',
+                  status: 'ok',
+                  tool: 'exec',
+                },
+                type: 'tool.result',
+              },
+              source: 'agent',
+            },
+            requestId,
+          })
+        }
         this.pushEvent(state, {
           event: {
             input_tokens: 120,
@@ -353,7 +390,7 @@ export function createSessionClass(options: {
         onTurn?.(body)
         const existing = state.turns[body.request_id]
         if (existing) {
-          this.advanceTurn(state, body.request_id)
+          this.advanceTurn(state, body.request_id, sessionName)
           return Response.json({ request_id: existing.request_id, status: existing.status })
         }
         const [minMs, maxMs] = faults.turnDurationMs ?? [40, 120]
@@ -380,7 +417,7 @@ export function createSessionClass(options: {
         if (faults.forgottenProbability && prng.bool(faults.forgottenProbability)) {
           return Response.json({ error: 'turn forgotten' }, { status: 404 })
         }
-        this.advanceTurn(state, item)
+        this.advanceTurn(state, item, sessionName)
         const turn = state.turns[item]
         if (!turn) return Response.json({ error: 'turn not found' }, { status: 404 })
         return Response.json({
@@ -404,7 +441,7 @@ export function createSessionClass(options: {
       }
 
       if (resource === 'events' && request.method === 'GET') {
-        for (const reqId of Object.keys(state.turns)) this.advanceTurn(state, reqId)
+        for (const reqId of Object.keys(state.turns)) this.advanceTurn(state, reqId, sessionName)
         const after = Number(url.searchParams.get('after') ?? '0')
         const limit = Number(url.searchParams.get('limit') ?? '64')
         const accept = request.headers.get('accept') ?? ''
@@ -456,7 +493,7 @@ export function createSessionClass(options: {
                 callback: () => {
                   try {
                     const refreshed = this.load()
-                    this.advanceTurn(refreshed, latestTurn.request_id)
+                    this.advanceTurn(refreshed, latestTurn.request_id, sessionName)
                     const fresh = refreshed.events.filter(
                       (event) => event.seq > (pending.at(-1)?.seq ?? after),
                     )

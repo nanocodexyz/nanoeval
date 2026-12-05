@@ -1300,3 +1300,14 @@ export function check(config: Config, tasks: readonly Eval.Task[]): void {
       fail(task.name + ' is graded by a model: the run must name a judge')
   }
 }
+
+export function cellYield(
+  agent: Pick<Agent, 'cellYieldMs' | 'orchestration'> | undefined,
+  envValue: string | undefined,
+): number | undefined {
+  if (agent?.cellYieldMs !== undefined) return agent.cellYieldMs
+  if (agent?.orchestration === 'direct') return undefined
+  if (!envValue) return undefined
+  const parsed = Number(envValue)
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined
+}
