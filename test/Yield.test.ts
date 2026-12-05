@@ -121,4 +121,11 @@ test('an agent names the yield time of the cells of its sessions', () => {
       }),
     /oracle has a cellYieldMs, which only claude and codex sessions take/,
   )
+  assert.equal(Config.cellYield(undefined, undefined), undefined)
+  assert.equal(Config.cellYield(undefined, '30000'), 30000)
+  assert.equal(Config.cellYield(undefined, '0'), undefined)
+  assert.equal(Config.cellYield(undefined, '-5'), undefined)
+  assert.equal(Config.cellYield(undefined, 'NaN'), undefined)
+  assert.equal(Config.cellYield({ orchestration: 'direct' }, '30000'), undefined)
+  assert.equal(Config.cellYield({ cellYieldMs: 45000, orchestration: 'direct' }, '30000'), 45000)
 })

@@ -8,6 +8,7 @@ import type * as Runtime from './Runtime.ts'
 
 export type SessionFaults = {
   corruptSseProbability?: number
+  disconnectedHandMode?: (sessionName: string) => 'disconnected' | 'none' | 'recovered'
   dropSseProbability?: number
   events503Probability?: number
   forgottenProbability?: number
@@ -270,11 +271,47 @@ export function createSelfHandler(options: {
     })
   }
 
-  const advanceTurn = (state: SessionState, requestId: string): boolean => {
+  const advanceTurn = (state: SessionState, requestId: string, sessionName: string): boolean => {
     const turn = state.turns[requestId]
     if (!turn) return false
     if (turn.status === 'running' && clock.now() >= turn.completeAt) {
       turn.status = 'completed'
+      const handMode = faults.disconnectedHandMode?.(sessionName) ?? 'none'
+      if (handMode === 'disconnected' || handMode === 'recovered') {
+        pushEvent(state, {
+          event: {
+            event: {
+              payload: {
+                call_id: 'call_disc_1',
+                result:
+                  'hand `slot` selected for this session is not connected; nothing was dispatched',
+                status: 'error',
+                tool: 'exec',
+              },
+              type: 'tool.result',
+            },
+            source: 'agent',
+          },
+          requestId,
+        })
+      }
+      if (handMode === 'recovered') {
+        pushEvent(state, {
+          event: {
+            event: {
+              payload: {
+                call_id: 'call_ok_2',
+                result: 'Exit code: 0\nOutput:\nok',
+                status: 'ok',
+                tool: 'exec',
+              },
+              type: 'tool.result',
+            },
+            source: 'agent',
+          },
+          requestId,
+        })
+      }
       pushEvent(state, {
         event: {
           input_tokens: 120,
@@ -427,7 +464,7 @@ export function createSelfHandler(options: {
       onTurn?.(body)
       const existing = state.turns[body.request_id]
       if (existing) {
-        if (advanceTurn(state, body.request_id)) await saveState(state)
+        if (advanceTurn(state, body.request_id, sessionName)) await saveState(state)
         return Response.json({ request_id: existing.request_id, status: existing.status })
       }
       const [minMs, maxMs] = faults.turnDurationMs ?? [40, 120]
@@ -454,7 +491,7 @@ export function createSelfHandler(options: {
       if (faults.forgottenProbability && prng.bool(faults.forgottenProbability)) {
         return Response.json({ error: 'turn forgotten' }, { status: 404 })
       }
-      if (advanceTurn(state, item)) await saveState(state)
+      if (advanceTurn(state, item, sessionName)) await saveState(state)
       const turn = state.turns[item]
       if (!turn) return Response.json({ error: 'turn not found' }, { status: 404 })
       return Response.json({
@@ -480,7 +517,7 @@ export function createSelfHandler(options: {
     if (resource === 'events' && request.method === 'GET') {
       let changed = false
       for (const reqId of Object.keys(state.turns)) {
-        if (advanceTurn(state, reqId)) changed = true
+        if (advanceTurn(state, reqId, sessionName)) changed = true
       }
       if (changed) await saveState(state)
       const after = Number(url.searchParams.get('after') ?? '0')
@@ -537,7 +574,8 @@ export function createSelfHandler(options: {
                       controller.close()
                       return
                     }
-                    if (advanceTurn(refreshed, latestTurn.request_id)) await saveState(refreshed)
+                    if (advanceTurn(refreshed, latestTurn.request_id, sessionName))
+                      await saveState(refreshed)
                     const fresh = refreshed.events.filter(
                       (event) => event.seq > (pending.at(-1)?.seq ?? after),
                     )

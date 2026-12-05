@@ -159,6 +159,9 @@ async function runBatch(input: WorkerInput): Promise<Aggregate> {
     await runOne('verifier-artifact-collect', seed, () =>
       Scenarios.runVerifierArtifactCollect(seed),
     )
+    await runOne('disconnected-hand-recovery', seed, () =>
+      Scenarios.runDisconnectedHandRecovery(seed),
+    )
     if (scaleSet.has(seed)) {
       await runOne('scale-200', seed, () => Scenarios.runScale200(seed))
     }

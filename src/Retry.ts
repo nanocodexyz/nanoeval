@@ -1,3 +1,4 @@
+import type * as Atif from './Atif.ts'
 import * as Fallback from './Fallback.ts'
 import type * as Proxy from './Proxy.ts'
 import type * as Result from './Result.ts'
@@ -6,6 +7,8 @@ import * as Verdict from './Verdict.ts'
 export const limited: readonly number[] = [429, 503, 529]
 
 export const limitedPrefix = 'the model provider limited the agent'
+
+export const disconnectedHandPrefix = 'the hand of the slot disconnected'
 
 export const queued = 'the turn never started'
 
@@ -146,6 +149,93 @@ export function safetyRefusal(message: string): boolean {
   return /\bstop_reason=refusal\b/i.test(message) || /provider refused the request/i.test(message)
 }
 
+const disconnectedHandPatterns: readonly RegExp[] = [
+  /\bhand\s+[`'"]?[^`'"\s]+[`'"]?\s+(?:selected for this session\s+)?is not connected\b/i,
+  /\bthis session's hands are gone\b/i,
+  /\bhand\s+[`'"]?[^`'"\s]+[`'"]?\s+is not attached\b/i,
+  /\bno hand is selected to run this session's scripts\b/i,
+  /\bthe hand is not connected to its brain\b/i,
+  /\b`?hand`?\s+must be the name of an attached hand\b/i,
+]
+
+const localOnlyTools = new Set(['list_agents', 'TodoWrite', 'update_plan'])
+
+export function isDisconnectedHandMessage(message: string): boolean {
+  return disconnectedHandPatterns.some((pattern) => pattern.test(message))
+}
+
+function toolResultText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map((item) => toolResultText(item)).join('\n')
+  if (!value || typeof value !== 'object')
+    return value === undefined || value === null ? '' : String(value)
+  const record = value as Record<string, unknown>
+  for (const key of ['error', 'message', 'output', 'text']) {
+    if (typeof record[key] === 'string') return record[key]
+  }
+  if ('content' in record) return toolResultText(record['content'])
+  return JSON.stringify(value)
+}
+
+export function disconnectedHand(input: {
+  at: number
+  events?: readonly Atif.SessionEvent[]
+  failure?: Result.Failure
+}): Result.Failure | undefined {
+  const { events, failure } = input
+  if (failure?.kind === 'budget' || failure?.kind === 'cancelled') return undefined
+  if (failure && isDisconnectedHandMessage(failure.message)) {
+    const message = failure.message.startsWith(disconnectedHandPrefix)
+      ? failure.message
+      : disconnectedHandPrefix + ': ' + failure.message
+    return { at: failure.at, kind: 'environment', message }
+  }
+  if (!events?.length) return undefined
+  let disconnectedCount = 0
+  let lastDisconnectedIndex = -1
+  let lastDisconnectedSnippet = ''
+  let lastSuccessfulToolIndex = -1
+  let toolIndex = 0
+  for (const entry of events) {
+    const envelope = entry.event
+    const inner =
+      envelope.source === 'agent' && envelope.event
+        ? envelope.event
+        : envelope.type === 'tool.result'
+          ? { payload: envelope as Record<string, unknown>, type: 'tool.result' }
+          : undefined
+    if (!inner || inner.type !== 'tool.result') continue
+    const payload = inner.payload ?? {}
+    const status = String(payload['status'] ?? '').toLowerCase()
+    const toolName = String(payload['tool'] ?? '')
+    const text = toolResultText(payload['result'])
+    const isError = status === 'error' || status === 'failed'
+    if (isDisconnectedHandMessage(text) && (isError || status === '')) {
+      disconnectedCount++
+      lastDisconnectedIndex = toolIndex
+      lastDisconnectedSnippet = text.trim().slice(0, 200)
+    } else if (!isError && !localOnlyTools.has(toolName)) {
+      lastSuccessfulToolIndex = toolIndex
+    }
+    toolIndex++
+  }
+  if (disconnectedCount === 0 || lastSuccessfulToolIndex > lastDisconnectedIndex) return undefined
+  return {
+    at: failure?.at ?? input.at,
+    kind: 'environment',
+    message:
+      disconnectedHandPrefix +
+      ': ' +
+      disconnectedCount +
+      ' tool call' +
+      (disconnectedCount === 1 ? '' : 's') +
+      ' failed with disconnected hand (' +
+      lastDisconnectedSnippet +
+      ')' +
+      (failure ? ': ' + failure.message : ''),
+  }
+}
+
 export function stalled(input: {
   failure: Result.Failure
   oomKills?: number
@@ -242,6 +332,11 @@ export function infrastructure(input: {
     return 'the model provider limited its requests'
   if (failure.kind === 'environment' && failure.message.startsWith(rejectedPrefix))
     return 'the model provider rejected the plan login'
+  if (
+    (failure.kind === 'environment' && failure.message.startsWith(disconnectedHandPrefix)) ||
+    (failure.kind === 'agent' && isDisconnectedHandMessage(failure.message))
+  )
+    return 'the hand of the slot disconnected'
   if (
     failure.kind === 'agent' &&
     (/\berror code: (502|530|1016)\b/.test(failure.message) ||
