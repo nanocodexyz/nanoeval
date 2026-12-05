@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import * as Crypto from 'node:crypto'
+import * as Fs from 'node:fs'
 import * as Module from 'node:module'
 import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import type * as Clock from './Clock.ts'
 import * as Prng from './Prng.ts'
 
@@ -23,6 +25,7 @@ export type DoStats = {
   evictions: number
   fetches: number
   id: string
+  modelFetches: number
   namespace: string
   peakMemoryBytes: number
   wasmInstantiations: number
@@ -36,23 +39,31 @@ export type SimDoId = {
 
 export type SimSqlCursor = {
   one(): Record<string, unknown>
-  raw(): unknown[][]
+  raw(): IterableIterator<unknown[]>
+  rowsRead: number
+  rowsWritten: number
+  [Symbol.iterator](): IterableIterator<Record<string, unknown>>
   toArray(): Record<string, unknown>[]
 }
 
 export type SimStorage = {
   deleteAlarm(): Promise<void>
+  deleteAll(): Promise<void>
   getAlarm(): Promise<number | null>
   setAlarm(at: Date | number): Promise<void>
   sql: {
+    readonly databaseSize?: number
     exec(query: string, ...bindings: unknown[]): SimSqlCursor
   }
   transactionSync<T>(work: () => T): T
 }
 
 export type SimDoState = {
-  getWebSockets(): unknown[]
+  acceptWebSocket?(ws: unknown, tags?: string[]): void
+  blockConcurrencyWhile?<T>(work: () => Promise<T>): Promise<T>
+  getWebSockets(tag?: string): unknown[]
   readonly id: SimDoId
+  setWebSocketAutoResponse?(pair?: unknown): void
   readonly storage: SimStorage
   waitUntil(promise: Promise<unknown>): void
 }
@@ -81,7 +92,18 @@ export type WorkerExports = {
 }
 
 export type HarnessExports = {
+  events(env: Record<string, unknown>, name: string, requestId: string): Promise<unknown[]>
   hands(env: Record<string, unknown>, name: string): Promise<readonly string[]>
+  submit(
+    env: Record<string, unknown>,
+    name: string,
+    turn: Record<string, unknown>,
+  ): Promise<{ error?: string; ok?: { message?: string }; request_id: string; status: string }>
+  turn(
+    env: Record<string, unknown>,
+    name: string,
+    requestId: string,
+  ): Promise<{ error?: string; ok?: { message?: string }; request_id: string; status: string }>
   watch(
     env: Record<string, unknown>,
     name: string,
@@ -93,6 +115,7 @@ export type HarnessExports = {
       waitMs: number
     },
   ): Promise<{ at?: number; cursor: number; type?: string }>
+  workspace(env: Record<string, unknown>): Record<string, unknown>
 }
 
 export type SessionsExports = {
@@ -111,6 +134,7 @@ const realGetRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.cr
 const realRandomUuid = globalThis.crypto.randomUUID.bind(globalThis.crypto)
 const realWasmInstantiate = WebAssembly.instantiate.bind(WebAssembly)
 const RealWasmInstance = WebAssembly.Instance
+const wasmHookStorage = new AsyncLocalStorage<{ onWasm?: () => void }>()
 
 function fillDeterministicBytes(prng: Prng.Prng, view: ArrayBufferView): void {
   const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
@@ -276,28 +300,37 @@ export function installEnvironmentHooks(): void {
   installDeterministicRngHooks()
 
   WebAssembly.instantiate = ((...args: unknown[]) => {
-    ;(
-      (globalThis as Record<string, unknown>)['__NANOEVAL_DST_ON_WASM__'] as
-        | (() => void)
-        | undefined
-    )?.()
+    wasmHookStorage.getStore()?.onWasm?.()
     return (realWasmInstantiate as (...callArgs: unknown[]) => Promise<unknown>)(...args)
   }) as typeof WebAssembly.instantiate
   WebAssembly.Instance = class DstWasmInstance extends RealWasmInstance {
     constructor(module: WebAssembly.Module, importObject?: WebAssembly.Imports) {
-      ;(
-        (globalThis as Record<string, unknown>)['__NANOEVAL_DST_ON_WASM__'] as
-          | (() => void)
-          | undefined
-      )?.()
+      wasmHookStorage.getStore()?.onWasm?.()
       super(module, importObject)
     }
   } as typeof WebAssembly.Instance
 
   const NativeRequest = globalThis.Request
+  if (!('WebSocketRequestResponsePair' in globalThis)) {
+    ;(globalThis as Record<string, unknown>).WebSocketRequestResponsePair =
+      class DstWebSocketRequestResponsePair {
+        readonly request: string
+        readonly response: string
+        constructor(request: string, response: string) {
+          this.request = request
+          this.response = response
+        }
+      }
+  }
   globalThis.Request = class DstRequest extends NativeRequest {
     constructor(input: RequestInfo | URL, init?: RequestInit) {
-      if (init && init.body !== undefined && init.body !== null && !('duplex' in init)) {
+      if (init instanceof NativeRequest) {
+        super(input, {
+          headers: init.headers,
+          method: init.method,
+          ...(init.body !== null ? { body: init.body, duplex: 'half' } : {}),
+        } as RequestInit)
+      } else if (init && init.body !== undefined && init.body !== null && !('duplex' in init)) {
         super(input, { ...init, duplex: 'half' } as RequestInit)
       } else {
         super(input, init)
@@ -318,22 +351,34 @@ export function installEnvironmentHooks(): void {
             '    this.env = env',
             '  }',
             '}',
+            'export class WorkerEntrypoint {',
+            '  constructor(ctx, env) {',
+            '    this.ctx = ctx',
+            '    this.env = env',
+            '  }',
+            '}',
             'export const env = globalThis.__NANOEVAL_DST_ENV__ ?? {}',
           ].join('\n'),
         }
       }
-      if (url === 'dst://wasm-stub') {
+      if (url.endsWith('.wasm') && url.startsWith('file:')) {
+        const wasmPath = fileURLToPath(url)
+        if (Fs.existsSync(wasmPath)) {
+          return {
+            format: 'module',
+            shortCircuit: true,
+            source: [
+              "import * as Fs from 'node:fs'",
+              'export default new WebAssembly.Module(Fs.readFileSync(' +
+                JSON.stringify(wasmPath) +
+                '))',
+            ].join('\n'),
+          }
+        }
         return {
           format: 'module',
           shortCircuit: true,
-          source: [
-            'export default {',
-            '  __dstWasmModule: true,',
-            '  onInstantiate() {',
-            '    globalThis.__NANOEVAL_DST_ON_WASM__?.()',
-            '  },',
-            '}',
-          ].join('\n'),
+          source: 'export default {}',
         }
       }
       if (url === 'dst://cloudflare-containers') {
@@ -358,9 +403,6 @@ export function installEnvironmentHooks(): void {
       }
       if (specifier === 'cloudflare:workers') {
         return { shortCircuit: true, url: 'dst://cloudflare-workers' }
-      }
-      if (specifier.endsWith('.wasm')) {
-        return { shortCircuit: true, url: 'dst://wasm-stub' }
       }
       return nextResolve(specifier, context)
     },
@@ -409,13 +451,14 @@ type PersistedDo = {
   generation: number
   id: SimDoId
   instance: SimDoInstance | undefined
+  modelFetches: number
   namespace: string
   peakMemoryBytes: number
+  txDepth: number
   wasmInstantiations: number
 }
 
 export type World = {
-  chargeWasm(namespace: string, id: string): void
   readonly clock: Clock.Clock
   createEnv(overrides?: Record<string, unknown>): Record<string, unknown>
   evict(namespace: string, id: string): boolean
@@ -443,6 +486,12 @@ export type World = {
     input: { kind: Invocation['rootKind']; target: string },
     work: () => Promise<T>,
   ): Promise<T>
+  selfService(
+    handler: (
+      request: Request,
+      ctx: { waitUntil(promise: Promise<unknown>): void },
+    ) => Promise<Response>,
+  ): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> }
   setFaults(patch: Partial<FaultConfig>): void
   totalSubrequests(): number
   readonly violations: string[]
@@ -585,9 +634,15 @@ export function createWorld(options: {
       recordViolation(error)
       throw new Error(error)
     }
-    if (record.namespace === 'RUNS' && record.wasmInstantiations > 0) {
+    if (
+      (record.namespace === 'RUNS' ||
+        record.namespace === 'SESSIONS' ||
+        record.namespace === 'WORKSPACES') &&
+      record.wasmInstantiations > 0
+    ) {
       const error =
-        'Run DO instantiated ' +
+        record.namespace +
+        ' DO instantiated ' +
         record.wasmInstantiations +
         ' WASM runtime(s) in-process: ' +
         record.id.name
@@ -606,7 +661,8 @@ export function createWorld(options: {
       msg.includes('Subrequest depth limit exceeded') ||
       msg.includes('DO isolate OOM') ||
       msg.includes('WASM runtime') ||
-      msg.includes('/session-proxy') ||
+      msg.includes('model fetch') ||
+      msg.includes('SELF') ||
       msg.includes('in-process')
     ) {
       recordViolation(where + ': ' + msg)
@@ -635,8 +691,10 @@ export function createWorld(options: {
         generation: 1,
         id: makeId(name),
         instance: undefined,
+        modelFetches: 0,
         namespace,
         peakMemoryBytes: 0,
+        txDepth: 0,
         wasmInstantiations: 0,
       }
       objects.set(key, record)
@@ -669,27 +727,55 @@ export function createWorld(options: {
         )
       }
     }
+    const normalizeCell = (value: unknown): unknown =>
+      value instanceof Uint8Array
+        ? value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)
+        : value
+    const normalizeRow = (row: Record<string, unknown>): Record<string, unknown> => {
+      const out: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(row)) out[key] = normalizeCell(value)
+      return out
+    }
     const sql = {
+      get databaseSize(): number {
+        return 0
+      },
       exec(query: string, ...bindings: unknown[]): SimSqlCursor {
         assertAlive()
         const statement = record.db.prepare(query)
+        const normalized = bindings.map((value) => {
+          if (value instanceof ArrayBuffer) return new Uint8Array(value)
+          if (ArrayBuffer.isView(value) && !(value instanceof Uint8Array)) {
+            return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+          }
+          return value
+        })
         const trimmed = query.trimStart().toUpperCase()
         if (
           trimmed.startsWith('SELECT') ||
           trimmed.startsWith('PRAGMA') ||
-          trimmed.startsWith('WITH')
+          trimmed.startsWith('WITH') ||
+          trimmed.includes(' RETURNING ')
         ) {
-          const rows = statement.all(...(bindings as never[])) as Record<string, unknown>[]
+          const rows = (statement.all(...(normalized as never[])) as Record<string, unknown>[]).map(
+            normalizeRow,
+          )
           return {
             one: () => rows[0]!,
-            raw: () => rows.map((row) => Object.values(row)),
+            raw: () => rows.map((row) => Object.values(row)).values(),
+            rowsRead: rows.length,
+            rowsWritten: trimmed.includes(' RETURNING ') ? rows.length : 0,
+            [Symbol.iterator]: () => rows.values(),
             toArray: () => rows,
           }
         }
-        statement.run(...(bindings as never[]))
+        const info = statement.run(...(normalized as never[]))
         return {
           one: () => ({}),
-          raw: () => [],
+          raw: () => ([] as unknown[][]).values(),
+          rowsRead: 0,
+          rowsWritten: Number(info.changes ?? 0),
+          [Symbol.iterator]: () => ([] as Record<string, unknown>[]).values(),
           toArray: () => [],
         }
       },
@@ -707,11 +793,20 @@ export function createWorld(options: {
           record.alarmTimerId = undefined
           const promise = runInInvocation(
             { kind: 'alarm', target: record.namespace + '/' + record.id.name },
-            async () => {
-              const live = instantiate(record, ctor, getEnv())
-              if (typeof live.alarm === 'function') await live.alarm()
-              updateMemory(record)
-            },
+            () =>
+              wasmHookStorage.run(
+                {
+                  onWasm: () => {
+                    record.wasmInstantiations++
+                    updateMemory(record)
+                  },
+                },
+                async () => {
+                  const live = instantiate(record, ctor, getEnv())
+                  if (typeof live.alarm === 'function') await live.alarm()
+                  updateMemory(record)
+                },
+              ),
           )
           const tracked = promise.catch((error) => {
             const err = error as { evicted?: boolean; retryable?: boolean } | null
@@ -734,8 +829,11 @@ export function createWorld(options: {
     }
 
     return {
+      acceptWebSocket: () => {},
+      blockConcurrencyWhile: async <T>(work: () => Promise<T>): Promise<T> => work(),
       getWebSockets: () => [],
       id: record.id,
+      setWebSocketAutoResponse: () => {},
       storage: {
         async deleteAlarm() {
           assertAlive()
@@ -744,6 +842,22 @@ export function createWorld(options: {
             record.alarmTimerId = undefined
           }
           record.alarmAt = null
+        },
+        async deleteAll() {
+          assertAlive()
+          if (record.alarmTimerId !== undefined) {
+            clock.cancel(record.alarmTimerId)
+            record.alarmTimerId = undefined
+          }
+          record.alarmAt = null
+          const tables = record.db
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .all() as { name: string }[]
+          for (const row of tables) {
+            record.db.exec('DROP TABLE IF EXISTS "' + row.name.replaceAll('"', '""') + '"')
+          }
         },
         async getAlarm() {
           assertAlive()
@@ -757,14 +871,23 @@ export function createWorld(options: {
         sql,
         transactionSync<T>(work: () => T): T {
           assertAlive()
-          record.db.exec('BEGIN')
+          const nested = record.txDepth > 0
+          const savepoint = 'dst_sp_' + record.txDepth
+          record.txDepth++
+          record.db.exec(nested ? 'SAVEPOINT ' + savepoint : 'BEGIN')
           try {
             const result = work()
-            record.db.exec('COMMIT')
+            record.db.exec(nested ? 'RELEASE SAVEPOINT ' + savepoint : 'COMMIT')
             return result
           } catch (error) {
-            record.db.exec('ROLLBACK')
+            record.db.exec(
+              nested
+                ? 'ROLLBACK TO SAVEPOINT ' + savepoint + '; RELEASE SAVEPOINT ' + savepoint
+                : 'ROLLBACK',
+            )
             throw error
+          } finally {
+            record.txDepth--
           }
         },
       },
@@ -829,21 +952,22 @@ export function createWorld(options: {
           subrequests: 0,
           waitUntil: [],
         }
-        return storage.run({ actor: to, invocation: childInvocation }, async () => {
-          const prevWasmHook = (globalThis as Record<string, unknown>)['__NANOEVAL_DST_ON_WASM__']
-          ;(globalThis as Record<string, unknown>)['__NANOEVAL_DST_ON_WASM__'] = () => {
-            record.wasmInstantiations++
-            updateMemory(record)
-          }
-          try {
-            const live = instantiate(record, ctor, currentEnv)
-            const result = await work(live)
-            updateMemory(record)
-            return result
-          } finally {
-            ;(globalThis as Record<string, unknown>)['__NANOEVAL_DST_ON_WASM__'] = prevWasmHook
-          }
-        })
+        return storage.run({ actor: to, invocation: childInvocation }, () =>
+          wasmHookStorage.run(
+            {
+              onWasm: () => {
+                record.wasmInstantiations++
+                updateMemory(record)
+              },
+            },
+            async () => {
+              const live = instantiate(record, ctor, currentEnv)
+              const result = await work(live)
+              updateMemory(record)
+              return result
+            },
+          ),
+        )
       }
 
       return new Proxy(
@@ -872,15 +996,12 @@ export function createWorld(options: {
                   const allowedWorkspace =
                     nsName === 'WORKSPACES' && pathname.startsWith('/nanoeval/workspace/')
                   const allowedDelete = pathname === '/internal/delete'
-                  if (
-                    !pathname.startsWith('/session-proxy/') &&
-                    !allowedWorkspace &&
-                    !allowedDelete
-                  ) {
+                  const allowedTelemetry = pathname === '/internal/nanoeval-telemetry'
+                  if (!allowedWorkspace && !allowedDelete && !allowedTelemetry) {
                     const violation =
                       'Run DO called ' +
                       nsName +
-                      ' without /session-proxy isolation prefix: ' +
+                      ' directly instead of via SELF Worker binding: ' +
                       pathname
                     recordViolation(violation)
                     return Promise.reject(new Error(violation))
@@ -1026,13 +1147,52 @@ export function createWorld(options: {
   ): Promise<Response> => {
     currentEnv = input.env
     const pathname = new URL(input.request.url).pathname
-    return runInInvocation({ kind: 'fetch', target: 'worker:' + pathname }, async () => {
-      const current = storage.getStore()!
-      return worker.fetch(input.request, input.env, {
-        waitUntil: (promise) => trackWaitUntil(current.invocation, promise),
-      })
-    })
+    return runInInvocation({ kind: 'fetch', target: 'worker:' + pathname }, () =>
+      wasmHookStorage.run({ onWasm: undefined }, async () => {
+        const current = storage.getStore()!
+        return worker.fetch(input.request, input.env, {
+          waitUntil: (promise) => trackWaitUntil(current.invocation, promise),
+        })
+      }),
+    )
   }
+
+  const selfService = (
+    handler: (
+      request: Request,
+      ctx: { waitUntil(promise: Promise<unknown>): void },
+    ) => Promise<Response>,
+  ): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> } => ({
+    fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+      const request =
+        input instanceof Request
+          ? input
+          : new Request(
+              String(input),
+              init && init.body !== undefined && init.body !== null
+                ? ({ ...init, duplex: 'half' } as RequestInit)
+                : init,
+            )
+      const pathname = new URL(request.url).pathname
+      const to = 'worker:' + pathname
+      const { depth, invocation } = chargeSubrequest(to)
+      const childInvocation: Invocation = {
+        depth,
+        id: invocationSeq++,
+        rootKind: invocation.rootKind,
+        rootTarget: to,
+        subrequests: 0,
+        waitUntil: [],
+      }
+      return storage.run({ actor: to, invocation: childInvocation }, () =>
+        wasmHookStorage.run({ onWasm: undefined }, () =>
+          handler(request, {
+            waitUntil: (promise) => trackWaitUntil(childInvocation, promise),
+          }),
+        ),
+      )
+    },
+  })
 
   const installFetch = (handler: (request: Request) => Promise<Response>): (() => void) => {
     const original = globalThis.fetch
@@ -1046,6 +1206,19 @@ export function createWorld(options: {
                 ? ({ ...init, duplex: 'half' } as RequestInit)
                 : init,
             )
+      const actor = storage.getStore()?.actor ?? ''
+      if (
+        actor.startsWith('RUNS/') ||
+        actor.startsWith('SESSIONS/') ||
+        actor.startsWith('WORKSPACES/')
+      ) {
+        const slash = actor.indexOf('/')
+        const record = ensureRecord(actor.slice(0, slash), actor.slice(slash + 1))
+        record.modelFetches++
+        const violation = 'DO ' + actor + ' made external model fetch directly: ' + request.url
+        recordViolation(violation)
+        throw new Error(violation)
+      }
       chargeSubrequest('http:' + new URL(request.url).origin)
       if (faults.networkDropProbability && prng.bool(faults.networkDropProbability)) {
         throw new Error('simulated network drop for ' + request.url)
@@ -1079,12 +1252,6 @@ export function createWorld(options: {
     return count
   }
 
-  const chargeWasm = (nsName: string, name: string): void => {
-    const record = ensureRecord(nsName, name)
-    record.wasmInstantiations++
-    updateMemory(record)
-  }
-
   const getDoDatabase = (nsName: string, name: string): DatabaseSync | undefined =>
     objects.get(keyOf(nsName, name))?.db
 
@@ -1103,6 +1270,7 @@ export function createWorld(options: {
         evictions: record.evictions,
         fetches: record.fetches,
         id: record.id.name,
+        modelFetches: record.modelFetches,
         namespace: record.namespace,
         peakMemoryBytes: record.peakMemoryBytes,
         wasmInstantiations: record.wasmInstantiations,
@@ -1117,7 +1285,6 @@ export function createWorld(options: {
   }
 
   return {
-    chargeWasm,
     clock,
     createEnv,
     evict,
@@ -1145,6 +1312,7 @@ export function createWorld(options: {
     r2,
     recordViolation,
     runInInvocation,
+    selfService,
     setFaults: (patch) => Object.assign(faults, patch),
     totalSubrequests: () => totalSubrequestsSeen,
     violations,

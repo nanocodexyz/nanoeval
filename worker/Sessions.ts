@@ -288,6 +288,7 @@ export const nanocode = App.create<Env>({ ...options, hands: 'always', workspace
 
 export const workspaces = App.create<Env>({
   ...options,
+  selfPathPrefix: '/workspaces',
   codeMode: {
     fetch: (authority, env) => async (input, init) => {
       const parsed = authority.session_name ? Proxy.session(authority.session_name) : undefined
@@ -327,37 +328,9 @@ const removed = { code: 1000, reason: 'session deleted' }
 
 const owner = 'owner'
 
-export const sessionProxyPrefix = '/session-proxy'
+export const telemetryPath = '/internal/nanoeval-telemetry'
 
-function localNamespace(
-  namespace: DurableObjectNamespace,
-  selfId: DurableObjectId,
-  self: unknown,
-): DurableObjectNamespace {
-  return {
-    get: (id: DurableObjectId, options?: Parameters<DurableObjectNamespace['get']>[1]) =>
-      id.equals(selfId) ? (self as DurableObjectStub) : namespace.get(id, options),
-    getByName: (name: string, options?: Parameters<DurableObjectNamespace['get']>[1]) => {
-      const id = namespace.idFromName(name)
-      return id.equals(selfId) ? (self as DurableObjectStub) : namespace.get(id, options)
-    },
-    idFromName: (name: string) => namespace.idFromName(name),
-    idFromString: (id: string) => namespace.idFromString(id),
-    jurisdiction: (jurisdiction: DurableObjectJurisdiction) => namespace.jurisdiction(jurisdiction),
-    newUniqueId: (options?: DurableObjectNamespaceNewUniqueIdOptions) =>
-      namespace.newUniqueId(options),
-  } as DurableObjectNamespace
-}
-
-type Dispatch = (
-  request: Request,
-  env: Env,
-  ctx: ExecutionContext,
-  selfId: DurableObjectId,
-  self: unknown,
-) => Promise<Response>
-
-function sessionOf(hosted: Hosted, dispatch: Dispatch) {
+function sessionOf(hosted: Hosted) {
   const destroy = inherited<Destroy>(hosted, {
     missing: 'delete a session in its object',
     name: 'destroy',
@@ -422,40 +395,19 @@ function sessionOf(hosted: Hosted, dispatch: Dispatch) {
     override async fetch(request: Request): Promise<Response> {
       if (this.detached) return Storage.json({ error: removed.reason }, 410)
       const url = new URL(request.url)
-      if (url.pathname.startsWith(sessionProxyPrefix + '/')) {
-        const target = new URL(request.url)
-        target.pathname = url.pathname.slice(sessionProxyPrefix.length)
-        const response = await dispatch(
-          new Request(target, request),
-          this.env,
-          this.ctx as unknown as ExecutionContext,
-          this.ctx.id,
-          this,
-        )
-        if (!request.headers.has(Telemetry.header) || !response.ok) return response
-        const page = await response.json<{ has_more: boolean; next_cursor: number }>()
-        return Storage.json({
-          ...page,
-          telemetry: Telemetry.read(this.sql, {
-            after: Number(target.searchParams.get('after') ?? '0'),
-            last: !page.has_more,
-            through: page.next_cursor,
+      if (url.pathname === telemetryPath && request.method === 'GET') {
+        return Storage.json(
+          Telemetry.read(this.sql, {
+            after: Number(url.searchParams.get('after') ?? '0'),
+            last: url.searchParams.get('last') === '1',
+            through: Number(url.searchParams.get('through') ?? '0'),
           }),
-        })
+        )
       }
       const response = await super.fetch(request)
       if (response.body && response.headers.get('content-type') === 'text/event-stream')
         return this.streamed(response)
-      if (!request.headers.has(Telemetry.header) || !response.ok) return response
-      const page = await response.json<{ has_more: boolean; next_cursor: number }>()
-      return Storage.json({
-        ...page,
-        telemetry: Telemetry.read(this.sql, {
-          after: Number(url.searchParams.get('after') ?? '0'),
-          last: !page.has_more,
-          through: page.next_cursor,
-        }),
-      })
+      return response
     }
 
     private streamed(response: Response): Response {
@@ -495,20 +447,9 @@ function sessionOf(hosted: Hosted, dispatch: Dispatch) {
   }
 }
 
-export const AgentSession = sessionOf(nanocode.AgentSession, (request, env, ctx, selfId, self) => {
-  const target: Env = { ...env, SESSIONS: localNamespace(env.SESSIONS, selfId, self) }
-  delete target.SESSION_POOL
-  return nanocode.fetch(request, target, ctx)
-})
+export const AgentSession = sessionOf(nanocode.AgentSession)
 
-export class WorkspaceSession extends sessionOf(
-  workspaces.AgentSession,
-  (request, env, ctx, selfId, self) => {
-    const target: Env = { ...env, SESSIONS: localNamespace(env.WORKSPACES!, selfId, self) }
-    delete target.SESSION_POOL
-    return workspaces.fetch(request, target, ctx)
-  },
-) {
+export class WorkspaceSession extends sessionOf(workspaces.AgentSession) {
   override async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname !== Workspace.execPath) return super.fetch(request)
     const exec = (await request.json()) as Workspace.Exec

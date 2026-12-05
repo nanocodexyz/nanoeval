@@ -153,6 +153,7 @@ async function runBatch(input: WorkerInput): Promise<Aggregate> {
     await runOne('runner-chaos', seed, () => Scenarios.runRunnerChaos(seed))
     await runOne('relay-chaos', seed, () => Scenarios.runRelayChaos(seed))
     await runOne('planvault-auth', seed, () => Scenarios.runPlanVaultAuth(seed))
+    await runOne('worker-do-isolation', seed, () => Scenarios.runWorkerDoIsolation(seed))
     if (scaleSet.has(seed)) {
       await runOne('scale-200', seed, () => Scenarios.runScale200(seed))
     }

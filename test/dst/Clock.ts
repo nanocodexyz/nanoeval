@@ -180,19 +180,44 @@ export function create(startMs = 1_700_000_000_000): Clock {
 
   const install = (): (() => void) => {
     Date.now = () => current
+    const handle = (id: number) => ({
+      hasRef: () => false,
+      id,
+      ref() {
+        return this
+      },
+      refresh() {
+        return this
+      },
+      [Symbol.toPrimitive]: () => id,
+      unref() {
+        return this
+      },
+    })
+    const timerId = (value: unknown): number | undefined => {
+      if (typeof value === 'number') return value
+      if (typeof value === 'object' && value !== null && 'id' in value) {
+        const id = (value as { id?: unknown }).id
+        if (typeof id === 'number') return id
+      }
+      return undefined
+    }
     globalThis.setTimeout = ((
       fn: (...args: unknown[]) => void,
       delay?: number,
       ...args: unknown[]
     ) => {
       const ms = typeof delay === 'number' && Number.isFinite(delay) && delay > 0 ? delay : 0
-      return schedule(current + ms, {
-        callback: () => fn(...args),
-        kind: 'timer',
-      }) as unknown as ReturnType<typeof setTimeout>
+      return handle(
+        schedule(current + ms, {
+          callback: () => fn(...args),
+          kind: 'timer',
+        }),
+      ) as unknown as ReturnType<typeof setTimeout>
     }) as typeof setTimeout
     globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
-      if (typeof id === 'number') cancel(id)
+      const resolved = timerId(id)
+      if (resolved !== undefined) cancel(resolved)
     }) as typeof clearTimeout
     globalThis.setInterval = ((
       fn: (...args: unknown[]) => void,
@@ -200,14 +225,17 @@ export function create(startMs = 1_700_000_000_000): Clock {
       ...args: unknown[]
     ) => {
       const ms = typeof delay === 'number' && Number.isFinite(delay) && delay > 0 ? delay : 1
-      return schedule(current + ms, {
-        callback: () => fn(...args),
-        intervalMs: ms,
-        kind: 'timer',
-      }) as unknown as ReturnType<typeof setInterval>
+      return handle(
+        schedule(current + ms, {
+          callback: () => fn(...args),
+          intervalMs: ms,
+          kind: 'timer',
+        }),
+      ) as unknown as ReturnType<typeof setInterval>
     }) as typeof setInterval
     globalThis.clearInterval = ((id?: ReturnType<typeof setInterval>) => {
-      if (typeof id === 'number') cancel(id)
+      const resolved = timerId(id)
+      if (resolved !== undefined) cancel(resolved)
     }) as typeof clearInterval
 
     return () => {
