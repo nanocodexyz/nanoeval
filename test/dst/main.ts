@@ -153,6 +153,11 @@ async function runBatch(input: WorkerInput): Promise<Aggregate> {
     await runOne('runner-chaos', seed, () => Scenarios.runRunnerChaos(seed))
     await runOne('relay-chaos', seed, () => Scenarios.runRelayChaos(seed))
     await runOne('planvault-auth', seed, () => Scenarios.runPlanVaultAuth(seed))
+    await runOne('compose-mcp-scheduling', seed, () => Scenarios.runComposeMcpScheduling(seed))
+    await runOne('launch-config-parity', seed, () => Scenarios.runLaunchConfigParity(seed))
+    await runOne('verifier-artifact-collect', seed, () =>
+      Scenarios.runVerifierArtifactCollect(seed),
+    )
     if (scaleSet.has(seed)) {
       await runOne('scale-200', seed, () => Scenarios.runScale200(seed))
     }

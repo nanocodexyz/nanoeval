@@ -24,16 +24,21 @@ export type Main = {
   capabilities: readonly Capability[]
   check?: Check
   needs: Record<string, Condition>
+  networkService?: string
+  shmMb?: number
 }
 
 export type Service<Image> = {
   check?: Check
   command?: readonly string[]
+  cpus?: number
   entrypoint?: readonly string[]
   env: Record<string, string>
   image: Image
+  memoryMb?: number
   name: string
   needs: Record<string, Condition>
+  shmMb?: number
   user?: string
   workdir?: string
 }
@@ -51,20 +56,40 @@ const conditions: Record<string, Condition> = {
   service_started: 'started',
 }
 const defaults = { intervalSec: 30, retries: 3, startSec: 0, timeoutSec: 30 }
-const ignored = ['cpus', 'expose', 'shm_size']
-const mainKeys = ['cap_add', 'depends_on', 'environment', 'healthcheck', 'image', 'network_mode']
+const ignored = ['expose']
+const mainKeys = [
+  'cap_add',
+  'depends_on',
+  'environment',
+  'healthcheck',
+  'image',
+  'network_mode',
+  'shm_size',
+]
 const namePattern = /^[a-z0-9][a-z0-9_.-]*$/
 const serviceKeys = [
   'command',
+  'cpus',
   'depends_on',
   'entrypoint',
   'environment',
   'healthcheck',
   'image',
+  'mem_limit',
+  'shm_size',
   'user',
   'working_dir',
   ...ignored,
 ]
+const sizeUnits: Record<string, number> = {
+  b: 1,
+  g: 1024 * 1024 * 1024,
+  gb: 1024 * 1024 * 1024,
+  k: 1024,
+  kb: 1024,
+  m: 1024 * 1024,
+  mb: 1024 * 1024,
+}
 const units: Record<string, number> = { h: 3600, m: 60, ms: 0.001, ns: 1e-9, s: 1, us: 1e-6 }
 
 export function load(source: string, file: string): Loaded {
@@ -93,6 +118,8 @@ export function load(source: string, file: string): Loaded {
     !(typeof mode === 'string' && mode.startsWith('service:') && known.has(mode.slice(8)))
   )
     throw new UnsupportedError(at('main') + ': network_mode is service:NAME of another service')
+  const networkService = typeof mode === 'string' ? mode.slice(8) : undefined
+  const mainShmMb = sizeMb(main['shm_size'], at('main') + ': shm_size')
   const added = list(main['cap_add'], at('main') + ': cap_add').map((entry) => {
     if (!capabilities.includes(entry as Capability))
       throw new UnsupportedError(
@@ -109,7 +136,10 @@ export function load(source: string, file: string): Loaded {
       keys(service, serviceKeys, at(name))
       const check = health(service['healthcheck'], at(name))
       const command = argv(service['command'], at(name) + ': command')
+      const cpus = positiveNumber(service['cpus'], at(name) + ': cpus')
       const entrypoint = argv(service['entrypoint'], at(name) + ': entrypoint')
+      const memoryMb = sizeMb(service['mem_limit'], at(name) + ': mem_limit')
+      const shmMb = sizeMb(service['shm_size'], at(name) + ': shm_size')
       const user =
         service['user'] === undefined ? undefined : text(service['user'], at(name) + ': user')
       const workdir =
@@ -119,11 +149,14 @@ export function load(source: string, file: string): Loaded {
       return {
         ...(check ? { check } : {}),
         ...(command ? { command } : {}),
+        ...(cpus === undefined ? {} : { cpus }),
         ...(entrypoint ? { entrypoint } : {}),
         env: environment(service['environment'], at(name)),
         image: pinned(service['image'], at(name)),
+        ...(memoryMb === undefined ? {} : { memoryMb }),
         name,
         needs: needs(service['depends_on'], at(name), known),
+        ...(shmMb === undefined ? {} : { shmMb }),
         ...(user === undefined ? {} : { user }),
         ...(workdir === undefined ? {} : { workdir }),
       }
@@ -136,6 +169,8 @@ export function load(source: string, file: string): Loaded {
       capabilities: added,
       ...(check ? { check } : {}),
       needs: needs(main['depends_on'], at('main'), known),
+      ...(networkService === undefined ? {} : { networkService }),
+      ...(mainShmMb === undefined ? {} : { shmMb: mainShmMb }),
     },
     services,
   }
@@ -184,6 +219,28 @@ export function duration(value: unknown, key: string): number {
   for (const [, amount, , unit] of value.matchAll(/(\d+(\.\d+)?)(h|ms|m|s|us|ns)/g))
     seconds += Number(amount) * units[unit!]!
   return seconds
+}
+
+export function sizeMb(value: unknown, key: string): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0)
+    return Math.max(1, Math.ceil(value / (1024 * 1024)))
+  if (typeof value !== 'string') throw new InvalidError(key + ' is a size such as 512m or 1gb')
+  const match = /^(\d+(?:\.\d+)?)\s*(gb|mb|kb|g|m|k|b)?$/i.exec(value.trim())
+  if (!match) throw new InvalidError(key + ' is a size such as 512m or 1gb')
+  const amount = Number(match[1])
+  if (!Number.isFinite(amount) || amount <= 0)
+    throw new InvalidError(key + ' must be a positive size')
+  const scale = sizeUnits[(match[2] ?? 'b').toLowerCase()]!
+  return Math.max(1, Math.ceil((amount * scale) / (1024 * 1024)))
+}
+
+function positiveNumber(value: unknown, key: string): number | undefined {
+  if (value === undefined) return undefined
+  const parsed = typeof value === 'string' ? Number(value) : value
+  if (typeof parsed !== 'number' || !Number.isFinite(parsed) || parsed <= 0)
+    throw new InvalidError(key + ' must be a positive number')
+  return parsed
 }
 
 function health(value: unknown, at: string): Check | undefined {

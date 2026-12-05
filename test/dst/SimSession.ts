@@ -51,10 +51,11 @@ export type SessionState = {
 export function createSessionClass(options: {
   faults: SessionFaults
   namespace: 'SESSIONS' | 'WORKSPACES'
+  onTurn?: (body: Record<string, unknown>) => void
   stats?: { directCalls: number; proxyCalls: number }
   world: Runtime.World
 }): Runtime.SimDoClass {
-  const { faults, namespace, stats, world } = options
+  const { faults, namespace, onTurn, stats, world } = options
   const { clock, prng } = world
 
   return class SimSession {
@@ -345,10 +346,11 @@ export function createSessionClass(options: {
       }
 
       if (resource === 'turns' && !item && request.method === 'POST') {
-        const body = (await request.json()) as {
+        const body = (await request.json()) as Record<string, unknown> & {
           model?: string
           request_id: string
         }
+        onTurn?.(body)
         const existing = state.turns[body.request_id]
         if (existing) {
           this.advanceTurn(state, body.request_id)

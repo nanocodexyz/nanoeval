@@ -238,6 +238,22 @@ function resources(value: Partial<Resources>, name: string): Resources {
 
 const mcpTransports = new Set(['http', 'sse', 'streamable-http'])
 
+function httpHeaders(value: unknown, name: string): Record<string, string> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    throw new InvalidError(name + ' must be an object')
+  const result: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (
+      !/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(key) ||
+      typeof entry !== 'string' ||
+      /[\r\n]/.test(entry)
+    )
+      throw new InvalidError(name + '.' + key + ' is not a single-line HTTP header')
+    result[key] = entry
+  }
+  return result
+}
+
 function mcpServers(value: unknown, name: string): TaskSpec.McpServer[] {
   if (!Array.isArray(value)) throw new InvalidError(name + ' must be a list')
   return value.map((entry, index) => {
@@ -254,7 +270,7 @@ function mcpServers(value: unknown, name: string): TaskSpec.McpServer[] {
     )
       throw new InvalidError(name + '[' + index + '] is not a valid MCP server')
     const headers =
-      server.headers === undefined ? undefined : variables(server.headers, name + '.headers')
+      server.headers === undefined ? undefined : httpHeaders(server.headers, name + '.headers')
     return {
       ...(headers && Object.keys(headers).length ? { headers } : {}),
       name: server.name,
@@ -340,6 +356,28 @@ function compose(task: Task): Compose.Compose<Disk> {
   }
   const optional = (words: unknown, key: string) =>
     words === undefined ? undefined : strings(words, key)
+  const optionalPositive = (value: unknown, key: string) =>
+    value === undefined ? undefined : positive(value, key)
+  const optionalWholeMb = (value: unknown, key: string) => {
+    if (value === undefined) return undefined
+    if (!Number.isSafeInteger(value) || (value as number) <= 0)
+      throw new InvalidError(key + ' must be a positive whole MB')
+    return value as number
+  }
+  const networkService =
+    value.main.networkService === undefined
+      ? undefined
+      : (() => {
+          if (
+            typeof value.main.networkService !== 'string' ||
+            !value.services.some((service) => service?.name === value.main.networkService)
+          )
+            throw new InvalidError(
+              task.id + ' has a compose.main.networkService that names no service',
+            )
+          return value.main.networkService
+        })()
+  const mainShmMb = optionalWholeMb(value.main.shmMb, 'compose.main.shmMb')
   const checked: Compose.Compose<Disk> = {
     main: {
       capabilities: strings(value.main.capabilities, 'compose.main.capabilities').map(
@@ -351,6 +389,8 @@ function compose(task: Task): Compose.Compose<Disk> {
       ),
       ...check(value.main.check, 'compose.main.check'),
       needs: needs(value.main.needs, 'compose.main.needs'),
+      ...(networkService === undefined ? {} : { networkService }),
+      ...(mainShmMb === undefined ? {} : { shmMb: mainShmMb }),
     },
     services: value.services.map((service) => {
       if (
@@ -363,7 +403,10 @@ function compose(task: Task): Compose.Compose<Disk> {
       const image = environment(service.image)
       if (image.kind !== 'disk') throw new InvalidError(task.id + ' has a service without a disk')
       const command = optional(service.command, at + '.command')
+      const cpus = optionalPositive(service.cpus, at + '.cpus')
       const entrypoint = optional(service.entrypoint, at + '.entrypoint')
+      const memoryMb = optionalWholeMb(service.memoryMb, at + '.memoryMb')
+      const shmMb = optionalWholeMb(service.shmMb, at + '.shmMb')
       if (
         (service.user !== undefined && typeof service.user !== 'string') ||
         (service.workdir !== undefined && typeof service.workdir !== 'string')
@@ -374,11 +417,14 @@ function compose(task: Task): Compose.Compose<Disk> {
       return {
         ...check(service.check, at + '.check'),
         ...(command ? { command } : {}),
+        ...(cpus === undefined ? {} : { cpus }),
         ...(entrypoint ? { entrypoint } : {}),
         env: variables(service.env ?? {}, at + '.env'),
         image,
+        ...(memoryMb === undefined ? {} : { memoryMb }),
         name: service.name,
         needs: needs(service.needs, at + '.needs'),
+        ...(shmMb === undefined ? {} : { shmMb }),
         ...(service.user === undefined ? {} : { user: service.user }),
         ...(service.workdir === undefined ? {} : { workdir: service.workdir }),
       }
@@ -628,13 +674,21 @@ export function peak(task: Task): {
   memoryMb: number
 } {
   const verifier = verifierResources(task)
+  const sidecarCpus = (task.compose?.services ?? []).reduce(
+    (total, service) => total + (service.cpus ?? 0),
+    0,
+  )
+  const sidecarMemoryMb = (task.compose?.services ?? []).reduce(
+    (total, service) => total + (service.memoryMb ?? 0),
+    0,
+  )
   const gpus = Math.max(task.resources.gpus ?? 0, verifier.gpus ?? 0)
   const gpuTypes = [...new Set([...(task.resources.gpuTypes ?? []), ...(verifier.gpuTypes ?? [])])]
   return {
-    cpus: Math.max(task.resources.cpus, verifier.cpus),
+    cpus: Math.max(task.resources.cpus + sidecarCpus, verifier.cpus),
     ...(gpus > 0 ? { gpus } : {}),
     ...(gpus > 0 && gpuTypes.length ? { gpuTypes } : {}),
-    memoryMb: Math.max(task.resources.memoryMb, verifier.memoryMb),
+    memoryMb: Math.max(task.resources.memoryMb + sidecarMemoryMb, verifier.memoryMb),
   }
 }
 

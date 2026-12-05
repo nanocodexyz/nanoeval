@@ -18,7 +18,7 @@ capabilities=-all,+audit_write,+chown,+dac_override,+fowner,+fsetid,+kill,+net_b
 masked='acpi kcore keys latency_stats sched_debug scsi timer_list timer_stats'
 guarded='bus fs irq sys sysrq-trigger'
 subnet=10.213
-links=16384
+links=4096
 oserr=71
 vmm_mib=256
 side=''
@@ -277,7 +277,10 @@ delete table ip nanoeval
 table ip nanoeval {
   chain forward {
     type filter hook forward priority filter; policy accept;
+    iifname "nev*" meta iif == meta oif accept
     iifname "nev*" oifname "nev*" drop
+    iifname "nev*" oifname != "nev*" accept
+    oifname "nev*" ct state established,related accept
   }
   chain input {
     type filter hook input priority filter; policy accept;
@@ -303,7 +306,7 @@ setup_ns() {
     awk '$1 == "nameserver" && $2 !~ /^127\./ && $2 != "::1"' /etc/resolv.conf >"$krun/resolv.conf"
     [ -s "$krun/resolv.conf" ] || die 'the private network of ns slots needs a nameserver that is not on the loopback of the machine'
     printf '1\n' >/proc/sys/net/ipv4/ip_forward
-    if ! nft list chain ip nanoeval input 2>/dev/null | grep -q 'ct state invalid drop'; then firewall; fi
+    if ! nft list chain ip nanoeval forward 2>/dev/null | grep -q 'oifname != "nev\*" accept'; then firewall; fi
   else
     awk '$1 == "nameserver"' /etc/resolv.conf >"$krun/resolv.conf"
     [ -s "$krun/resolv.conf" ] || die 'the ns backend found no nameserver in /etc/resolv.conf'
@@ -534,7 +537,7 @@ cmd__fork() {
     [ -f "$archive" ] || continue
     cp "$archive" "$to/"
   done
-  for name in env offline solution.env verifier.cache verifier.env; do
+  for name in env mcp.json offline solution.env verifier.cache verifier.env; do
     if [ -f "$dir/$name" ]; then cp "$dir/$name" "$to/$name"; fi
   done
   if [ -d "$dir/separate" ]; then cp -R "$dir/separate" "$to/separate"; fi
@@ -598,6 +601,8 @@ boot() {
     ln -sfn ctl "$dir/net"
     ln -sfn ctl/io "$dir/io"
     ln -sfn ctl/vm.sock "$dir/vm.sock"
+    if [ -f "$dir/compose/main.shm" ]; then cp "$dir/compose/main.shm" "$dir/shm"; fi
+    if [ -d "$dir/compose" ]; then printf 'main\n' >"$dir/hostname"; else printf 'localhost\n' >"$dir/hostname"; fi
     if [ -f "$dir/compose/hosts" ]; then cp "$dir/compose/hosts" "$dir/ctl/hosts"; fi
     if [ "$network" = private ] && [ ! -f "$dir/relay.pid" ]; then relay "$dir" 8>&-; fi
     namespace "$dir" "$slot" "$base" "$network" "$vcpus" "$memory" 8>&-
@@ -628,8 +633,9 @@ halt() {
   compose_down "$dir"
   stop_process "$dir" vm.pid
   stop_process "$dir" use.pid
+  if [ -s "$dir/link" ]; then ip link delete "$(cat "$dir/link")" 2>/dev/null || true; fi
   if [ -s "$dir/cgroup" ]; then empty "$(cat "$dir/cgroup")"; fi
-  rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/ns.pid" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
+  rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/net.gw" "$dir/net.index" "$dir/net.mode" "$dir/ns.pid" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
 }
 
 compose_down() {
@@ -640,6 +646,8 @@ compose_down() {
     [ -d "$service" ] || continue
     stop_process "$service" vm.pid
     stop_process "$service" use.pid
+    if [ -s "$service/link" ]; then ip link delete "$(cat "$service/link")" 2>/dev/null || true; fi
+    if [ -s "$service/cgroup" ]; then empty "$(cat "$service/cgroup")"; fi
   done
   rm -rf "$dir/services" "$dir"/compose/*.healthy "$dir"/compose/*.status
 }
@@ -650,7 +658,7 @@ compose_at() {
 
 compose_boot() {
   local dir=$1 slot=$2 name=$3 storage=$4
-  local at=$dir/services/$name base cgroup='' options=(--mount --pid --ipc --uts --fork --kill-child)
+  local at=$dir/services/$name base cgroup='' child isolated=0 mem='' net_service='' options=(--mount --pid --ipc --uts --fork --kill-child) parent svcpus=''
   base=$(cat "$dir/compose/$name.disk")
   side=task
   [ -f "$base.ext4" ] || die "the disk of the service $name is not in the cache"
@@ -660,6 +668,8 @@ compose_boot() {
   ln -sfn ctl/io "$at/io"
   ln -sfn ctl/vm.sock "$at/vm.sock"
   cp "$dir/compose/hosts" "$at/ctl/hosts"
+  printf '%s\n' "$name" >"$at/hostname"
+  if [ -f "$dir/compose/$name.shm" ]; then cp "$dir/compose/$name.shm" "$at/shm"; fi
   cp "$dir/cpus.env" "$at/cpus.env"
   cp "$dir/compose/$name.env" "$at/image.env"
   cp "$dir/compose/$name.user" "$at/user"
@@ -672,16 +682,58 @@ compose_boot() {
       mount -o loop,ro,noload "$base.ext4" "$base.mnt"
     fi
   ) 9>"$disks/mounts.lock"
-  if [ -s "$dir/cgroup" ]; then
-    cgroup=$(cat "$dir/cgroup")
+  if [ -s "$home/limits" ]; then
+    cgroup=$(cat "$home/limits")/$(key "$at")
+    mkdir -p "$cgroup"
+    mem=$(cat "$dir/compose/$name.memory" "$dir/memory" 2>/dev/null | head -n 1)
+    svcpus=$(cat "$dir/compose/$name.cpus" "$dir/vcpus" 2>/dev/null | head -n 1)
+    if [ -n "$mem" ]; then
+      printf '%sM\n' "$mem" >"$cgroup/memory.max"
+      if [ -f "$cgroup/memory.swap.max" ]; then printf '0\n' >"$cgroup/memory.swap.max"; fi
+    fi
+    if [ -n "$svcpus" ]; then
+      local quota
+      quota=$(awk -v cpus="$svcpus" 'BEGIN { q = int(cpus * 100000); print (q < 10000 ? 10000 : q) }')
+      printf '%s 100000\n' "$quota" >"$cgroup/cpu.max"
+    fi
+    printf '%s\n' "$cgroup" >"$at/cgroup"
     options+=(--cgroup)
+  fi
+  net_service=$(cat "$dir/compose/main.network_service" 2>/dev/null || true)
+  if [ "$(cat "$dir/net.mode" 2>/dev/null)" = bridge ] && [ -s "$dir/compose/$name.ip" ] && [ "$name" != "$net_service" ]; then
+    isolated=1
+    options+=(--net)
   fi
   (
     if [ -n "$cgroup" ]; then printf '%s\n' "$BASHPID" >"$cgroup/cgroup.procs"; fi
     printf '1000\n' >/proc/self/oom_score_adj
-    cd "$at" && exec nsenter --target "$(cat "$dir/ns.pid")" --net -- unshare "${options[@]}" bash "$self" _ns "$slot/services/$name" "$base.mnt" joined
+    if [ "$isolated" = 1 ]; then
+      cd "$at" && exec unshare "${options[@]}" bash "$self" _ns "$slot/services/$name" "$base.mnt" peer
+    else
+      cd "$at" && exec nsenter --target "$(cat "$dir/ns.pid")" --net -- unshare "${options[@]}" bash "$self" _ns "$slot/services/$name" "$base.mnt" joined
+    fi
   ) >"$at/vm.log" 2>&1 </dev/null 8>&- &
-  printf '%s\n' "$!" >"$at/vm.pid"
+  parent=$!
+  printf '%s\n' "$parent" >"$at/vm.pid"
+  if [ "$isolated" = 1 ]; then
+    side=task
+    until child=$(pgrep -P "$parent") && [ -n "$child" ]; do
+      kill -0 "$parent" 2>/dev/null || die "the service $name ended before its namespaces existed: $(cat "$at/vm.log")"
+      sleep 0.01
+    done
+    side=machine
+    local br_idx ip gw peer_link
+    br_idx=$(cat "$dir/net.index")
+    gw=$(cat "$dir/net.gw")
+    ip=$(cat "$dir/compose/$name.ip")
+    peer_link="nv${br_idx}s$(cat "$dir/compose/$name.offset")"
+    ip link add "$peer_link" type veth peer name eth0 netns "$child"
+    ip link set "$peer_link" master "nev$br_idx"
+    ip link set "$peer_link" up
+    printf '%s\n' "$peer_link" >"$at/link"
+    printf '%s %s\n' "$ip/28" "$gw" >"$at/address.tmp"
+    mv "$at/address.tmp" "$at/address"
+  fi
   (cd "$at" && exec flock -s "$base.use" tail --pid="$(cat "$at/vm.pid")" -f /dev/null -s 0.01) >/dev/null 2>&1 </dev/null 8>&- &
   printf '%s\n' "$!" >"$at/use.pid"
   side=task
@@ -812,6 +864,8 @@ cmd__up() {
 namespace() {
   local dir=$1 slot=$2 base=$3 network=$4 vcpus=$5 memory=$6
   local cgroup='' child index='' options=(--mount --pid --ipc --uts --fork --kill-child) parent third fourth forwards=()
+  printf '%s\n' "$vcpus" >"$dir/vcpus"
+  printf '%s\n' "$memory" >"$dir/memory"
   (
     flock 9
     if ! mountpoint -q "$base.mnt"; then
@@ -848,17 +902,54 @@ namespace() {
   side=machine
   for ((index = 0; index < links; index++)); do
     [ ! -e "/sys/class/net/nev$index" ] || continue
-    if ip link add "nev$index" type veth peer name eth0 netns "$child" 2>"$dir/link.log"; then break; fi
+    if [ -d "$dir/compose" ] && ip link add "nev$index" type bridge 2>"$dir/link.log"; then
+      printf 'bridge\n' >"$dir/net.mode"
+      break
+    fi
+    if ip link add "nev$index" type veth peer name eth0 netns "$child" 2>"$dir/link.log"; then
+      rm -f "$dir/net.mode"
+      break
+    fi
     [ -e "/sys/class/net/nev$index" ] || die "the slot got no network link: $(cat "$dir/link.log")"
   done
   [ "$index" -lt "$links" ] || die "every one of the $links network links of ns slots is taken"
   printf '%s\n' "$child" >"$dir/ns.pid"
-  third=$((index * 4 / 256))
-  fourth=$((index * 4 % 256))
-  ip address add "$subnet.$third.$((fourth + 1))/30" dev "nev$index"
+  third=$((index * 16 / 256))
+  fourth=$((index * 16 % 256))
+  local gw="$subnet.$third.$((fourth + 1))" main_ip="$subnet.$third.$((fourth + 2))"
+  ip address add "$gw/28" dev "nev$index"
   printf 'nev%s\n' "$index" >"$dir/link"
+  printf '%s\n' "$index" >"$dir/net.index"
+  printf '%s\n' "$gw" >"$dir/net.gw"
+  if [ "$(cat "$dir/net.mode" 2>/dev/null)" = bridge ]; then
+    local net_service='' off=3 svc svc_ip
+    net_service=$(cat "$dir/compose/main.network_service" 2>/dev/null || true)
+    ip link add "nv${index}s0" type veth peer name eth0 netns "$child"
+    ip link set "nv${index}s0" master "nev$index"
+    ip link set "nv${index}s0" up
+    {
+      printf '127.0.0.1\tlocalhost\n'
+      printf '%s\tmain\n' "$main_ip"
+      while IFS= read -r svc; do
+        [ -n "$svc" ] && [ "$svc" != main ] || continue
+        if [ "$svc" = "$net_service" ]; then
+          svc_ip=$main_ip
+        elif [ "$off" -lt 15 ]; then
+          svc_ip="$subnet.$third.$((fourth + off))"
+          printf '%s\n' "$svc_ip" >"$dir/compose/$svc.ip"
+          printf '%s\n' "$off" >"$dir/compose/$svc.offset"
+          off=$((off + 1))
+        else
+          svc_ip=$main_ip
+        fi
+        printf '%s\t%s\n' "$svc_ip" "$svc"
+      done <"$dir/compose/order"
+    } >"$dir/compose/hosts.tmp"
+    mv "$dir/compose/hosts.tmp" "$dir/compose/hosts"
+    cp "$dir/compose/hosts" "$dir/ctl/hosts"
+  fi
   if ! grep -qx "$(cat "$dir/phase" 2>/dev/null)" "$dir/offline" 2>/dev/null; then ip link set "nev$index" up; fi
-  printf '%s %s\n' "$subnet.$third.$((fourth + 2))/30" "$subnet.$third.$((fourth + 1))" >"$dir/address.tmp"
+  printf '%s %s\n' "$main_ip/28" "$gw" >"$dir/address.tmp"
   mv "$dir/address.tmp" "$dir/address"
 }
 
@@ -898,7 +989,11 @@ cmd__ns() {
   mknod -m 666 "$root/dev/tty" c 5 0
   mkdir "$root/dev/pts" "$root/dev/shm"
   mount -t devpts -o newinstance,ptmxmode=0666,mode=620,gid=5 devpts "$root/dev/pts"
-  mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs "$root/dev/shm"
+  if [ -s "$dir/shm" ]; then
+    mount -t tmpfs -o "nosuid,nodev,mode=1777,size=$(cat "$dir/shm")M" tmpfs "$root/dev/shm"
+  else
+    mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs "$root/dev/shm"
+  fi
   ln -s pts/ptmx "$root/dev/ptmx"
   ln -s /proc/self/fd "$root/dev/fd"
   ln -s /proc/self/fd/0 "$root/dev/stdin"
@@ -907,7 +1002,7 @@ cmd__ns() {
   mount --bind "$rt" "$root/opt/nanoeval"
   mount -o remount,bind,ro "$root/opt/nanoeval"
   mount --bind "$dir/ctl" "$root/.nanoeval"
-  if [ "$network" = private ]; then
+  if [ "$network" = private ] || [ "$network" = peer ]; then
     until [ -s "$dir/address" ]; do sleep 0.01; done
     read -r address gateway <"$dir/address"
     ip link set lo up
@@ -915,7 +1010,7 @@ cmd__ns() {
     ip link set eth0 up
     ip route add default via "$gateway"
   fi
-  if has hostname; then hostname localhost; fi
+  if has hostname; then hostname "$(cat "$dir/hostname" 2>/dev/null || printf localhost)"; fi
   ulimit -H -c unlimited
   for forward; do arguments+=("forward=$forward"); done
   cd "$root"
@@ -944,6 +1039,8 @@ cmd__hand() {
   if [ -n "$session" ]; then printf '%s\n' "$session" >>"$dir/allow"; fi
   case $(cat "$dir/backend") in
     dir)
+      mkdir -p "$dir/nanocode"
+      if [ -f "$dir/mcp.json" ]; then cp "$dir/mcp.json" "$dir/nanocode/mcp.json"; fi
       mapfile -t run < <(launcher "$rt")
       cd "$workdir"
       printf '%s\n' "$$" >"$dir/hand.pid"
@@ -952,6 +1049,11 @@ cmd__hand() {
     krun | ns)
       mapfile -t run < <(launcher /opt/nanoeval)
       mapfile -t options < <(guest_options "$dir")
+      if [ -f "$dir/mcp.json" ]; then
+        cp "$dir/mcp.json" "$dir/io/mcp.json"
+        vm "$dir" copy-in --socket vm.sock mcp.json /tmp/.nanoeval-hand/mcp.json
+        rm -f "$dir/io/mcp.json"
+      fi
       if [ -f "$rt/ca.pem" ] && ! vm "$dir" exec "${options[@]}" -- sh -c 'test -f /etc/ssl/certs/ca-certificates.crt || test -f /etc/ssl/cert.pem || test -f /etc/pki/tls/certs/ca-bundle.crt'; then
         options+=(--env SSL_CERT_FILE=/opt/nanoeval/ca.pem)
       fi
@@ -1027,8 +1129,21 @@ cmd_preflight() {
 stop_hand() {
   local slot=$1
   local dir=$home/slots/$slot
-  if [ -f "$dir/hand.pid" ]; then kill "$(cat "$dir/hand.pid")" 2>/dev/null || true; fi
-  if [ -f "$dir/agent.pid" ] && [ "$(state "$dir/agent.status")" = running ]; then kill "$(cat "$dir/agent.pid")" 2>/dev/null || true; fi
+  local file pid tries
+  for file in hand.pid agent.pid; do
+    [ -f "$dir/$file" ] || continue
+    if [ "$file" = agent.pid ] && [ "$(state "$dir/agent.status")" != running ]; then continue; fi
+    pid=$(cat "$dir/$file")
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      tries=0
+      while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 20 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+    fi
+  done
   reach "$dir" "$(cat "$dir/phase" 2>/dev/null || printf agent)"
 }
 
@@ -1109,21 +1224,33 @@ separate() {
       local at service shell
       while read -r -u 7 each hook service; do
         at=$(compose_at "$dir" "$service")
-        shell=bash
-        if [ "$service" != main ]; then shell=sh; fi
         mapfile -t options < <(guest_options "$at")
-        (cd "$at" && timeout -k 10 "$each" "$krun/nanoeval-krun" exec "${options[@]}" -- "$shell" -c "$(cat "$dir/separate/$hook")") || true
+        shell=sh
+        if vm "$at" exec "${options[@]}" --user 0 -- test -x /bin/bash 2>/dev/null; then shell=bash; fi
+        local rc=0
+        (cd "$at" && timeout -k 10 "$each" "$krun/nanoeval-krun" exec "${options[@]}" -- "$shell" -c "$(cat "$dir/separate/$hook")") || rc=$?
+        if [ "$rc" != 0 ]; then
+          printf 'nanoeval-slot: verifier.collect on %s exited %s\n' "$service" "$rc" >&2
+        fi
       done 7<"$dir/separate/hooks"
       while IFS=$'\t' read -r -u 7 -a fields; do
         index=$((index + 1))
         at=$(compose_at "$dir" "${fields[0]}")
         rm -rf "$at/io/artifact" "$dir/io/artifact.$index"
-        if vm "$at" copy-out --socket vm.sock "${fields[1]}" artifact; then carry "$at/io/artifact" "$dir/io/artifact.$index" "${fields[@]:2}"; fi
+        if vm "$at" copy-out --socket vm.sock "${fields[1]}" artifact; then
+          carry "$at/io/artifact" "$dir/io/artifact.$index" "${fields[@]:2}"
+        else
+          printf 'nanoeval-slot: artifact copy-out failed for %s:%s\n' "${fields[0]}" "${fields[1]}" >&2
+        fi
         rm -rf "$at/io/artifact"
       done 7<"$dir/separate/artifacts"
       halt "$dir"
+      reach "$dir" verifier
       rm -f "$dir/env" "$dir/forked" "$dir/upper.ext4"
       boot "$dir" "$slot" "${args[1]}" "$cpus" "$memory" "${args[4]}" "$storage" "$base"
+      if [ -f "$rt/trust" ]; then
+        vm "$dir" exec --socket vm.sock --user 0 -- sh -c "$trusted" sh || die 'the verifier slot cannot add the CA bundle of the machine to its image'
+      fi
       mapfile -t options < <(guest_options "$dir")
       vm "$dir" exec "${options[@]}" --user 0 -- sh -c 'rm -rf /logs/verifier && mkdir -p /logs/verifier && chmod 777 /logs/verifier'
       index=0
@@ -1131,18 +1258,17 @@ separate() {
         index=$((index + 1))
         source=${fields[1]}
         if [ -d "$dir/io/artifact.$index" ]; then
-          vm "$dir" exec "${options[@]}" --user 0 -- sh -c 'rm -rf "$1" && mkdir -p "$1"' sh "$source"
+          vm "$dir" exec "${options[@]}" --user 0 -- sh -c 'mkdir -p "$1"' sh "$source"
           vm "$dir" copy-in --socket vm.sock "artifact.$index" "$source"
-          vm "$dir" exec "${options[@]}" --user 0 -- chmod 777 "$source"
+          vm "$dir" exec "${options[@]}" --user 0 -- chmod -R a+rX "$source"
         elif [ -e "$dir/io/artifact.$index" ]; then
           vm "$dir" exec "${options[@]}" --user 0 -- sh -c 'mkdir -p "$1" && chmod 777 "$1"' sh "$(dirname "$source")"
           vm "$dir" copy-in --socket vm.sock "artifact.$index" "$source"
+          vm "$dir" exec "${options[@]}" --user 0 -- chmod a+r "$source"
         fi
         rm -rf "$dir/io/artifact.$index"
       done 7<"$dir/separate/artifacts"
-      if ! vm "$dir" exec "${options[@]}" --user 0 -- test -f /tests/test.sh; then
-        guest_copy "$dir" tests "${options[@]}"
-      fi
+      guest_copy "$dir" tests "${options[@]}"
       vm "$dir" exec "${options[@]}" --user 0 -- chmod +x /tests/test.sh
       if [ -f "$dir/verifier.env" ]; then options+=(--env-file "$dir/verifier.env"); fi
       (cd "$dir" && timeout -k 10 "$seconds" "$krun/nanoeval-krun" exec "${options[@]}" -- /tests/test.sh) || code=$?
@@ -1167,7 +1293,7 @@ cmd_verify() {
   [ "$(state "$dir/verify.status")" != running ] || die "slot $slot is still verifying"
   printf '%s\n' "$round" >"$dir/verify.round"
   stop_hand "$slot"
-  reach "$dir" verifier
+  if [ ! -d "$dir/separate" ]; then reach "$dir" verifier; fi
   spawn "$dir/verify.status" "$dir/verify.log" bash "$self" _verify "$@"
 }
 
@@ -1312,9 +1438,11 @@ cmd_destroy() {
   local cgroup dir mount
   stop_process "$home" runner.pid
   for dir in "$home" "$home"/slots/*/; do
+    compose_down "$dir"
     reap "$dir"
     stop_process "$dir" relay.pid
     stop_process "$dir" vm.pid
+    if [ -s "$dir/link" ]; then ip link delete "$(cat "$dir/link")" 2>/dev/null || true; fi
     cgroup=$(cat "$dir/cgroup" 2>/dev/null) || cgroup=''
     if [ -n "$cgroup" ]; then empty "$cgroup"; fi
   done

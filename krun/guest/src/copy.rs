@@ -62,16 +62,48 @@ fn with_share(work: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
 
 fn tree(from: &Path, to: &Path) -> io::Result<()> {
     let metadata = step(&from.display().to_string(), fs::symlink_metadata(from))?;
-    if metadata.file_type().is_symlink() {
+    let kind = metadata.file_type();
+    if kind.is_symlink() {
         symlink(fs::read_link(from)?, to)
-    } else if metadata.is_dir() {
+    } else if kind.is_dir() {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             tree(&entry.path(), &to.join(entry.file_name()))?;
         }
         fs::set_permissions(to, metadata.permissions())
-    } else {
+    } else if kind.is_file() {
         fs::copy(from, to).map(|_| ())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn tree_skips_unix_sockets_without_failing_directory_copy() {
+        let root = std::env::temp_dir().join(format!("nanoeval-copy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("keep.txt"), b"ok").unwrap();
+        symlink("keep.txt", src.join("link.txt")).unwrap();
+        let _sock = UnixListener::bind(src.join("supervisor.sock")).unwrap();
+
+        tree(&src, &dst).unwrap();
+
+        assert_eq!(fs::read(dst.join("keep.txt")).unwrap(), b"ok");
+        assert_eq!(
+            fs::read_link(dst.join("link.txt")).unwrap(),
+            Path::new("keep.txt")
+        );
+        assert!(!dst.join("supervisor.sock").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

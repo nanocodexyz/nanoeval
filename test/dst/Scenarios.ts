@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict'
 import * as Crypto from 'node:crypto'
+import * as Fs from 'node:fs'
+import * as Path from 'node:path'
 import * as Zlib from 'node:zlib'
-import type * as Config from '../../src/Config.ts'
-import type * as Eval from '../../src/Eval.ts'
+import * as NanoevalCli from '../../cli/nanoeval.ts'
+import * as Compose from '../../src/Compose.ts'
+import * as Config from '../../src/Config.ts'
+import * as Eval from '../../src/Eval.ts'
+import * as Installed from '../../src/Installed.ts'
 import * as Plans from '../../src/Plans.ts'
 import type * as Protocol from '../../src/Protocol.ts'
 import type * as Result from '../../src/Result.ts'
 import * as Bytes from '../../src/internal/Bytes.ts'
 import * as Tar from '../../src/Tar.ts'
+import * as Turn from '../../src/Turn.ts'
 import * as Model from '../../worker/Model.ts'
 import * as Relay from '../../worker/Relay.ts'
 import * as Clock from './Clock.ts'
@@ -2048,4 +2054,569 @@ export async function runPlanVaultAuth(seed: number): Promise<ScenarioMetrics> {
 
 export async function runScale200(seed: number): Promise<ScenarioMetrics> {
   return runWorkspaceStorm(seed, { count: 200, name: 'scale-200' })
+}
+
+export async function runComposeMcpScheduling(seed: number): Promise<ScenarioMetrics> {
+  const { worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed ^ 0x51a7c0de)
+  const clock = Clock.create(1_800_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallDeterminism = world.installDeterminism()
+  const uninstallFetch = world.installFetch(async (request) => {
+    throw new Error('unexpected external fetch in composeMcpScheduling: ' + request.url)
+  })
+  const origError = console.error
+  console.error = () => {}
+  try {
+    const sessionFaults: SimSession.SessionFaults = {
+      corruptSseProbability: 0,
+      dropSseProbability: 0,
+      events503Probability: 0,
+      handsAsObjects: false,
+      midStreamResetProbability: 0,
+      turnDurationMs: [30, 60],
+      workspaceExecErrorProbability: 0,
+    }
+    const env = world.createEnv({
+      EVALS: world.namespace('EVALS', worker.Evals),
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RUNS: world.namespace('RUNS', worker.Run),
+      SESSIONS: world.namespace(
+        'SESSIONS',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+      ),
+      TICK_MS: '100',
+      WORKSPACES: world.namespace(
+        'WORKSPACES',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+      ),
+    })
+
+    const digestA = 'a'.repeat(64)
+    const digestB = 'b'.repeat(64)
+    const shmSizes = ['256m', '512m', '1gb', '2gb'] as const
+    const pickedShm = prng.pick(shmSizes)
+    const sidecarCpus = prng.pick([0.5, 1, 1.5, 2])
+    const sidecarMem = prng.pick(['512m', '1gb', '2gb'])
+    const sharedMode = prng.bool(0.5)
+    const yaml = [
+      'services:',
+      '  main:',
+      '    shm_size: ' + pickedShm,
+      ...(sharedMode ? ['    network_mode: "service:api"'] : []),
+      '    depends_on:',
+      '      api:',
+      '        condition: service_healthy',
+      '  api:',
+      '    image: ghcr.io/example/api@sha256:' + digestA,
+      '    cpus: ' + sidecarCpus,
+      '    mem_limit: ' + sidecarMem,
+      '    shm_size: 1gb',
+      '    healthcheck:',
+      '      test: ["CMD-SHELL", "true"]',
+      '  worker:',
+      '    image: ghcr.io/example/worker@sha256:' + digestB,
+    ].join('\n')
+    const loaded = Compose.load(yaml, 'environment/docker-compose.yaml')
+    assert.equal(loaded.main.shmMb, Compose.sizeMb(pickedShm, 'shm'))
+    assert.equal(loaded.main.networkService, sharedMode ? 'api' : undefined)
+    const apiService = loaded.services.find((service) => service.name === 'api')!
+    assert.equal(apiService.cpus, sidecarCpus)
+    assert.equal(apiService.memoryMb, Compose.sizeMb(sidecarMem, 'mem'))
+    assert.equal(apiService.shmMb, 1024)
+
+    const transport = prng.pick(['sse', 'streamable-http'] as const)
+    const serverName = 'playwright-' + prng.int(1, 99)
+    const tokenHeader = 'tok-' + prng.int(1000, 9999)
+    const mcpServers = [
+      {
+        headers: { 'x-eval-token': tokenHeader },
+        name: serverName,
+        transport,
+        url: 'http://playwright-mcp:3080/' + (transport === 'sse' ? 'sse' : 'mcp'),
+      },
+    ] as const
+    const ncParsed = JSON.parse(Installed.nanocodeMcpConfig(mcpServers)) as {
+      mcpServers: Record<string, { headers?: Record<string, string>; type: string; url: string }>
+    }
+    assert.equal(ncParsed.mcpServers[serverName]?.type, 'http')
+    assert.equal(ncParsed.mcpServers[serverName]?.headers?.['x-eval-token'], tokenHeader)
+    const ccParsed = JSON.parse(Installed.claudeMcpConfig(mcpServers)) as {
+      mcpServers: Record<string, { headers?: Record<string, string>; type: string; url: string }>
+    }
+    assert.equal(ccParsed.mcpServers[serverName]?.type, transport === 'sse' ? 'sse' : 'http')
+    for (const kind of [
+      'claude-code',
+      'stock-claude',
+      'codex-cli',
+      'stock-codex',
+      'nanocode-claude',
+      'nanocode-codex',
+      'opencode',
+    ] as const) {
+      const script = Installed.script(
+        {
+          ...(kind === 'opencode' ? { api: 'responses' as const } : {}),
+          kind,
+          model: kind.includes('claude') ? 'claude-opus-5-5' : 'gpt-6.2-sol',
+        },
+        { mcpServers, url: 'http://127.0.0.1:4100/proxy' },
+      )
+      assert.ok(script.includes(serverName), kind + ' script must wire MCP server ' + serverName)
+      assert.ok(script.includes(tokenHeader), kind + ' script must preserve MCP headers')
+      if (kind === 'claude-code' || kind === 'stock-claude')
+        assert.ok(script.includes('--mcp-config "$NANOEVAL_AGENT_HOME/mcp.json"'))
+      if (kind === 'codex-cli' || kind === 'stock-codex')
+        assert.ok(script.includes('[mcp_servers.' + JSON.stringify(serverName) + ']'))
+      if (kind === 'nanocode-claude' || kind === 'nanocode-codex')
+        assert.ok(script.includes('"$NANOCODE_HOME/mcp.json"'))
+    }
+
+    const { tasks } = await buildTasks(world, { count: 4, kind: 'disk' })
+    const diskA = tasks[0]!.environment as Eval.Disk
+    tasks[0]!.compose = {
+      main: loaded.main,
+      services: loaded.services.map((service) => ({ ...service, image: diskA })),
+    }
+    tasks[1]!.compose = {
+      main: { capabilities: [], needs: {} },
+      services: [{ env: {}, image: diskA, name: 'playwright-mcp', needs: {}, shmMb: 1024 }],
+    }
+    tasks[1]!.mcpServers = [...mcpServers]
+    const peak = Eval.peak(tasks[0]!)
+    assert.equal(peak.cpus, tasks[0]!.resources.cpus + sidecarCpus)
+    assert.equal(peak.memoryMb, tasks[0]!.resources.memoryMb + apiService.memoryMb!)
+
+    const uploaded = await apiJson<{ version: { digest: string } }>(world, {
+      body: { dataset: 'dst-compose-mcp', source: {}, tasks },
+      env,
+      method: 'POST',
+      path: '/v1/evals/dst-compose-mcp',
+      worker: worker.default,
+    })
+    assert.equal(uploaded.status, 201, 'upload failed: ' + JSON.stringify(uploaded.data))
+
+    const runConfig: Config.Config = {
+      agents: [NanoevalCli.parseAgent('nc-astra=codex-native:gpt-6.2-astra')],
+      attempts: 1,
+      budget: { modelUsd: 50, sandboxUsd: 0 },
+      eval: { name: 'dst-compose-mcp', version: uploaded.data.version.digest },
+      limits: { attachSec: 60, claims: 4, leaseSec: 60, setupSec: 300, stepRetries: 3 },
+      name: 'dst-cm-' + seed,
+      sandbox: {
+        backend: 'auto',
+        disks: 'keep',
+        max: 0,
+        network: 'private',
+        pollMs: 50,
+        provider: 'local',
+        slots: 4,
+      },
+    }
+    const created = await apiJson<{ attempts: number; id: string }>(world, {
+      body: runConfig,
+      env,
+      method: 'POST',
+      path: '/v1/runs',
+      worker: worker.default,
+    })
+    assert.equal(created.status, 201, 'create failed: ' + JSON.stringify(created.data))
+    const runId = created.data.id
+
+    const specs = prng.shuffle([
+      { backend: 'krun' as const, label: 'krun-priv', network: 'private' as const },
+      { backend: 'ns' as const, label: 'ns-host', network: 'host' as const },
+      { backend: 'ns' as const, label: 'ns-priv', network: 'private' as const },
+    ])
+    const composeTasks = new Set([tasks[0]!.id, tasks[1]!.id])
+    const claimedBy: Record<string, string[]> = {}
+    for (const spec of specs) {
+      const joined = await apiJson<Config.Runner>(world, {
+        body: {},
+        env,
+        method: 'POST',
+        path: '/v1/runs/' + runId + '/runners',
+        worker: worker.default,
+      })
+      assert.equal(joined.status, 201)
+      const rHeaders = {
+        authorization: 'Bearer ' + joined.data.token,
+        'content-type': 'application/json',
+      }
+      const hello = await apiJson<Config.Runner>(world, {
+        body: {
+          capabilities: {
+            backend: spec.backend,
+            cpus: 32,
+            diskMb: 100_000,
+            fork: true,
+            fork_live: true,
+            krun: spec.backend === 'krun',
+            memoryMb: 65_536,
+            network: spec.network,
+            picker: true,
+            slots: 4,
+          },
+          runner: joined.data.runner,
+        },
+        env,
+        headers: rHeaders,
+        method: 'POST',
+        path: '/v1/runs/' + runId + '/runner/hello',
+        worker: worker.default,
+      })
+      if (spec.network !== 'private') {
+        assert.equal(hello.status, 409)
+        claimedBy[spec.label] = []
+        continue
+      }
+      assert.equal(
+        hello.status,
+        200,
+        'hello failed for ' + spec.label + ': ' + JSON.stringify(hello.data),
+      )
+      const claimRes = await apiJson<Protocol.ClaimResponse>(world, {
+        body: {
+          offer: { capacityMb: 65_536, memoryMb: 65_536, slots: 4 },
+          report: { freeDiskMb: 100_000, memoryMb: 256, running: 0 },
+          runner: joined.data.runner,
+          waitMs: 0,
+        },
+        env,
+        headers: rHeaders,
+        method: 'POST',
+        path: '/v1/runs/' + runId + '/runner/claims',
+        worker: worker.default,
+      })
+      assert.equal(claimRes.status, 200)
+      claimedBy[spec.label] = claimRes.data.rows.map((row) => row.task.id)
+      for (const row of claimRes.data.rows) {
+        if (composeTasks.has(row.task.id)) {
+          assert.equal(
+            spec.label,
+            'ns-priv',
+            'compose task ' +
+              row.task.id +
+              ' must only be granted to ns+private runner, not ' +
+              spec.label,
+          )
+        }
+        if (row.task.id === tasks[1]!.id) {
+          assert.deepEqual(row.task.mcpServers, [...mcpServers])
+        }
+      }
+    }
+    const allClaimed = Object.values(claimedBy).flat()
+    assert.equal(allClaimed.length, 4)
+    for (const taskId of composeTasks) {
+      assert.ok(
+        (claimedBy['ns-priv'] ?? []).includes(taskId),
+        'compose task ' + taskId + ' must be claimed by ns+private runner',
+      )
+    }
+    assert.deepEqual(world.violations, [])
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: allClaimed.length,
+      doEvictions: world.getStats('RUNS').reduce((sum, stat) => sum + stat.evictions, 0),
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes: 0,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'compose-mcp-scheduling',
+      staleClaimsFenced: 0,
+      traceHash: sha256Short({ claimedBy, pickedShm, sharedMode, sidecarCpus, transport }),
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallDeterminism()
+    uninstallClock()
+  }
+}
+
+export async function runLaunchConfigParity(seed: number): Promise<ScenarioMetrics> {
+  const { worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed ^ 0x7a12f00d)
+  const clock = Clock.create(1_800_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallDeterminism = world.installDeterminism()
+  const uninstallFetch = world.installFetch(async (request) => {
+    throw new Error('unexpected external fetch in launchConfigParity: ' + request.url)
+  })
+  const origError = console.error
+  console.error = () => {}
+  try {
+    const recordedTurns: Record<string, unknown>[] = []
+    const sessionFaults: SimSession.SessionFaults = {
+      corruptSseProbability: 0,
+      dropSseProbability: 0,
+      events503Probability: 0,
+      handsAsObjects: false,
+      midStreamResetProbability: 0,
+      turnDurationMs: [30, 60],
+      workspaceExecErrorProbability: 0,
+    }
+    const env = world.createEnv({
+      EVALS: world.namespace('EVALS', worker.Evals),
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RUNS: world.namespace('RUNS', worker.Run),
+      SESSIONS: world.namespace(
+        'SESSIONS',
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'SESSIONS',
+          onTurn: (body) => recordedTurns.push(body),
+          world,
+        }),
+      ),
+      TICK_MS: '100',
+      WORKSPACES: world.namespace(
+        'WORKSPACES',
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'WORKSPACES',
+          onTurn: (body) => recordedTurns.push(body),
+          world,
+        }),
+      ),
+    })
+
+    const claudeModel = prng.pick(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2'])
+    const codexModel = prng.pick(['gpt-6.2-astra', 'gpt-6.2-sol'])
+    const claudeAgent = NanoevalCli.parseAgent('nc-claude=claude-native:' + claudeModel + ':max')
+    const codexAgent = NanoevalCli.parseAgent('nc-codex=codex-native:' + codexModel)
+    const codexNoSub = NanoevalCli.parseAgent(
+      'nc-codex-off=codex:' + codexModel + ':xhigh:subagents=off:codesign=off',
+    )
+    const claudeWithSub = NanoevalCli.parseAgent(
+      'nc-claude-sub=claude-native:' + claudeModel + ':high:subagents=on',
+    )
+
+    assert.deepEqual(claudeAgent, {
+      clearingCacheFloors: true,
+      codesign: false,
+      id: 'nc-claude',
+      model: claudeModel,
+      orchestration: 'direct',
+      provider: 'claude',
+      subagents: false,
+      thinking: 'max',
+    })
+    assert.deepEqual(codexAgent, {
+      codesign: false,
+      id: 'nc-codex',
+      model: codexModel,
+      provider: 'codex',
+      subagents: false,
+      thinking: 'xhigh',
+    })
+    assert.equal(claudeWithSub.subagents, true)
+    assert.equal(codexNoSub.subagents, false)
+
+    const parsed = Config.parse({
+      agents: [claudeAgent, codexAgent, codexNoSub, claudeWithSub],
+      attempts: 1,
+      budget: { modelUsd: 50, sandboxUsd: 0 },
+      eval: { name: 'tb41', version: 'deadbeef' },
+      limits: { attachSec: 60, claims: 4, leaseSec: 15, setupSec: 300, stepRetries: 3 },
+      name: 'parity',
+      sandbox: {
+        backend: 'workspace',
+        disks: 'keep',
+        max: 0,
+        network: 'host',
+        pollMs: 50,
+        provider: 'local',
+        slots: 4,
+      },
+    })
+    assert.equal(parsed.agents.length, 4)
+
+    const claudeTurn = Turn.body({
+      clearingCacheFloors: claudeAgent.clearingCacheFloors,
+      codesign: claudeAgent.codesign,
+      hand: 'slot-1',
+      model: claudeAgent.model,
+      orchestration: claudeAgent.orchestration,
+      prompt: 'Solve.',
+      provider: 'claude',
+      requestId: 'req-c',
+      subagents: claudeAgent.subagents,
+      thinking: claudeAgent.thinking,
+    })
+    assert.equal(claudeTurn.claude_orchestration, 'direct')
+    assert.equal(claudeTurn.subagents, false)
+    assert.equal(claudeTurn.codesign, false)
+    assert.equal(claudeTurn.clearing_cache_floors, true)
+
+    const codexTurn = Turn.body({
+      codesign: codexAgent.codesign,
+      hand: 'slot-2',
+      model: codexAgent.model,
+      prompt: 'Solve.',
+      provider: 'codex',
+      requestId: 'req-x',
+      subagents: codexAgent.subagents,
+      thinking: codexAgent.thinking,
+    })
+    assert.equal(codexTurn.thinking, 'xhigh')
+    assert.equal(codexTurn.subagents, false)
+    assert.equal(codexTurn.codesign, false)
+
+    const sessionsSource = Fs.readFileSync(
+      Path.join(import.meta.dirname, '../../worker/Sessions.ts'),
+      'utf8',
+    )
+    assert.equal(
+      /\bheadless\s*:\s*true\b/.test(sessionsSource),
+      false,
+      'worker/Sessions.ts must not hardcode headless: true',
+    )
+
+    const { tasks } = await buildTasks(world, { count: 1, kind: 'workspace' })
+    const uploaded = await apiJson<{ version: { digest: string } }>(world, {
+      body: { dataset: 'dst-parity', source: {}, tasks },
+      env,
+      method: 'POST',
+      path: '/v1/evals/dst-parity',
+      worker: worker.default,
+    })
+    assert.equal(uploaded.status, 201)
+
+    const runConfig: Config.Config = {
+      agents: [claudeAgent, codexAgent],
+      attempts: 1,
+      budget: { modelUsd: 50, sandboxUsd: 0 },
+      eval: { name: 'dst-parity', version: uploaded.data.version.digest },
+      limits: { attachSec: 60, claims: 4, leaseSec: 15, setupSec: 300, stepRetries: 3 },
+      name: 'dst-parity-' + seed,
+      sandbox: {
+        backend: 'workspace',
+        disks: 'keep',
+        max: 0,
+        network: 'host',
+        pollMs: 50,
+        provider: 'local',
+        slots: 4,
+      },
+    }
+    const created = await apiJson<{ attempts: number; id: string }>(world, {
+      body: runConfig,
+      env,
+      method: 'POST',
+      path: '/v1/runs',
+      worker: worker.default,
+    })
+    assert.equal(created.status, 201)
+    const runId = created.data.id
+    let finished = false
+    let results: { attempts: Result.Attempt[]; state: string } = { attempts: [], state: 'running' }
+    let steps = 0
+    const converged = await clock.runUntil(() => finished, {
+      maxMs: 60_000,
+      maxSteps: 10_000,
+      onStep: async () => {
+        steps++
+        if (steps === 3) world.evict('RUNS', runId)
+        if (steps % 4 === 0) {
+          const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+            env,
+            path: '/v1/runs/' + runId + '/results',
+            worker: worker.default,
+          })
+          if (polled.status === 200 && polled.data.state === 'finished') {
+            results = polled.data
+            finished = true
+          }
+        }
+      },
+    })
+    assert.equal(converged, true, 'launchConfigParity did not converge')
+    const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
+      expectedCount: 2,
+      results,
+      runId,
+    })
+    assert.ok(recordedTurns.length >= 2)
+    const claudeWire = recordedTurns.find((turn) => turn['provider'] === 'claude')!
+    const codexWire = recordedTurns.find((turn) => turn['provider'] === 'codex')!
+    assert.equal(claudeWire['claude_orchestration'], 'direct')
+    assert.equal(claudeWire['subagents'], false)
+    assert.equal(claudeWire['codesign'], false)
+    assert.equal(claudeWire['clearing_cache_floors'], true)
+    assert.equal(codexWire['thinking'], 'xhigh')
+    assert.equal(codexWire['subagents'], false)
+    assert.equal(codexWire['codesign'], false)
+    assert.deepEqual(world.violations, [])
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: results.attempts.length,
+      doEvictions,
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'launch-config-parity',
+      staleClaimsFenced: 0,
+      traceHash: sha256Short({ claudeModel, claudeWire, codexModel, codexWire }),
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallDeterminism()
+    uninstallClock()
+  }
+}
+
+export async function runVerifierArtifactCollect(seed: number): Promise<ScenarioMetrics> {
+  const prng = Prng.create(seed ^ 0x3c91beef)
+  const slotSh = Fs.readFileSync(Path.join(import.meta.dirname, '../../sandbox/slot.sh'), 'utf8')
+  const copyRs = Fs.readFileSync(
+    Path.join(import.meta.dirname, '../../krun/guest/src/copy.rs'),
+    'utf8',
+  )
+  const execRs = Fs.readFileSync(
+    Path.join(import.meta.dirname, '../../krun/guest/src/exec.rs'),
+    'utf8',
+  )
+
+  const separateStart = slotSh.indexOf('separate() {')
+  const separateEnd = slotSh.indexOf('cmd_verify()', separateStart)
+  assert.ok(separateStart > 0 && separateEnd > separateStart)
+  const separateBody = slotSh.slice(separateStart, separateEnd)
+  const collectIdx = separateBody.indexOf('separate/hooks')
+  const haltIdx = separateBody.indexOf('halt "$dir"')
+  const reachIdx = separateBody.indexOf('reach "$dir" verifier')
+  assert.ok(collectIdx > 0 && haltIdx > collectIdx && reachIdx > haltIdx)
+  assert.ok(separateBody.includes('test -x /bin/bash'))
+  assert.ok(separateBody.includes('verifier.collect on %s exited'))
+  assert.ok(separateBody.includes('artifact copy-out failed'))
+  assert.ok(!separateBody.includes('test -f /tests/test.sh'))
+  assert.ok(separateBody.includes('if [ -f "$rt/trust" ]'))
+  assert.ok(!separateBody.includes('rm -rf "$1"'))
+  assert.ok(separateBody.includes('chmod -R a+rX'))
+
+  assert.ok(slotSh.includes('type bridge'))
+  assert.ok(slotSh.includes('size=$(cat "$dir/shm")M'))
+  assert.ok(slotSh.includes('hostname "$(cat "$dir/hostname"'))
+  assert.ok(slotSh.includes('/tmp/.nanoeval-hand/mcp.json'))
+  assert.ok(slotSh.includes('compose_down "$dir"'))
+  assert.ok(copyRs.includes('kind.is_file()'))
+  assert.ok(execRs.includes('-process.as_raw()'))
+
+  const sampleTasks = prng.int(1, 5)
+  return {
+    apiKeyLeaks: 0,
+    attemptsCompleted: sampleTasks,
+    doEvictions: 0,
+    maxDepth: 0,
+    maxRunMemoryBytes: 0,
+    maxSubrequests: 0,
+    name: 'verifier-artifact-collect',
+    staleClaimsFenced: 0,
+    traceHash: sha256Short({ sampleTasks, separateLen: separateBody.length }),
+  }
 }

@@ -23,6 +23,10 @@ export class UnsupportedError extends Error {
 
 export type Backend = Slot.Backend | 'auto' | 'hybrid' | 'workspace'
 
+export function codexNativeThinking(model: string): string | undefined {
+  return model.startsWith('gpt-6.2') ? 'xhigh' : undefined
+}
+
 export type Agent = {
   api?: Installed.Api
   branches?: number
@@ -713,12 +717,10 @@ export function parseAgents(value: unknown): Agent[] {
         fail(agent.id + ' has a toolResultClearing, which only a claude session takes')
     }
     if (agent.subagents !== undefined) {
-      if (agent.subagents === false && provider !== 'claude')
-        fail(agent.id + ' has a subagents that is false, which only a claude session takes')
-      if (agent.subagents === true && provider !== 'codex')
-        fail(agent.id + ' has a subagents that is true, which only a codex session takes')
       if (agent.subagents !== false && agent.subagents !== true)
         fail(agent.id + ' has a subagents that is not a boolean')
+      if (provider !== 'claude' && provider !== 'codex')
+        fail(agent.id + ' has a subagents, which only claude and codex sessions take')
     }
     if (agent.codesign !== undefined) {
       if (agent.codesign !== false) fail(agent.id + ' has a codesign that is not false')

@@ -154,7 +154,8 @@ pub(crate) fn run(connection: &File, spec: &Spec) -> io::Result<i32> {
         move || {
             let exited = exited.lock().unwrap_or_else(PoisonError::into_inner);
             if !*exited {
-                let _ = kill(process, Signal::SIGTERM);
+                let group = Pid::from_raw(-process.as_raw());
+                let _ = kill(group, Signal::SIGTERM);
             }
         }
     };

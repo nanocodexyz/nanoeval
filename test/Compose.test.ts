@@ -48,6 +48,7 @@ test('a Compose file becomes its services, their checks and the order they start
   assert.deepEqual(loaded.main, {
     capabilities: ['SYS_PTRACE'],
     needs: { api: 'healthy', seed: 'completed' },
+    networkService: 'api',
   })
   assert.deepEqual(loaded.services, [
     {

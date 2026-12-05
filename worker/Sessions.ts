@@ -253,9 +253,6 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
 const options: App.create.Options<Env> = {
   authenticate: async (request, env) => ((await authorized(request, env)) ? account : null),
   egress,
-  headless: true,
-  // No hedge for the app: a session runs the hedge policy nanocode defaults to, unless its agent
-  // names hedgeCapPercent, which limits below gives to that agent's sessions alone.
   limits: async (opened, env): Promise<Opened> => {
     const session = Proxy.session(opened.authority.session_name ?? '')
     const agent = session && session.judge === undefined ? await agentOf(env, session) : undefined

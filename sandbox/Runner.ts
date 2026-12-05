@@ -1000,6 +1000,27 @@ async function attend(
   ): Promise<void> => {
     const file = (name: string) => Path.join(home, 'slots', item.row.slot, 'compose', name)
     const words = (argv: readonly string[]) => argv.map((word) => word + '\0').join('')
+    const idleShell = (argv: readonly string[]) => {
+      const [first, second, ...rest] = argv
+      if (!first) return true
+      if (rest.length === 0 && second === undefined)
+        return first === 'sh' || first === '/bin/sh' || first === 'bash' || first === '/bin/bash'
+      if (
+        rest.length === 0 &&
+        (first === 'sleep' || first === '/bin/sleep') &&
+        second === 'infinity'
+      )
+        return true
+      return false
+    }
+    const mainArgv = main.entrypoint.length
+      ? [
+          ...main.entrypoint,
+          ...(main.cmd.length && !idleShell(main.cmd) ? main.cmd : ['sh', '-c', 'sleep infinity']),
+        ]
+      : main.cmd.length && !idleShell(main.cmd)
+        ? [...main.cmd]
+        : []
     const describe = async (
       name: string,
       needs: Record<string, Compose.Condition>,
@@ -1025,11 +1046,11 @@ async function attend(
     await describe('main', compose.main.needs, compose.main.check)
     if (compose.main.capabilities.length)
       await Fs.writeFile(file('main.caps'), compose.main.capabilities.join('\n') + '\n')
-    if (main.entrypoint.length)
-      await Fs.writeFile(
-        file('main.argv'),
-        words([...main.entrypoint, 'sh', '-c', 'sleep infinity']),
-      )
+    if (compose.main.networkService)
+      await Fs.writeFile(file('main.network_service'), compose.main.networkService + '\n')
+    if (compose.main.shmMb !== undefined)
+      await Fs.writeFile(file('main.shm'), compose.main.shmMb + '\n')
+    if (mainArgv.length) await Fs.writeFile(file('main.argv'), words(mainArgv))
     for (const service of compose.services) {
       const meta = service.image.meta
       const argv = [
@@ -1052,6 +1073,12 @@ async function attend(
         file(service.name + '.workdir'),
         (service.workdir ?? (meta.workdir || '/')) + '\n',
       )
+      if (service.cpus !== undefined)
+        await Fs.writeFile(file(service.name + '.cpus'), service.cpus + '\n')
+      if (service.memoryMb !== undefined)
+        await Fs.writeFile(file(service.name + '.memory'), service.memoryMb + '\n')
+      if (service.shmMb !== undefined)
+        await Fs.writeFile(file(service.name + '.shm'), service.shmMb + '\n')
     }
   }
 
@@ -1129,6 +1156,11 @@ async function attend(
     for (const [name, values] of variables)
       if (Object.keys(values).length)
         await Fs.writeFile(slots.envFile(item.row.slot, name), Slot.envFile(values))
+    if (task.mcpServers?.length)
+      await Fs.writeFile(
+        slots.mcpFile(item.row.slot),
+        Installed.nanocodeMcpConfig(task.mcpServers) + '\n',
+      )
     const separate = task.verifier.separate
     if (separate) {
       await Fs.mkdir(slots.separateFile(item.row.slot, ''), { recursive: true })
@@ -1217,6 +1249,7 @@ async function attend(
       slots.agentFile(item.row.slot, 'run.sh'),
       Installed.script(cli, {
         closed: Eval.offline(item.row.task).includes('agent'),
+        ...(item.row.task.mcpServers?.length ? { mcpServers: item.row.task.mcpServers } : {}),
         url,
         ...(state.webBlocklist ? { blocklist: state.webBlocklist } : {}),
       }),
