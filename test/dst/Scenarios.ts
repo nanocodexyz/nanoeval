@@ -388,6 +388,238 @@ type SimRunnerState = {
   staleQueue: Array<{ attempt: string; claim: string }>
 }
 
+export async function runWorkspaceAllAtOnce(
+  seed: number,
+  options: { count?: number } = {},
+): Promise<ScenarioMetrics> {
+  const { worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed)
+  const clock = Clock.create(1_740_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallFetch = world.installFetch(async (request) => {
+    throw new Error('unexpected external fetch in workspaceAllAtOnce: ' + request.url)
+  })
+  const origError = console.error
+  console.error = () => {}
+
+  try {
+    const count = options.count ?? prng.int(104, 120)
+    const sessionFaults: SimSession.SessionFaults = {
+      corruptSseProbability: 0.15,
+      dropSseProbability: 0.2,
+      events503Probability: 0.12,
+      midStreamResetProbability: 0.12,
+      turnDurationMs: [30, 120],
+      useSqlFileSystem: true,
+      workspaceExecErrorProbability: 0.1,
+    }
+    const env = world.createEnv({
+      EVALS: world.namespace('EVALS', worker.Evals),
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RUNS: world.namespace('RUNS', worker.Run),
+      SESSIONS: world.namespace(
+        'SESSIONS',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+      ),
+      TICK_MS: '150',
+      WORKSPACES: world.namespace(
+        'WORKSPACES',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+      ),
+    })
+
+    const instructionBlob = await world.putBlob(
+      Bytes.fromText('Solve all sandboxless tasks at full concurrency.\n'),
+    )
+    const sharedFixture = 'x'.repeat(24 * 1024)
+    const tasks: Eval.Task[] = []
+    for (let index = 0; index < count; index++) {
+      const name = 'all-task-' + String(index + 1).padStart(3, '0')
+      const envBlob = await world.putBlob(
+        gzipArchive({
+          'environment/fixture.txt': sharedFixture,
+          'environment/id.txt': name + ':' + seed + '\n',
+        }),
+      )
+      const testsBlob = await world.putBlob(
+        gzipArchive({
+          'tests/expected.txt': name + '\n',
+          'tests/test.sh': '#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n',
+        }),
+      )
+      tasks.push({
+        agent: { timeoutSec: 120 },
+        checksum: 'chk-' + name,
+        description: 'Concurrent sandboxless task ' + name,
+        env: {},
+        environment: { files: envBlob, kind: 'workspace', workdir: '/app' },
+        id: name,
+        instruction: instructionBlob,
+        name,
+        network: { allowInternet: false },
+        resources: { cpus: 1, memoryMb: 256, storageMb: 512 },
+        tests: testsBlob,
+        verifier: { env: {}, timeoutSec: 60 },
+      })
+    }
+
+    const uploaded = await apiJson<{ version: { digest: string } }>(world, {
+      body: { dataset: 'dst-workspace-all', source: {}, tasks },
+      env,
+      method: 'POST',
+      path: '/v1/evals/dst-workspace-all',
+      worker: worker.default,
+    })
+    assert.equal(uploaded.status, 201, 'upload failed: ' + JSON.stringify(uploaded.data))
+
+    const config: Config.Config = {
+      agents: [{ id: 'agent-ws-all', model: 'claude-haiku-4-5', provider: 'claude' }],
+      attempts: 1,
+      budget: { modelUsd: 100, sandboxUsd: 0 },
+      eval: { name: 'dst-workspace-all', version: uploaded.data.version.digest },
+      limits: { attachSec: 60, claims: 4, leaseSec: 15, setupSec: 300, stepRetries: 4 },
+      name: 'dst-workspace-all-at-once',
+      sandbox: {
+        backend: 'workspace',
+        disks: 'keep',
+        max: 0,
+        network: 'host',
+        pollMs: 50,
+        provider: 'local',
+      },
+    }
+
+    const created = await apiJson<{ attempts: number; id: string }>(world, {
+      body: config,
+      env,
+      method: 'POST',
+      path: '/v1/runs',
+      worker: worker.default,
+    })
+    assert.equal(created.status, 201, 'create failed: ' + JSON.stringify(created.data))
+    assert.equal(created.data.attempts, count)
+    const runId = created.data.id
+
+    let finished = false
+    let results: { attempts: Result.Attempt[]; state: string } = { attempts: [], state: 'running' }
+    let steps = 0
+    let healed = false
+    const healAtStep = prng.int(18, 36)
+    let runEvictionsLeft = prng.int(2, 4)
+    let wsEvictionsLeft = prng.int(4, 10)
+    const partitionStart = prng.int(5, 10)
+    const partitionEnd = partitionStart + prng.int(2, 5)
+
+    const converged = await clock.runUntil(() => finished, {
+      maxMs: 900_000,
+      maxSteps: 300_000,
+      onStep: async () => {
+        steps++
+        if (steps === partitionStart) {
+          world.setFaults({
+            partition: (from, to) => from.startsWith('RUNS/') && to.startsWith('WORKSPACES/'),
+          })
+        }
+        if (steps === partitionEnd) {
+          world.setFaults({ partition: undefined })
+        }
+        if (!healed && runEvictionsLeft > 0 && steps % 8 === 0 && prng.bool(0.45)) {
+          world.evict('RUNS', runId)
+          runEvictionsLeft--
+        }
+        if (!healed && wsEvictionsLeft > 0 && steps % 5 === 0) {
+          world.evictRandom(0.15)
+          wsEvictionsLeft--
+        }
+        if (!healed && steps >= healAtStep) {
+          healed = true
+          sessionFaults.corruptSseProbability = 0
+          sessionFaults.dropSseProbability = 0
+          sessionFaults.events503Probability = 0
+          sessionFaults.midStreamResetProbability = 0
+          sessionFaults.workspaceExecErrorProbability = 0
+          world.setFaults({ evictProbability: 0, partition: undefined })
+        }
+        if (steps % 5 === 0 || world.violations.length > 0) {
+          if (world.violations.length > 0) {
+            finished = true
+            return
+          }
+          const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+            env,
+            path: '/v1/runs/' + runId + '/results',
+            worker: worker.default,
+          })
+          if (polled.data.state === 'finished') {
+            results = polled.data
+            finished = true
+          }
+        }
+      },
+    })
+    if (!finished) {
+      const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+        env,
+        path: '/v1/runs/' + runId + '/results',
+        worker: worker.default,
+      })
+      results = polled.data
+      finished = polled.data.state === 'finished'
+    }
+    await world.waitPending()
+    assert.ok(converged || finished, 'workspaceAllAtOnce did not converge (seed ' + seed + ')')
+
+    const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
+      expectedCount: count,
+      results,
+      runId,
+    })
+
+    const wsStats = world.getStats('WORKSPACES')
+    assert.equal(
+      wsStats.length,
+      count,
+      'expected ' + count + ' distinct WorkspaceSession DOs, got ' + wsStats.length,
+    )
+    let totalVerified = 0
+    for (const stat of wsStats) {
+      const db = world.getDoDatabase('WORKSPACES', stat.id)
+      assert.ok(db, 'missing SQLite database for WorkspaceSession ' + stat.id)
+      const rows = db.prepare('SELECT value FROM sim_session WHERE key = ?').all('state') as Array<{
+        value: string
+      }>
+      assert.ok(rows[0], 'missing state for WorkspaceSession ' + stat.id)
+      const sessionState = JSON.parse(rows[0].value) as SimSession.SessionState
+      assert.ok(
+        sessionState.sqlFsVerified >= 2,
+        'expected SqlFileSystem verification in ' + stat.id + ', got ' + sessionState.sqlFsVerified,
+      )
+      totalVerified += sessionState.sqlFsVerified
+    }
+    assert.ok(
+      totalVerified >= count * 2,
+      'expected >= ' + count * 2 + ' SqlFileSystem integrity checks, got ' + totalVerified,
+    )
+
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: count,
+      doEvictions,
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'workspace-all-at-once',
+      staleClaimsFenced: 0,
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallClock()
+  }
+}
+
 export async function runRunnerChaos(seed: number): Promise<ScenarioMetrics> {
   const { harness, worker } = await Runtime.loadWorker()
   const prng = Prng.create(seed)

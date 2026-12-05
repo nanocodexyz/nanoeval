@@ -13,7 +13,7 @@ import {
 import * as Bytes from '../src/internal/Bytes.ts'
 import * as Tar from '../src/Tar.ts'
 import * as WorkspacePython from '../src/WorkspacePython.ts'
-import type * as WorkspaceDeps from './WorkspaceDeps.ts'
+import * as WorkspaceDeps from './WorkspaceDeps.ts'
 
 export class BuildError extends Error {
   override name = 'WorkspaceBuild.BuildError'
@@ -66,7 +66,7 @@ type Segment = {
 const backtickChar = '\x60'
 const braceVarPattern = new RegExp('\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\\}', 'g')
 const buildFlights = new Map<string, Promise<Built>>()
-const cacheVersion = 'ws-build-v1'
+const cacheVersion = 'ws-build-v4'
 const defaultMaxFileBytes = 1024 ** 3
 const defaultMemoryBytes = 2 * 1024 ** 3
 const defaultTimeoutMs = 600_000
@@ -613,6 +613,42 @@ function isSkippedInBuild(segment: string): boolean {
     const operands = args.filter((arg) => !arg.startsWith('-'))
     if (operands.length >= 2 && operands.every((arg) => /(?:^|\/)uvx?$/.test(arg))) return true
   }
+  if (cmd === 'poetry') {
+    const sub = args.find((arg) => !arg.startsWith('-'))
+    if (sub === 'config' || sub === 'install' || sub === 'env' || sub === 'cache' || sub === 'run')
+      return true
+  }
+  if (cmd === 'git') {
+    const sub = args.find((arg) => !arg.startsWith('-'))
+    if (
+      sub === 'remote' ||
+      sub === 'reflog' ||
+      sub === 'gc' ||
+      sub === 'branch' ||
+      sub === 'tag' ||
+      sub === 'for-each-ref' ||
+      sub === 'config' ||
+      sub === 'submodule' ||
+      sub === 'status' ||
+      sub === 'rev-parse' ||
+      sub === 'fetch' ||
+      sub === 'prune'
+    )
+      return true
+  }
+  if (
+    /^for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+\$\(git\s+(?:for-each-ref|tag|branch)/.test(
+      segment.trim(),
+    )
+  )
+    return true
+  if (/^[A-Za-z_][A-Za-z0-9_]*=\$\(git\s+rev-parse/.test(segment.trim())) return true
+  if (
+    cmd === 'bash' &&
+    args.some((a) => a === '-lc' || a === '-c') &&
+    /\b(?:apt-get|pip\s+install|poetry\s+install)\b/.test(segment)
+  )
+    return true
   return false
 }
 
@@ -1386,6 +1422,49 @@ async function runBuild(input: Input): Promise<Built> {
       await flushBatch()
     }
 
+    if (clonedRepos.size > 0) {
+      const pthLines: string[] = []
+      for (const repoDest of clonedRepos.keys()) {
+        const srcDir = joinPath(repoDest, 'src')
+        const hasSrc = (await stageFs.stat(srcDir).catch(() => null))?.kind === 'directory'
+        if (hasSrc) pthLines.push(srcDir)
+        pthLines.push(repoDest)
+        const pyprojBytes = await stageFs
+          .read(joinPath(repoDest, 'pyproject.toml'))
+          .catch(() => undefined)
+        const reqsBytes = await stageFs
+          .read(joinPath(repoDest, 'requirements.txt'))
+          .catch(() => undefined)
+        if (pyprojBytes || reqsBytes) {
+          const repoDeps = await WorkspaceDeps.materialize({
+            cache: input.cache,
+            fetch: fetchFn,
+            groups: 'test',
+            ...(pyprojBytes ? { pyproject: Bytes.toText(pyprojBytes) } : {}),
+            ...(reqsBytes ? { requirements: Bytes.toText(reqsBytes) } : {}),
+          })
+          for (const dep of repoDeps.files) {
+            const target = dep.path.startsWith('site-packages/')
+              ? joinPath(WorkspacePython.sitePackagesRoot, dep.path.slice('site-packages/'.length))
+              : undefined
+            if (target)
+              await writeStageFile({
+                bytes: dep.data,
+                executable: dep.executable,
+                fs: stageFs,
+                path: target,
+              })
+          }
+        }
+      }
+      if (pthLines.length > 0) {
+        await writeStageFile({
+          bytes: Bytes.fromText(pthLines.join('\n') + '\n'),
+          fs: stageFs,
+          path: joinPath(WorkspacePython.sitePackagesRoot, '_editable_repos.pth'),
+        })
+      }
+    }
     stageFilesystems.push(stageFs)
     finalPrepopulated = prepopulated
   }

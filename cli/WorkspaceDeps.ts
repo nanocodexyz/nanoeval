@@ -24,6 +24,8 @@ export const providedPackages = new Set([
   ...PythonWheels.defaultProvidedPackages,
   'harbor-rewardkit',
   'playwright',
+  'psutil',
+  'rtree',
 ])
 
 const defaultMaxDownloadBytes = 8 * 1024 * 1024
@@ -67,7 +69,10 @@ export function parseRequirement(raw: string): Requirement | undefined {
   return pinned ? { name, version: pinned[1]! } : { name }
 }
 
-export function parsePyproject(text: string): Requirement[] {
+export function parsePyproject(
+  text: string,
+  options: { groups?: 'all' | 'test' } = {},
+): Requirement[] {
   let doc: Record<string, unknown>
   try {
     doc = Toml.parse(text) as Record<string, unknown>
@@ -81,9 +86,42 @@ export function parsePyproject(text: string): Requirement[] {
   }
   const groups = doc['dependency-groups'] as Record<string, unknown> | undefined
   if (groups && typeof groups === 'object') {
-    for (const list of Object.values(groups)) {
+    for (const [gName, list] of Object.entries(groups)) {
+      if (options.groups === 'test' && gName !== 'test' && gName !== 'tests') continue
       if (!Array.isArray(list)) continue
       for (const item of list) if (typeof item === 'string') raw.push(item)
+    }
+  }
+  const tool = doc['tool'] as Record<string, unknown> | undefined
+  const poetry = tool?.['poetry'] as Record<string, unknown> | undefined
+  const addPoetryDeps = (table: unknown) => {
+    if (!table || typeof table !== 'object') return
+    for (const [depName, spec] of Object.entries(table as Record<string, unknown>)) {
+      if (normalizeName(depName) === 'python') continue
+      if (typeof spec === 'string') {
+        raw.push(spec.startsWith('==') ? depName + spec : depName)
+      } else if (spec && typeof spec === 'object') {
+        const rec = spec as Record<string, unknown>
+        if (
+          rec['optional'] === true ||
+          typeof rec['path'] === 'string' ||
+          typeof rec['git'] === 'string'
+        )
+          continue
+        const ver =
+          typeof rec['version'] === 'string' && rec['version'].startsWith('==')
+            ? rec['version']
+            : ''
+        raw.push(depName + ver)
+      }
+    }
+  }
+  addPoetryDeps(poetry?.['dependencies'])
+  const poetryGroups = poetry?.['group'] as Record<string, unknown> | undefined
+  if (poetryGroups && typeof poetryGroups === 'object') {
+    for (const [gName, grp] of Object.entries(poetryGroups)) {
+      if ((gName === 'test' || gName === 'tests') && grp && typeof grp === 'object')
+        addPoetryDeps((grp as Record<string, unknown>)['dependencies'])
     }
   }
   return raw.flatMap((line) => {
@@ -276,6 +314,7 @@ function unpackWheel(wheelBytes: Uint8Array): { deps: Requirement[]; files: File
   for (const entry of raw) {
     const parts = entry.path.split('/')
     if (parts.some((p) => p === '__pycache__') || entry.path.endsWith('.pyc')) continue
+    if (entry.path.startsWith('music21/corpus/') && !entry.path.endsWith('.py')) continue
     let rel = entry.path
     const dataIdx = parts.findIndex((p) => p.endsWith('.data'))
     if (dataIdx === 0 && parts.length >= 3 && (parts[1] === 'purelib' || parts[1] === 'platlib')) {
@@ -402,6 +441,7 @@ export async function materialize(input: {
   cache: string
   dockerfile?: string
   fetch?: typeof fetch
+  groups?: 'all' | 'test'
   maxDownloadBytes?: number
   pyproject?: string
   requirements?: string
@@ -417,7 +457,7 @@ export async function materialize(input: {
   }
 
   const queue: Requirement[] = [
-    ...(input.pyproject ? parsePyproject(input.pyproject) : []),
+    ...(input.pyproject ? parsePyproject(input.pyproject, { groups: input.groups ?? 'all' }) : []),
     ...(input.requirements ? parseRequirements(input.requirements) : []),
   ]
   const lockMap = input.uvLock ? parseUvLock(input.uvLock) : new Map<string, LockedPackage[]>()

@@ -281,6 +281,18 @@ const nativePatterns: readonly [pattern: RegExp, label: string][] = [
   [/\btesseract\b/i, 'tesseract OCR'],
 ]
 
+function stripShellComments(text: string): string {
+  return text
+    .replaceAll('\r\n', '\n')
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trimStart()
+      if (trimmed.startsWith('#') && !trimmed.startsWith('#!')) return ''
+      return line.replace(/(^|\s)#.*$/, '')
+    })
+    .join('\n')
+}
+
 export function eligible(input: {
   dockerfile?: string
   task: Task.Task
@@ -296,11 +308,11 @@ export function eligible(input: {
   const combined =
     (input.dockerfile ? '' : (input.task.environment.dockerImage ?? '')) +
     '\n' +
-    (input.dockerfile ?? '') +
+    stripShellComments(input.dockerfile ?? '') +
     '\n' +
-    (input.verifierDockerfile ?? '') +
+    stripShellComments(input.verifierDockerfile ?? '') +
     '\n' +
-    (input.tests ?? '')
+    stripShellComments(input.tests ?? '')
   for (const [pattern, label] of nativePatterns)
     if (pattern.test(combined)) return { ok: false, reason: 'requires ' + label }
   return { ok: true }

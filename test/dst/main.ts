@@ -140,6 +140,9 @@ async function runBatch(input: WorkerInput): Promise<Aggregate> {
 
   for (const seed of input.seeds) {
     await runOne('workspace-storm', seed, () => Scenarios.runWorkspaceStorm(seed))
+    if (input.scenario === 'workspace-all-at-once' || scaleSet.has(seed) || seed % 10 === 0) {
+      await runOne('workspace-all-at-once', seed, () => Scenarios.runWorkspaceAllAtOnce(seed))
+    }
     await runOne('runner-chaos', seed, () => Scenarios.runRunnerChaos(seed))
     await runOne('relay-chaos', seed, () => Scenarios.runRelayChaos(seed))
     await runOne('planvault-auth', seed, () => Scenarios.runPlanVaultAuth(seed))
