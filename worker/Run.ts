@@ -2318,11 +2318,7 @@ export class Run extends DurableObject<Env> {
     }
     let row = this.mine(claimed)
     if (row.phase === 'claimed' || row.phase === 'attach') {
-      const rawInstruction = Bytes.toText(await this.blob(task.instruction))
-      const instruction =
-        task.environment.workdir === Workspace.defaultWorkdir
-          ? rawInstruction
-          : '[Workspace working directory: ' + task.environment.workdir + ']\n\n' + rawInstruction
+      const instruction = Bytes.toText(await this.blob(task.instruction))
       await this.agent(row, oracle ? {} : { instruction })
       row = this.mine(row)
     }
@@ -2369,12 +2365,20 @@ export class Run extends DurableObject<Env> {
       said = report?.ok?.message ?? ''
     }
     const tests = await this.blob(task.tests)
+    const verifierEnvironment = task.verifier.separate
+      ? await this.blob(task.environment.files)
+      : undefined
     const config = this.config()
     let answered = this.textArtifact(row.id, judgeResponse)
     let ran: Workspace.Ran | undefined
     if (this.mine(row).phase === 'verify' && answered === undefined) {
       ran = await Harness.exec(env, {
-        exec: Workspace.verifier({ message: said, task, tests }),
+        exec: Workspace.verifier({
+          ...(verifierEnvironment ? { environment: verifierEnvironment } : {}),
+          message: said,
+          task,
+          tests,
+        }),
         name,
       })
       const ask = task.verifier.judge && config.judge ? Workspace.judgeRequest(ran) : undefined
@@ -2410,6 +2414,7 @@ export class Run extends DurableObject<Env> {
     if (answered !== undefined || ran === undefined)
       ran = await Harness.exec(env, {
         exec: Workspace.verifier({
+          ...(verifierEnvironment ? { environment: verifierEnvironment } : {}),
           ...(answered === undefined ? {} : { judgeResponse: answered }),
           message: said,
           task,
@@ -4840,6 +4845,12 @@ export class Run extends DurableObject<Env> {
                 }
               : {}),
             prompt: (() => {
+              const workdirNote =
+                this.isWorkspace(row) &&
+                task.environment.kind === 'workspace' &&
+                task.environment.workdir !== Workspace.defaultWorkdir
+                  ? '[Workspace working directory: ' + task.environment.workdir + ']\n\n'
+                  : ''
               const mcp = task.mcpServers?.length
                 ? '[MCP servers running in this environment: ' +
                   task.mcpServers
@@ -4848,6 +4859,7 @@ export class Run extends DurableObject<Env> {
                   ']\n\n'
                 : ''
               return (
+                workdirNote +
                 mcp +
                 (agent.preflight
                   ? Preflight.prompt({ facts: body.facts!, instruction: body.instruction! })

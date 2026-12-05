@@ -272,6 +272,7 @@
       "ontology-kg-querying",
       "risk-scorer-replay",
       "session-window-debug",
+      "sglang-qwen-burst",
       "shadow-relay",
       "sound-change-cascade"
     ],

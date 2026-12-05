@@ -1,3 +1,4 @@
+import type { PythonSci } from 'nanocode-ts/bash'
 import type { App } from 'nanocode-ts/cloudflare'
 import type * as Relay from './Relay.ts'
 import type * as WorkersAi from './WorkersAi.ts'
@@ -36,7 +37,7 @@ export type Env = App.Env & {
   PLANS: DurableObjectNamespace<PlanVault>
   POOL: DurableObjectNamespace
   PUBLIC_URL?: string
-  PYTHON?: Fetcher
+  PYTHON?: Fetcher & Partial<PythonSci.Service>
   RUN_LOCATION_HINT?: string
   RUNS: DurableObjectNamespace
   SELF?: Fetcher

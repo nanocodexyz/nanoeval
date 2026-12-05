@@ -600,11 +600,7 @@ function isSkippedInBuild(segment: string): boolean {
       if (mod === 'pip' || mod === 'venv' || mod === 'ensurepip') return true
     }
   }
-  if (cmd === 'curl') {
-    const hasOutput = args.includes('-o') || args.includes('--output')
-    const hasHttps = args.some((arg) => arg.startsWith('https://'))
-    if (hasOutput && hasHttps) return true
-  }
+
   if (cmd === 'rm') {
     const targets = args.filter((arg) => !arg.startsWith('-'))
     if (targets.length > 0 && targets.every(isCacheCleanupPath)) return true
@@ -642,7 +638,8 @@ function isSkippedInBuild(segment: string): boolean {
     )
   )
     return true
-  if (/^[A-Za-z_][A-Za-z0-9_]*=\$\(git\s+rev-parse/.test(segment.trim())) return true
+  if (/^[A-Za-z_][A-Za-z0-9_]*="?\$\(git\s+(?:rev-parse|remote)/.test(segment.trim())) return true
+  if (/^test\s+-z\s+["']?\$\(git\s+status/.test(segment.trim())) return true
   if (
     cmd === 'bash' &&
     args.some((a) => a === '-lc' || a === '-c') &&
@@ -759,7 +756,11 @@ type GitCheckoutCommand = {
   ref: string
 }
 
-function parseGitCheckout(segment: string, workdir: string): GitCheckoutCommand | undefined {
+function parseGitCheckout(
+  segment: string,
+  workdir: string,
+  env: Readonly<Record<string, string>> = {},
+): GitCheckoutCommand | undefined {
   const parsed = commandOfSegment(segment)
   if (!parsed || parsed.cmd !== 'git') return undefined
   const { args } = parsed
@@ -768,7 +769,7 @@ function parseGitCheckout(segment: string, workdir: string): GitCheckoutCommand 
   while (i < args.length) {
     const arg = args[i]!
     if (arg === '-C' && i + 1 < args.length) {
-      dest = resolveWorkPath(workdir, args[++i]!)
+      dest = resolveWorkPath(workdir, expandVars(args[++i]!, env))
       i++
       continue
     }
@@ -788,16 +789,95 @@ function parseGitCheckout(segment: string, workdir: string): GitCheckoutCommand 
   while (i < args.length) {
     const arg = args[i]!
     if (arg === '--') break
+    if ((arg === '-b' || arg === '-B' || arg === '--orphan') && i + 1 < args.length) {
+      i += 2
+      continue
+    }
     if (arg.startsWith('-')) {
       i++
       continue
     }
-    operands.push(arg)
+    operands.push(expandVars(arg, env))
     i++
   }
   const ref = operands[0]
   if (!ref) return undefined
   return { ...(dest === undefined ? {} : { dest }), ref }
+}
+
+function parseCurlDownload(
+  segment: string,
+  workdir: string,
+  env: Readonly<Record<string, string>>,
+): { outPath: string; url: string } | undefined {
+  const parsed = commandOfSegment(segment)
+  if (!parsed || parsed.cmd !== 'curl') return undefined
+  let outPath: string | undefined
+  let url: string | undefined
+  for (let i = 0; i < parsed.args.length; i++) {
+    const arg = parsed.args[i]!
+    if ((arg === '-o' || arg === '--output') && i + 1 < parsed.args.length) {
+      outPath = resolveWorkPath(workdir, expandVars(parsed.args[++i]!, env))
+      continue
+    }
+    if (arg.startsWith('-')) continue
+    const expanded = expandVars(arg, env)
+    if (/^https?:\/\//i.test(expanded)) url = expanded
+  }
+  if (!outPath || !url) return undefined
+  return { outPath, url }
+}
+
+function parseTarXzExtract(
+  segment: string,
+  workdir: string,
+  env: Readonly<Record<string, string>>,
+): { archive: string; dest: string } | undefined {
+  const parsed = commandOfSegment(segment)
+  if (!parsed || parsed.cmd !== 'tar') return undefined
+  let archive: string | undefined
+  let dest = workdir
+  let isXz = false
+  for (let i = 0; i < parsed.args.length; i++) {
+    const arg = parsed.args[i]!
+    if (arg === '-C' && i + 1 < parsed.args.length) {
+      dest = resolveWorkPath(workdir, expandVars(parsed.args[++i]!, env))
+      continue
+    }
+    if (arg === '-f' && i + 1 < parsed.args.length) {
+      archive = resolveWorkPath(workdir, expandVars(parsed.args[++i]!, env))
+      continue
+    }
+    if (arg === '-J' || arg === '--xz') {
+      isXz = true
+      continue
+    }
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.includes('x') && arg.includes('J')) {
+      isXz = true
+      if (arg.endsWith('f') && i + 1 < parsed.args.length)
+        archive = resolveWorkPath(workdir, expandVars(parsed.args[++i]!, env))
+      continue
+    }
+  }
+  if (!archive || (!isXz && !archive.endsWith('.xz'))) return undefined
+  return { archive, dest }
+}
+
+async function loadCachedUrl(
+  url: string,
+  cache: string,
+  fetchFn: typeof fetch,
+): Promise<Uint8Array> {
+  const key = Crypto.createHash('sha256').update(url).digest('hex').slice(0, 24)
+  const cached = Path.join(cache, 'downloads', 'url-' + key)
+  const existing = await Fs.readFile(cached).catch(() => undefined)
+  if (existing && existing.byteLength > 0) return new Uint8Array(existing)
+  const response = await fetchFn(url)
+  if (!response.ok) throw new BuildError('download failed (' + response.status + '): ' + url)
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  await Fs.mkdir(Path.dirname(cached), { recursive: true })
+  await Fs.writeFile(cached, bytes)
+  return bytes
 }
 
 function execHost(command: string, args: readonly string[]): Promise<Buffer> {
@@ -1011,7 +1091,14 @@ async function materializeGitCheckout(input: {
       path: joinPath(dest, entry.path),
     })
     const sha = blobIds.get(entry.path)
-    if (sha) snapshotFiles[entry.path] = [entry.data.length, now, sha]
+    if (sha) {
+      snapshotFiles[entry.path] = [entry.data.length, now, sha]
+      await writeStageFile({
+        bytes: entry.data,
+        fs: input.fs,
+        path: joinPath(dest, '.git/objects/' + sha),
+      })
+    }
   }
   const snapshot = {
     author: null,
@@ -1030,6 +1117,7 @@ async function materializeGitCheckout(input: {
     fs: input.fs,
     path: joinPath(dest, '.git/HEAD'),
   })
+  await mkdirp(input.fs, joinPath(dest, '.git/info'))
   await writeStageFile({
     bytes: Bytes.fromText(
       '[remote "origin"]\n\turl = ' +
@@ -1383,12 +1471,14 @@ async function runBuild(input: Input): Promise<Built> {
         if (cloneCmd) {
           await flushBatch()
           let ref = cloneCmd.ref
-          const next = segments[i + 1]
+          let j = i + 1
+          while (j < segments.length && isSkippedInBuild(segments[j]!.text)) j++
+          const next = segments[j]
           if (next) {
-            const checkout = parseGitCheckout(next.text, workdir)
-            if (checkout && checkout.dest === cloneCmd.dest) {
+            const checkout = parseGitCheckout(next.text, workdir, stageEnv)
+            if (checkout && (checkout.dest ?? workdir) === cloneCmd.dest) {
               ref = checkout.ref
-              i++
+              i = j
             }
           }
           await materializeGitCheckout({
@@ -1401,7 +1491,47 @@ async function runBuild(input: Input): Promise<Built> {
           clonedRepos.set(cloneCmd.dest, { url: cloneCmd.url })
           continue
         }
-        const checkoutCmd = parseGitCheckout(segment.text, workdir)
+        const curlCmd = parseCurlDownload(segment.text, workdir, stageEnv)
+        if (curlCmd) {
+          await flushBatch()
+          const downloaded = await loadCachedUrl(curlCmd.url, input.cache, fetchFn)
+          await writeStageFile({ bytes: downloaded, fs: stageFs, path: curlCmd.outPath })
+          continue
+        }
+        const tarXzCmd = parseTarXzExtract(segment.text, workdir, stageEnv)
+        if (tarXzCmd) {
+          await flushBatch()
+          const archiveBytes = await stageFs.read(tarXzCmd.archive)
+          const decompressed = await new Promise<Buffer>((resolve, reject) => {
+            const child = ChildProcess.spawn('xz', ['-dc'], { stdio: ['pipe', 'pipe', 'pipe'] })
+            const chunks: Buffer[] = []
+            const errs: Buffer[] = []
+            child.stdout.on('data', (c: Buffer) => chunks.push(c))
+            child.stderr.on('data', (c: Buffer) => errs.push(c))
+            child.on('error', reject)
+            child.on('close', (code) =>
+              code === 0
+                ? resolve(Buffer.concat(chunks))
+                : reject(
+                    new BuildError(
+                      'xz -dc exited ' + code + ': ' + Buffer.concat(errs).toString('utf8'),
+                    ),
+                  ),
+            )
+            child.stdin.end(archiveBytes)
+          })
+          await mkdirp(stageFs, tarXzCmd.dest)
+          for (const entry of unpackGitTar(new Uint8Array(decompressed))) {
+            await writeStageFile({
+              bytes: entry.data,
+              executable: entry.executable,
+              fs: stageFs,
+              path: joinPath(tarXzCmd.dest, entry.path),
+            })
+          }
+          continue
+        }
+        const checkoutCmd = parseGitCheckout(segment.text, workdir, stageEnv)
         if (checkoutCmd) {
           const targetDest = checkoutCmd.dest ?? workdir
           const repo = clonedRepos.get(targetDest)

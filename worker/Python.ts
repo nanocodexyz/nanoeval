@@ -1,9 +1,28 @@
+import { WorkerEntrypoint } from 'cloudflare:workers'
 import { PythonSci } from 'nanocode-ts/bash'
-import module from 'nanocode-ts/python.wasm'
+import module from '../node_modules/nanocode-ts/dist/python.wasm'
 
-type Env = { ASSETS: Fetcher }
+type Env = {
+  ASSETS: Fetcher
+}
 
-export default {
-  fetch: (request, env) =>
-    PythonSci.serve(request, { data: PythonSci.assets(env.ASSETS, ['python.data']), module }),
-} satisfies ExportedHandler<Env>
+type RunRequest = Parameters<PythonSci.Service['run']>[0]
+type RunSpawn = Parameters<PythonSci.Service['run']>[1]
+type RunResult = ReturnType<PythonSci.Service['run']>
+
+export default class Python extends WorkerEntrypoint<Env> {
+  override fetch(request: Request): Promise<Response> {
+    return PythonSci.serve(request, {
+      data: PythonSci.assets(this.env.ASSETS, ['python.data']),
+      module,
+    })
+  }
+
+  run(request: RunRequest, spawn?: RunSpawn): RunResult {
+    return PythonSci.run(request, {
+      data: PythonSci.assets(this.env.ASSETS, ['python.data']),
+      module,
+      ...(spawn ? { spawn } : {}),
+    })
+  }
+}

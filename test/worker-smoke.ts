@@ -224,6 +224,94 @@ async function main(): Promise<void> {
     )
     assert.equal(poll.status, 200, JSON.stringify(poll.json))
 
+    const deepDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-deepswe-smoke-'))
+    try {
+      Fs.mkdirSync(Path.join(deepDir, 'environment', 'pkg'), { recursive: true })
+      Fs.mkdirSync(Path.join(deepDir, 'solution'), { recursive: true })
+      Fs.mkdirSync(Path.join(deepDir, 'tests'), { recursive: true })
+      Fs.writeFileSync(
+        Path.join(deepDir, 'environment', 'Dockerfile'),
+        'FROM python:3.12-slim\nWORKDIR /testbed\nCOPY pkg/ /testbed/pkg/\n',
+      )
+      Fs.writeFileSync(Path.join(deepDir, 'environment', 'pkg', '__init__.py'), 'VALUE = 1\n')
+      Fs.writeFileSync(Path.join(deepDir, 'instruction.md'), 'produce override.py\n')
+      Fs.writeFileSync(
+        Path.join(deepDir, 'solution', 'solve.sh'),
+        '#!/bin/sh\nset -e\nmkdir -p /logs/artifacts\nprintf "VALUE = 2\n" > /logs/artifacts/override.py\n',
+        { mode: 0o755 },
+      )
+      Fs.writeFileSync(
+        Path.join(deepDir, 'tests', 'Dockerfile'),
+        'FROM python:3.12-slim\nWORKDIR /testbed\n',
+      )
+      Fs.writeFileSync(
+        Path.join(deepDir, 'tests', 'test.sh'),
+        '#!/bin/sh\nset -e\ntest "$(cat /testbed/pkg/__init__.py)" = "VALUE = 1"\ntest "$(cat /logs/artifacts/override.py)" = "VALUE = 2"\necho 1 > /logs/verifier/reward.txt\n',
+        { mode: 0o755 },
+      )
+      Fs.writeFileSync(
+        Path.join(deepDir, 'task.toml'),
+        [
+          'schema_version = "1.1"',
+          '[task]',
+          'name = "deepswe-smoke"',
+          '[agent]',
+          'timeout_sec = 60',
+          '[verifier]',
+          'environment_mode = "separate"',
+          'timeout_sec = 60',
+          '[[artifacts]]',
+          'source = "/logs/artifacts/override.py"',
+          '[environment]',
+          'cpus = 1',
+          'memory_mb = 256',
+          'storage_mb = 256',
+        ].join('\n'),
+      )
+      const deepImport = spawnSync(
+        process.execPath,
+        [
+          'cli/nanoeval.ts',
+          'import',
+          '--task',
+          deepDir,
+          '--eval',
+          'deepswe-smoke',
+          '--backend',
+          'workspace',
+          '--store',
+          'r2',
+        ],
+        { encoding: 'utf8', env },
+      )
+      assert.equal(deepImport.status, 0, deepImport.stderr || deepImport.stdout)
+      const deepRun = spawnSync(
+        process.execPath,
+        [
+          'cli/nanoeval.ts',
+          'run',
+          '--eval',
+          'deepswe-smoke',
+          '--oracle',
+          '--backend',
+          'workspace',
+          '--sandboxes',
+          '0',
+        ],
+        { encoding: 'utf8', env, timeout: 30_000 },
+      )
+      assert.equal(deepRun.status, 0, deepRun.stderr || deepRun.stdout)
+      const deepMatch = /run ([0-9a-f-]{36}):/.exec((deepRun.stdout ?? '') + (deepRun.stderr ?? ''))
+      assert.ok(deepMatch?.[1], 'deepswe run id missing: ' + deepRun.stdout + deepRun.stderr)
+      const deepSummary = await request<{ attempts: Array<{ state: string; reward?: number }> }>(
+        '/v1/runs/' + deepMatch[1] + '/results',
+      )
+      assert.equal(deepSummary.status, 200, JSON.stringify(deepSummary.json))
+      assert.equal(deepSummary.json.attempts?.[0]?.reward, 1, JSON.stringify(deepSummary.json))
+    } finally {
+      Fs.rmSync(deepDir, { force: true, recursive: true })
+    }
+
     console.log('worker smoke passed in ' + (Date.now() - started) + ' ms')
   } finally {
     child.kill('SIGTERM')

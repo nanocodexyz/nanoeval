@@ -1,6 +1,6 @@
 import { env as bound } from 'cloudflare:workers'
 import type { Contracts } from 'nanocode-ts'
-import { type Python, PythonSci, SqlFileSystem } from 'nanocode-ts/bash'
+import { Node, type Python, PythonSci, SqlFileSystem } from 'nanocode-ts/bash'
 import { App, Forward } from 'nanocode-ts/cloudflare'
 import manifest from '../package.json' with { type: 'json' }
 import type * as Atif from '../src/Atif.ts'
@@ -287,9 +287,15 @@ const unbound = () =>
   )
 
 export function python(env: Env): Python.Options {
+  const service = env.PYTHON
+  const sci = service
+    ? typeof service.run === 'function'
+      ? PythonSci.rpc(service as PythonSci.Service)
+      : PythonSci.remote(service)
+    : undefined
   return {
     module: unbound,
-    ...(env.PYTHON ? { sci: { ...PythonSci.remote(env.PYTHON), mode: 'all' as const } } : {}),
+    ...(sci ? { sci: { ...sci, mode: 'all' as const } } : {}),
   }
 }
 
@@ -315,8 +321,15 @@ export const workspaces = App.create<Env>({
   workspace: {
     cwd: Workspace.defaultWorkdir,
     files: WorkspacePython.rawFiles(),
+    limits: { maxMemoryBytes: 128 * 1024 * 1024 },
+    pythonCpuMs: 120_000,
     pythonModule: unbound,
     pythonSci: (env) => python(env).sci,
+    ...({
+      commands: { ...Node.commands({ fetch }), ...Workspace.rootCommands },
+      env: { OPENPYXL_LXML: 'False' },
+      resolve: ({ fs }: { fs: Parameters<typeof Workspace.readMeta>[0] }) => Workspace.readMeta(fs),
+    } as Record<string, unknown>),
   },
 })
 

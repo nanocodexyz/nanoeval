@@ -1315,6 +1315,120 @@ test('Workspace.eligible strips shell comments before nativePatterns checks', ()
   )
 })
 
+test('Workspace.seed persists metaPath for dynamic workdir/env and readMeta falls back cleanly when absent', async () => {
+  const fs = MemoryFileSystem.create()
+  assert.deepEqual(await Workspace.readMeta(fs), {})
+  const { options, read } = world()
+  const customCase: Dataset.Case = {
+    executable: ['tests/test.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText(
+        'FROM python:3.12-slim\nWORKDIR /testbed\nENV FOO=bar\n',
+      ),
+      'instruction.md': Bytes.fromText('check workdir\n'),
+      'task.toml': Bytes.fromText(
+        [
+          '[task]',
+          'name = "meta-check"',
+          '[agent]',
+          'timeout_sec = 60',
+          '[verifier]',
+          'timeout_sec = 60',
+          '[environment]',
+          'cpus = 1',
+          'memory_mb = 256',
+          'storage_mb = 256',
+        ].join('\n'),
+      ),
+      'tests/test.sh': Bytes.fromText('#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n'),
+    },
+    id: 'meta-check',
+  }
+  async function* single() {
+    yield customCase
+  }
+  const imported = await Import.cases(single(), options)
+  const [task] = imported.tasks
+  const envBytes = await read((task!.environment as Eval.Workspace).files)
+  await Workspace.run({ exec: Workspace.seed({ environment: envBytes, task: task! }), fs })
+  const meta = await Workspace.readMeta(fs)
+  assert.equal(meta.cwd, '/testbed')
+  assert.equal(meta.env?.FOO, 'bar')
+  assert.equal(meta.env?.OPENPYXL_LXML, 'False')
+})
+
+test('Workspace.verifier with separate=true re-seeds pristine base environment before applying collected artifacts', async () => {
+  const { options, read } = world()
+  const deepLike: Dataset.Case = {
+    executable: ['tests/test.sh', 'solution/solve.sh'],
+    files: {
+      'environment/Dockerfile': Bytes.fromText(
+        'FROM python:3.12-slim\nWORKDIR /app\nCOPY pkg/ /app/pkg/\n',
+      ),
+      'environment/pkg/__init__.py': Bytes.fromText('VALUE = 1\n'),
+      'instruction.md': Bytes.fromText('bump VALUE to 2\n'),
+      'solution/solve.sh': Bytes.fromText(
+        '#!/bin/sh\nmkdir -p /logs/artifacts\nprintf "VALUE = 2\n" > /logs/artifacts/override.py\n',
+      ),
+      'task.toml': Bytes.fromText(
+        [
+          'schema_version = "1.1"',
+          '[task]',
+          'name = "deep-sep-check"',
+          '[agent]',
+          'timeout_sec = 60',
+          '[verifier]',
+          'environment_mode = "separate"',
+          'timeout_sec = 60',
+          '[[artifacts]]',
+          'source = "/logs/artifacts/override.py"',
+          '[environment]',
+          'cpus = 1',
+          'memory_mb = 256',
+          'storage_mb = 256',
+        ].join('\n'),
+      ),
+      'tests/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /app\n'),
+      'tests/test.sh': Bytes.fromText(
+        [
+          '#!/bin/sh',
+          'set -e',
+          'test -f /app/pkg/__init__.py',
+          'test "$(cat /app/pkg/__init__.py)" = "VALUE = 1"',
+          'test "$(cat /logs/artifacts/override.py)" = "VALUE = 2"',
+          'echo 1 > /logs/verifier/reward.txt',
+        ].join('\n'),
+      ),
+    },
+    id: 'deep-sep-check',
+  }
+  async function* single() {
+    yield deepLike
+  }
+  const imported = await Import.cases(single(), options)
+  const [task] = imported.tasks
+  const envBytes = await read((task!.environment as Eval.Workspace).files)
+  const fs = MemoryFileSystem.create()
+  await Workspace.run({ exec: Workspace.seed({ environment: envBytes, task: task! }), fs })
+  await fs.write('/app/pkg/__init__.py', Bytes.fromText('TAMPERED = 999\n'))
+  const solved = await Workspace.run({
+    exec: Workspace.solve({ solution: await read(task!.solution!.archive), task: task! }),
+    fs,
+  })
+  assert.equal(solved.code, 0, Workspace.log(solved))
+  const ver = await Workspace.run({
+    exec: Workspace.verifier({
+      environment: envBytes,
+      message: solved.stdout,
+      task: task!,
+      tests: await read(task!.tests),
+    }),
+    fs,
+  })
+  const facts = Workspace.facts(ver)
+  assert.equal(facts.reward, 1, Workspace.log(ver))
+})
+
 test('WorkspaceDeps parses Poetry deps, filters non-test groups, and provides psutil/rtree', () => {
   assert.equal(WorkspaceDeps.providedPackages.has('psutil'), true)
   assert.equal(WorkspaceDeps.providedPackages.has('rtree'), true)

@@ -52,6 +52,7 @@ export type Layout = {
 export type Eligibility = { ok: true } | { ok: false; reason: string }
 
 export const defaultWorkdir = '/app'
+export const metaPath = '/.nanoeval-workspace.json'
 export const execPath = '/nanoeval/workspace/exec'
 export const logs = '/logs/verifier'
 export const runner = 0
@@ -61,7 +62,7 @@ export const testsRoot = '/tests'
 const denyFetch: typeof fetch = () =>
   Promise.reject(new Error('network access is disabled in this workspace'))
 
-const rootCommands: Record<string, Command.Handler> = {
+export const rootCommands: Record<string, Command.Handler> = {
   id: (ctx) => {
     const args = new Set(ctx.args)
     if (
@@ -415,6 +416,31 @@ function linkSetup(links: readonly { from: string; to: string }[] | undefined): 
   )
 }
 
+export async function readMeta(
+  fs: FileSystem.FileSystem,
+): Promise<{ cwd?: string; env?: Record<string, string> }> {
+  try {
+    const raw = await fs.read(metaPath)
+    const parsed = JSON.parse(Bytes.toText(raw)) as { cwd?: unknown; env?: unknown }
+    const cwd =
+      typeof parsed.cwd === 'string' && parsed.cwd.startsWith('/') ? parsed.cwd : undefined
+    const env =
+      parsed.env && typeof parsed.env === 'object' && !Array.isArray(parsed.env)
+        ? Object.fromEntries(
+            Object.entries(parsed.env as Record<string, unknown>).filter(
+              ([, v]) => typeof v === 'string',
+            ) as [string, string][],
+          )
+        : undefined
+    return {
+      ...(cwd ? { cwd } : {}),
+      ...(env ? { env } : {}),
+    }
+  } catch {
+    return {}
+  }
+}
+
 export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec {
   const envSpec = environment(input.task)
   const dirs = [...new Set([envSpec.workdir, ...(envSpec.dirs ?? [])])]
@@ -423,6 +449,17 @@ export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec 
     cwd: '/',
     env: { ...envSpec.env, ...input.task.env },
     files: [
+      [
+        metaPath,
+        Bytes.toBase64(
+          Bytes.fromText(
+            JSON.stringify({
+              cwd: envSpec.workdir,
+              env: { OPENPYXL_LXML: 'False', ...envSpec.env, ...input.task.env },
+            }),
+          ),
+        ),
+      ],
       ...systemWrappers,
       ...WorkspacePython.files(),
       ...mapped(input.environment, {
@@ -450,6 +487,7 @@ export function solve(input: { solution: Uint8Array; task: Eval.Task }): Exec {
 }
 
 export function verifier(input: {
+  environment?: Uint8Array
   judgeResponse?: string
   message: string
   task: Eval.Task
@@ -458,8 +496,17 @@ export function verifier(input: {
   const envSpec = environment(input.task)
   const verifierInternet = input.task.network.verifierInternet ?? input.task.network.allowInternet
   const separate = input.task.verifier.separate
-  const verifierDirs = [...new Set([logs, ...(envSpec.verifierDirs ?? [])])]
-  const verifierLinks = linkSetup(envSpec.verifierLinks)
+  const verifierDirs = [
+    ...new Set([
+      logs,
+      ...(separate ? [envSpec.workdir, ...(envSpec.dirs ?? [])] : []),
+      ...(envSpec.verifierDirs ?? []),
+    ]),
+  ]
+  const verifierLinks = [
+    ...(separate ? linkSetup(envSpec.links) : []),
+    ...linkSetup(envSpec.verifierLinks),
+  ]
   return {
     collect: logs,
     cwd: envSpec.workdir,
@@ -472,6 +519,9 @@ export function verifier(input: {
     },
     files: [
       ...systemWrappers,
+      ...(separate && input.environment
+        ? mapped(input.environment, { mounts: envSpec.mounts ?? [], workdir: envSpec.workdir })
+        : []),
       ...placed(input.tests, { from: 'tests/', to: testsRoot }),
       ...WorkspacePython.files(),
       ...(input.task.verifier.finalMessage
@@ -491,7 +541,12 @@ export function verifier(input: {
             ] as const,
           ]),
     ],
-    modes: placedModes(input.tests, { from: 'tests/', to: testsRoot }),
+    modes: {
+      ...(separate && input.environment
+        ? placedModes(input.environment, { from: 'environment/', to: envSpec.workdir })
+        : {}),
+      ...placedModes(input.tests, { from: 'tests/', to: testsRoot }),
+    },
     ...(separate
       ? {
           isolate: {
