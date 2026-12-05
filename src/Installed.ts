@@ -896,7 +896,9 @@ export function script(agent: Agent, options: Options): string {
             : contextWindow(agent.model)
               ? ['--context-window ' + contextWindow(agent.model)]
               : []),
-          '--max-output-tokens ' + leaderboard.replyLimit,
+          ...(harness === 'codex' && !contextWindow(agent.model)
+            ? []
+            : ['--max-output-tokens ' + leaderboard.replyLimit]),
           '"$prompt" </dev/null',
         ].join(' '),
       ].join('\n') + '\n'
