@@ -66,7 +66,7 @@ type Segment = {
 const backtickChar = '\x60'
 const braceVarPattern = new RegExp('\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\\}', 'g')
 const buildFlights = new Map<string, Promise<Built>>()
-const cacheVersion = 'ws-build-v4'
+const cacheVersion = 'ws-build-v8'
 const defaultMaxFileBytes = 1024 ** 3
 const defaultMemoryBytes = 2 * 1024 ** 3
 const defaultTimeoutMs = 600_000
@@ -80,6 +80,28 @@ const wordlistUrl = 'https://raw.githubusercontent.com/dwyl/english-words/master
 
 const denyFetch: typeof fetch = () =>
   Promise.reject(new Error('network access is disabled in this workspace'))
+
+function cachedPypiFetch(cache: string, fetchFn: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      return denyFetch(input, init)
+    }
+    if (parsed.hostname !== 'pypi.org' && parsed.hostname !== 'files.pythonhosted.org') {
+      return denyFetch(input, init)
+    }
+    const bytes = await loadCachedUrl(url, cache, fetchFn)
+    return new Response(new Uint8Array(bytes), {
+      headers: parsed.pathname.endsWith('/json')
+        ? { 'content-type': 'application/json' }
+        : { 'content-type': 'application/octet-stream' },
+      status: 200,
+    })
+  }
+}
 
 const rootCommands: Record<string, Command.Handler> = {
   id: (ctx) => {
@@ -584,14 +606,7 @@ function isSkippedInBuild(segment: string): boolean {
   }
   if (cmd === 'pip' || cmd === 'pip3') {
     const sub = args.find((arg) => !arg.startsWith('-'))
-    if (
-      sub === 'install' ||
-      sub === 'uninstall' ||
-      sub === 'download' ||
-      sub === 'cache' ||
-      sub === 'config'
-    )
-      return true
+    if (sub === 'install' || sub === 'uninstall' || sub === 'cache' || sub === 'config') return true
   }
   if (/^python3?(?:\.\d+)?$/.test(cmd)) {
     const mIdx = args.indexOf('-m')
@@ -1071,6 +1086,7 @@ async function materializeGitCheckout(input: {
     execHost('git', ['--git-dir=' + repoDir, 'archive', '--format=tar', commit]),
   ])
   const blobIds = new Map<string, string>()
+  const submodules: { path: string; sha: string }[] = []
   for (const record of treeBuf.toString('utf8').split('\0')) {
     if (!record) continue
     const tab = record.indexOf('\t')
@@ -1078,6 +1094,8 @@ async function materializeGitCheckout(input: {
     const meta = record.slice(0, tab).split(/\s+/)
     const rel = record.slice(tab + 1)
     if (meta[1] === 'blob' && meta[2]) blobIds.set(rel, meta[2])
+    else if (meta[0] === '160000' && meta[1] === 'commit' && meta[2])
+      submodules.push({ path: rel, sha: meta[2]! })
   }
   const dest = normalizePath(input.dest)
   await mkdirp(input.fs, dest)
@@ -1117,6 +1135,51 @@ async function materializeGitCheckout(input: {
     fs: input.fs,
     path: joinPath(dest, '.git/HEAD'),
   })
+  if (submodules.length > 0) {
+    const gmText = await execHost('git', ['--git-dir=' + repoDir, 'show', commit + ':.gitmodules'])
+      .then((b) => b.toString('utf8'))
+      .catch(() => '')
+    const urlByPath = new Map<string, string>()
+    let curPath: string | undefined
+    let curUrl: string | undefined
+    const flushSub = () => {
+      if (curPath && curUrl) urlByPath.set(curPath, curUrl)
+      curPath = undefined
+      curUrl = undefined
+    }
+    for (const raw of gmText.replaceAll('\r\n', '\n').split('\n')) {
+      const line = raw.trim()
+      if (line.startsWith('[submodule')) {
+        flushSub()
+        continue
+      }
+      const pm = /^path\s*=\s*(.+)$/.exec(line)
+      if (pm) curPath = pm[1]!.trim()
+      const um = /^url\s*=\s*(.+)$/.exec(line)
+      if (um) curUrl = um[1]!.trim()
+    }
+    flushSub()
+    for (const sub of submodules) {
+      let subUrl = urlByPath.get(sub.path)
+      if (!subUrl) continue
+      if (subUrl.startsWith('./') || subUrl.startsWith('../')) {
+        try {
+          subUrl = new URL(subUrl, input.url.endsWith('/') ? input.url : input.url + '/').href
+        } catch {
+          continue
+        }
+      } else if (/^git@github\.com:/i.test(subUrl)) {
+        subUrl = 'https://github.com/' + subUrl.slice('git@github.com:'.length)
+      }
+      await materializeGitCheckout({
+        cache: input.cache,
+        dest: joinPath(dest, sub.path),
+        fs: input.fs,
+        ref: sub.sha,
+        url: subUrl,
+      }).catch(() => {})
+    }
+  }
   await mkdirp(input.fs, joinPath(dest, '.git/info'))
   await writeStageFile({
     bytes: Bytes.fromText(
@@ -1402,11 +1465,148 @@ async function runBuild(input: Input): Promise<Built> {
       ...stage.args,
     }
     const clonedRepos = new Map<string, { url: string }>()
+    const pipInfo = WorkspaceDeps.parseDockerfilePip(input.dockerfile)
+    const pypiFetch = cachedPypiFetch(input.cache, fetchFn)
+    let reposMaterialized = false
+    const writeDepFiles = async (depFiles: readonly WorkspaceDeps.FileEntry[]) => {
+      for (const dep of depFiles) {
+        const target = dep.path.startsWith('site-packages/')
+          ? joinPath(WorkspacePython.sitePackagesRoot, dep.path.slice('site-packages/'.length))
+          : dep.path.startsWith('fs/')
+            ? '/' + dep.path.slice('fs/'.length)
+            : undefined
+        if (target)
+          await writeStageFile({
+            bytes: dep.data,
+            executable: dep.executable,
+            fs: stageFs,
+            path: target,
+          })
+      }
+    }
+    const materializeRepos = async () => {
+      if (reposMaterialized || clonedRepos.size === 0) return
+      reposMaterialized = true
+      const pthSet = new Set<string>()
+      const dirExtras = new Map<string, Set<string>>()
+      for (const repoDest of clonedRepos.keys()) dirExtras.set(repoDest, new Set())
+      for (const ed of pipInfo.editablePaths) {
+        const resolved = resolveWorkPath(workdir, ed.path)
+        const st = await stageFs.stat(resolved).catch(() => null)
+        if (st?.kind === 'directory') {
+          const set = dirExtras.get(resolved) ?? new Set<string>()
+          for (const ex of ed.extras) set.add(ex)
+          dirExtras.set(resolved, set)
+        }
+      }
+      const reqTextParts: string[] = []
+      for (const rf of pipInfo.requirementFiles) {
+        const candidates = [
+          resolveWorkPath(workdir, rf),
+          ...[...clonedRepos.keys()].map((d) => resolveWorkPath(d, rf)),
+        ]
+        for (const cand of candidates) {
+          const bytes = await stageFs.read(cand).catch(() => undefined)
+          if (bytes) {
+            reqTextParts.push(Bytes.toText(bytes))
+            break
+          }
+        }
+      }
+      const groups: 'all' | 'test' | readonly string[] = pipInfo.groups.includes('all')
+        ? 'all'
+        : pipInfo.groups.length > 0
+          ? [...new Set(['test', 'tests', ...pipInfo.groups])]
+          : 'test'
+      const excludePackages = new Set<string>()
+      const repoSnapshots: {
+        dir: string
+        extras: Set<string>
+        pyproject?: string
+        reqs?: string
+        setupCfg?: string
+        setupPy?: string
+      }[] = []
+      for (const [repoDir, extrasSet] of dirExtras) {
+        const srcDir = joinPath(repoDir, 'src')
+        const hasSrc = (await stageFs.stat(srcDir).catch(() => null))?.kind === 'directory'
+        if (hasSrc) pthSet.add(srcDir)
+        pthSet.add(repoDir)
+        const pyprojBytes = await stageFs
+          .read(joinPath(repoDir, 'pyproject.toml'))
+          .catch(() => undefined)
+        const setupCfgBytes = await stageFs
+          .read(joinPath(repoDir, 'setup.cfg'))
+          .catch(() => undefined)
+        const setupPyBytes = await stageFs
+          .read(joinPath(repoDir, 'setup.py'))
+          .catch(() => undefined)
+        const reqsBytes = await stageFs
+          .read(joinPath(repoDir, 'requirements.txt'))
+          .catch(() => undefined)
+        const pyproject = pyprojBytes ? Bytes.toText(pyprojBytes) : undefined
+        const setupCfg = setupCfgBytes ? Bytes.toText(setupCfgBytes) : undefined
+        const setupPy = setupPyBytes ? Bytes.toText(setupPyBytes) : undefined
+        const reqs = reqsBytes ? Bytes.toText(reqsBytes) : undefined
+        const metaFiles = WorkspaceDeps.editableMetadata({
+          dirName: Path.posix.basename(repoDir),
+          ...(pyproject ? { pyproject } : {}),
+          ...(setupCfg ? { setupCfg } : {}),
+          ...(setupPy ? { setupPy } : {}),
+        })
+        for (const mf of metaFiles) {
+          if (mf.path.endsWith('/METADATA')) {
+            const nm = /^Name:\s*(.+)$/m.exec(Bytes.toText(mf.data))?.[1]?.trim()
+            if (nm) excludePackages.add(nm.toLowerCase().replace(/[-_.]+/g, '-'))
+          }
+        }
+        await writeDepFiles(metaFiles)
+        repoSnapshots.push({
+          dir: repoDir,
+          extras: extrasSet,
+          ...(pyproject ? { pyproject } : {}),
+          ...(reqs ? { reqs } : {}),
+          ...(setupCfg ? { setupCfg } : {}),
+          ...(setupPy ? { setupPy } : {}),
+        })
+      }
+      for (let idx = 0; idx < repoSnapshots.length; idx++) {
+        const snap = repoSnapshots[idx]!
+        const combinedReqs = [
+          ...(snap.reqs ? [snap.reqs] : []),
+          ...(idx === 0 ? reqTextParts : []),
+        ].join('\n')
+        const extrasOpt: 'all' | readonly string[] = pipInfo.allExtras
+          ? 'all'
+          : [...new Set(['test', 'tests', ...snap.extras])]
+        if (snap.pyproject || snap.setupCfg || snap.setupPy || combinedReqs) {
+          const repoDeps = await WorkspaceDeps.materialize({
+            cache: input.cache,
+            excludePackages,
+            extras: extrasOpt,
+            fetch: fetchFn,
+            groups,
+            ...(snap.pyproject ? { pyproject: snap.pyproject } : {}),
+            ...(snap.setupCfg ? { setupCfg: snap.setupCfg } : {}),
+            ...(snap.setupPy ? { setupPy: snap.setupPy } : {}),
+            ...(combinedReqs ? { requirements: combinedReqs } : {}),
+          })
+          await writeDepFiles(repoDeps.files)
+        }
+      }
+      if (pthSet.size > 0) {
+        await writeStageFile({
+          bytes: Bytes.fromText([...pthSet].join('\n') + '\n'),
+          fs: stageFs,
+          path: joinPath(WorkspacePython.sitePackagesRoot, '_editable_repos.pth'),
+        })
+      }
+    }
     const timeoutMs = input.timeoutMs ?? defaultTimeoutMs
     const shell = await Bash.create({
-      commands: { ...Node.commands({ fetch: denyFetch }), ...rootCommands },
+      commands: { ...Node.commands({ fetch: pypiFetch }), ...rootCommands },
       cwd: '/',
-      fetch: denyFetch,
+      fetch: pypiFetch,
       fs: stageFs,
       limits: { maxMemoryBytes: defaultMemoryBytes, timeoutMs },
       python: {
@@ -1451,6 +1651,7 @@ async function runBuild(input: Input): Promise<Built> {
           batch = []
           return
         }
+        if (clonedRepos.size > 0 && !reposMaterialized) await materializeRepos()
         const script = joinBatch(batch)
         batch = []
         const ran = await shell.exec(script, { cwd: workdir, env: stageEnv, timeoutMs })
@@ -1552,49 +1753,7 @@ async function runBuild(input: Input): Promise<Built> {
       await flushBatch()
     }
 
-    if (clonedRepos.size > 0) {
-      const pthLines: string[] = []
-      for (const repoDest of clonedRepos.keys()) {
-        const srcDir = joinPath(repoDest, 'src')
-        const hasSrc = (await stageFs.stat(srcDir).catch(() => null))?.kind === 'directory'
-        if (hasSrc) pthLines.push(srcDir)
-        pthLines.push(repoDest)
-        const pyprojBytes = await stageFs
-          .read(joinPath(repoDest, 'pyproject.toml'))
-          .catch(() => undefined)
-        const reqsBytes = await stageFs
-          .read(joinPath(repoDest, 'requirements.txt'))
-          .catch(() => undefined)
-        if (pyprojBytes || reqsBytes) {
-          const repoDeps = await WorkspaceDeps.materialize({
-            cache: input.cache,
-            fetch: fetchFn,
-            groups: 'test',
-            ...(pyprojBytes ? { pyproject: Bytes.toText(pyprojBytes) } : {}),
-            ...(reqsBytes ? { requirements: Bytes.toText(reqsBytes) } : {}),
-          })
-          for (const dep of repoDeps.files) {
-            const target = dep.path.startsWith('site-packages/')
-              ? joinPath(WorkspacePython.sitePackagesRoot, dep.path.slice('site-packages/'.length))
-              : undefined
-            if (target)
-              await writeStageFile({
-                bytes: dep.data,
-                executable: dep.executable,
-                fs: stageFs,
-                path: target,
-              })
-          }
-        }
-      }
-      if (pthLines.length > 0) {
-        await writeStageFile({
-          bytes: Bytes.fromText(pthLines.join('\n') + '\n'),
-          fs: stageFs,
-          path: joinPath(WorkspacePython.sitePackagesRoot, '_editable_repos.pth'),
-        })
-      }
-    }
+    await materializeRepos()
     stageFilesystems.push(stageFs)
     finalPrepopulated = prepopulated
   }

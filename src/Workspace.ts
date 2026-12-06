@@ -298,6 +298,15 @@ function stripShellComments(text: string): string {
     .join('\n')
 }
 
+function stripConditionalJsGuards(text: string): string {
+  return text
+    .replace(/\bif\s+\[\s+-f\s+["']?package\.json["']?\s*\]\s*;\s*then\b[^\n;]*?\bfi\b/gi, '')
+    .replace(
+      /\[\s+-f\s+["']?package\.json["']?\s*\]\s*&&\s*(?:npm|pnpm)\s+(?:ci|install)[^\n;&|]*/gi,
+      '',
+    )
+}
+
 export function eligible(input: {
   dockerfile?: string
   task: Task.Task
@@ -313,7 +322,7 @@ export function eligible(input: {
   const combined =
     (input.dockerfile ? '' : (input.task.environment.dockerImage ?? '')) +
     '\n' +
-    stripShellComments(input.dockerfile ?? '') +
+    stripConditionalJsGuards(stripShellComments(input.dockerfile ?? '')) +
     '\n' +
     stripShellComments(input.verifierDockerfile ?? '') +
     '\n' +
@@ -677,7 +686,11 @@ export async function run(input: run.Input): Promise<Ran> {
         cwd: exec.cwd,
         fetch: activeFetch,
         fs: input.fs,
-        limits: { maxMemoryBytes: 64 * 1024 * 1024, timeoutMs: exec.timeoutMs },
+        limits: {
+          maxMemoryBytes: 64 * 1024 * 1024,
+          maxOutputLength: 16 * 1024 * 1024,
+          timeoutMs: exec.timeoutMs,
+        },
         python,
       })
       for (const hook of exec.isolate.collect) {
@@ -703,7 +716,11 @@ export async function run(input: run.Input): Promise<Ran> {
     cwd: exec.cwd,
     fetch: activeFetch,
     fs: targetFs,
-    limits: { maxMemoryBytes: 64 * 1024 * 1024, timeoutMs: exec.timeoutMs },
+    limits: {
+      maxMemoryBytes: 64 * 1024 * 1024,
+      maxOutputLength: 16 * 1024 * 1024,
+      timeoutMs: exec.timeoutMs,
+    },
     python,
   })
   for (const [path, data] of exec.files) {

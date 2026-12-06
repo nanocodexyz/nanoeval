@@ -1,10 +1,12 @@
 import * as Crypto from 'node:crypto'
 import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
+import * as Zlib from 'node:zlib'
 import { PythonWheels } from 'nanocode-ts/bash'
 import * as Toml from 'smol-toml'
 import * as Zip from '../datasets/Zip.ts'
 import * as Bytes from '../src/internal/Bytes.ts'
+import * as Tar from '../src/Tar.ts'
 
 export class FetchError extends Error {
   override name = 'WorkspaceDeps.FetchError'
@@ -69,9 +71,436 @@ export function parseRequirement(raw: string): Requirement | undefined {
   return pinned ? { name, version: pinned[1]! } : { name }
 }
 
+export type DockerfilePipInfo = {
+  allExtras: boolean
+  editablePaths: { extras: string[]; path: string }[]
+  groups: string[]
+  requirementFiles: string[]
+  requirements: Requirement[]
+}
+
+const skipConsoleScripts = new Set(['pip', 'pip3', 'pytest', 'python', 'python3'])
+const sdistNativeExtensions = /\.(c|cc|cpp|cxx|pyx|rs|f|f90|go|zig)$/i
+const optionalCompiledSdist = new Set([
+  'aiohttp',
+  'charset-normalizer',
+  'frozenlist',
+  'markupsafe',
+  'multidict',
+  'pyyaml',
+  'sqlalchemy',
+  'tornado',
+  'wrapt',
+  'yarl',
+])
+
+export function consoleScriptWrappers(entryPointsText: string): FileEntry[] {
+  const out: FileEntry[] = []
+  let inConsole = false
+  for (const raw of entryPointsText.replaceAll('\r\n', '\n').split('\n')) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue
+    const sec = /^\[([^\]]+)\]$/.exec(line)
+    if (sec) {
+      inConsole = sec[1]!.trim() === 'console_scripts'
+      continue
+    }
+    if (!inConsole) continue
+    const eq = line.indexOf('=')
+    if (eq < 1) continue
+    const name = line.slice(0, eq).trim()
+    const target = line
+      .slice(eq + 1)
+      .trim()
+      .replace(/\s*\[.*\]$/, '')
+    if (!name || !/^[A-Za-z0-9._-]+$/.test(name) || skipConsoleScripts.has(name)) continue
+    const [mod, attr] = target.split(':')
+    if (!mod || !/^[A-Za-z0-9_.]+$/.test(mod)) continue
+    if (attr && !/^[A-Za-z0-9_.]+$/.test(attr)) continue
+    const py = attr
+      ? 'import importlib, sys; m = importlib.import_module(' +
+        JSON.stringify(mod) +
+        '); fn = m; ' +
+        attr
+          .split('.')
+          .map((p) => 'fn = getattr(fn, ' + JSON.stringify(p) + ')')
+          .join('; ') +
+        '; sys.exit(fn())'
+      : 'import runpy, sys; runpy.run_module(' + JSON.stringify(mod) + ', run_name="__main__")'
+    const script = '#!/bin/sh\nexec python3 -c ' + JSON.stringify(py) + ' "$@"\n'
+    out.push({
+      data: Bytes.fromText(script),
+      executable: true,
+      path: 'fs/usr/local/bin/' + name,
+    })
+  }
+  return out
+}
+
+export function editableMetadata(input: {
+  dirName: string
+  pyproject?: string
+  setupCfg?: string
+  setupPy?: string
+}): FileEntry[] {
+  let name: string | undefined
+  let version: string | undefined
+  const scripts: [string, string][] = []
+  if (input.pyproject) {
+    try {
+      const doc = Toml.parse(input.pyproject) as Record<string, unknown>
+      const project = doc['project'] as Record<string, unknown> | undefined
+      if (typeof project?.['name'] === 'string') name = project['name'].trim()
+      if (typeof project?.['version'] === 'string') version = project['version'].trim()
+      const projScripts = project?.['scripts'] as Record<string, unknown> | undefined
+      if (projScripts && typeof projScripts === 'object') {
+        for (const [k, v] of Object.entries(projScripts))
+          if (typeof v === 'string') scripts.push([k, v])
+      }
+      const tool = doc['tool'] as Record<string, unknown> | undefined
+      const poetry = tool?.['poetry'] as Record<string, unknown> | undefined
+      if (!name && typeof poetry?.['name'] === 'string') name = poetry['name'].trim()
+      if (!version && typeof poetry?.['version'] === 'string') version = poetry['version'].trim()
+      const poetryScripts = poetry?.['scripts'] as Record<string, unknown> | undefined
+      if (poetryScripts && typeof poetryScripts === 'object') {
+        for (const [k, v] of Object.entries(poetryScripts))
+          if (typeof v === 'string') scripts.push([k, v])
+      }
+    } catch {}
+  }
+  if (input.setupCfg) {
+    let section = ''
+    let inScripts = false
+    for (const raw of input.setupCfg.replaceAll('\r\n', '\n').split('\n')) {
+      const trimmed = raw.trim()
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue
+      const sec = /^\[([^\]]+)\]$/.exec(trimmed)
+      if (sec) {
+        section = sec[1]!.trim()
+        inScripts = false
+        continue
+      }
+      if (section === 'metadata') {
+        const nm = /^name\s*=\s*(.+)$/.exec(trimmed)
+        if (nm && !name) name = nm[1]!.trim()
+        const ver = /^version\s*=\s*([0-9][A-Za-z0-9._+-]*)$/.exec(trimmed)
+        if (ver && !version) version = ver[1]!.trim()
+      } else if (section === 'options.entry_points') {
+        if (/^console_scripts\s*=/.test(trimmed)) {
+          inScripts = true
+          const after = trimmed.slice(trimmed.indexOf('=') + 1).trim()
+          if (after.includes('=')) {
+            const eq = after.indexOf('=')
+            scripts.push([after.slice(0, eq).trim(), after.slice(eq + 1).trim()])
+          }
+        } else if (inScripts && /^\s/.test(raw) && trimmed.includes('=')) {
+          const eq = trimmed.indexOf('=')
+          scripts.push([trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim()])
+        } else {
+          inScripts = false
+        }
+      }
+    }
+  }
+  if (input.setupPy) {
+    if (!name) name = /\bname\s*=\s*["']([A-Za-z0-9._-]+)["']/.exec(input.setupPy)?.[1]
+    if (!version)
+      version = /\bversion\s*=\s*["']([0-9][A-Za-z0-9._+-]*)["']/.exec(input.setupPy)?.[1]
+  }
+  const finalName = name || input.dirName
+  if (!finalName || !/^[A-Za-z0-9._-]+$/.test(finalName)) return []
+  const finalVersion = version || '0.0.0'
+  const dist = finalName.replace(/[-_.]+/g, '_') + '-' + finalVersion + '.dist-info'
+  const out: FileEntry[] = [
+    {
+      data: Bytes.fromText(
+        'Metadata-Version: 2.1\nName: ' + finalName + '\nVersion: ' + finalVersion + '\n',
+      ),
+      executable: false,
+      path: 'site-packages/' + dist + '/METADATA',
+    },
+  ]
+  if (scripts.length) {
+    const ep = '[console_scripts]\n' + scripts.map(([k, v]) => k + ' = ' + v).join('\n') + '\n'
+    out.push({
+      data: Bytes.fromText(ep),
+      executable: false,
+      path: 'site-packages/' + dist + '/entry_points.txt',
+    })
+    out.push(...consoleScriptWrappers(ep))
+  }
+  return out
+}
+
+export function parseSetupPy(text: string): Requirement[] {
+  const out: Requirement[] = []
+  const m = /install_requires\s*=\s*\[([\s\S]*?)\]/.exec(text)
+  if (m) {
+    for (const item of m[1]!.matchAll(/["']([^"']+)["']/g)) {
+      const parsed = parseRequirement(item[1]!)
+      if (parsed) out.push(parsed)
+    }
+  }
+  return out
+}
+
+export function parseSetupCfg(
+  text: string,
+  options?: { extras?: 'all' | readonly string[] },
+): Requirement[] {
+  const out: Requirement[] = []
+  let section = ''
+  let inInstall = false
+  let currentExtra: string | undefined
+  const wantExtra = (name: string) => {
+    if (!options?.extras) return false
+    if (options.extras === 'all') return true
+    return options.extras.includes(name)
+  }
+  for (const raw of text.replaceAll('\r\n', '\n').split('\n')) {
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue
+    const sec = /^\[([^\]]+)\]$/.exec(trimmed)
+    if (sec) {
+      section = sec[1]!.trim()
+      inInstall = false
+      currentExtra = undefined
+      continue
+    }
+    if (section === 'options') {
+      if (/^install_requires\s*=/.test(trimmed)) {
+        inInstall = true
+        const rest = trimmed.slice(trimmed.indexOf('=') + 1).trim()
+        if (rest) {
+          const parsed = parseRequirement(rest)
+          if (parsed) out.push(parsed)
+        }
+      } else if (inInstall && /^\s/.test(raw)) {
+        const parsed = parseRequirement(trimmed)
+        if (parsed) out.push(parsed)
+      } else {
+        inInstall = false
+      }
+    } else if (section === 'options.extras_require') {
+      if (!/^\s/.test(raw) && trimmed.includes('=')) {
+        const eq = trimmed.indexOf('=')
+        const key = trimmed.slice(0, eq).trim()
+        currentExtra = wantExtra(key) ? key : undefined
+        const rest = trimmed.slice(eq + 1).trim()
+        if (currentExtra && rest) {
+          const parsed = parseRequirement(rest)
+          if (parsed) out.push(parsed)
+        }
+      } else if (currentExtra && /^\s/.test(raw)) {
+        const parsed = parseRequirement(trimmed)
+        if (parsed) out.push(parsed)
+      }
+    }
+  }
+  return out
+}
+
+const pipValuedFlags = new Set([
+  '-c',
+  '--constraint',
+  '-i',
+  '--index-url',
+  '--extra-index-url',
+  '-f',
+  '--find-links',
+  '--trusted-host',
+  '-t',
+  '--target',
+  '--prefix',
+  '--root',
+  '--python',
+  '--python-version',
+  '--platform',
+  '--implementation',
+  '--abi',
+  '--only-binary',
+  '--no-binary',
+  '--config-settings',
+  '-C',
+  '--cache-dir',
+  '--timeout',
+  '--retries',
+])
+
+function tokenizeShellWords(text: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  let quote: "'" | '"' | undefined
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (quote) {
+      if (ch === quote) quote = undefined
+      else if (ch === '\\' && quote === '"' && i + 1 < text.length) cur += text[++i]!
+      else cur += ch
+    } else if (ch === "'" || ch === '"') {
+      quote = ch
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur)
+        cur = ''
+      }
+    } else if (ch === '\\' && i + 1 < text.length) {
+      cur += text[++i]!
+    } else {
+      cur += ch
+    }
+  }
+  if (cur) out.push(cur)
+  return out
+}
+
+function parseLocalEditableSpec(token: string): { extras: string[]; path: string } | undefined {
+  const m = /^([^[]+)(?:\[([^\]]+)\])?$/.exec(token)
+  if (!m) return undefined
+  const path = m[1]!
+  if (
+    path !== '.' &&
+    path !== '..' &&
+    !path.startsWith('./') &&
+    !path.startsWith('../') &&
+    !path.startsWith('/') &&
+    !path.includes('/')
+  )
+    return undefined
+  if (/^(?:https?|git\+|file:)/i.test(path)) return undefined
+  const extras = (m[2] ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return { extras, path }
+}
+
+export function parseDockerfilePip(dockerfile: string): DockerfilePipInfo {
+  const requirements: Requirement[] = []
+  const requirementFiles: string[] = []
+  const editablePaths: { extras: string[]; path: string }[] = []
+  const groups: string[] = []
+  let allExtras = false
+  for (const line of logicalLines(dockerfile)) {
+    const run = /^RUN\s+(.+)$/i.exec(line)
+    if (!run) continue
+    const segments = run[1]!.split(/\s*(?:&&|\|\||;)\s*/)
+    for (const seg of segments) {
+      const words = tokenizeShellWords(seg.trim())
+      let idx = 0
+      while (
+        idx < words.length &&
+        (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[idx]!) || words[idx] === 'env')
+      )
+        idx++
+      const cmd = (words[idx] ?? '').replace(/^.*\//, '')
+      let mode: 'pip' | 'poetry' | 'uv-sync' | undefined
+      let argStart = idx + 1
+      if (cmd === 'pip' || cmd === 'pip3') {
+        if (words[idx + 1] === 'install') {
+          mode = 'pip'
+          argStart = idx + 2
+        }
+      } else if (/^python3?(?:\.\d+)?$/.test(cmd)) {
+        if (words[idx + 1] === '-m' && words[idx + 2] === 'pip' && words[idx + 3] === 'install') {
+          mode = 'pip'
+          argStart = idx + 4
+        }
+      } else if (cmd === 'uv' || cmd.endsWith('-uv')) {
+        if (words[idx + 1] === 'pip' && words[idx + 2] === 'install') {
+          mode = 'pip'
+          argStart = idx + 3
+        } else if (words[idx + 1] === 'sync') {
+          mode = 'uv-sync'
+          argStart = idx + 2
+        }
+      } else if (cmd === 'poetry' && words[idx + 1] === 'install') {
+        mode = 'poetry'
+        argStart = idx + 2
+      }
+      if (!mode) continue
+      for (let i = argStart; i < words.length; i++) {
+        const tok = words[i]!
+        if (tok === '>' || tok === '>>' || tok === '2>&1' || tok.startsWith('2>')) break
+        if (mode === 'poetry' || mode === 'uv-sync') {
+          if (tok === '--all-extras' || tok === '-E') {
+            if (tok === '--all-extras') allExtras = true
+            else i++
+            continue
+          }
+          if (tok === '--with' || tok === '--group') {
+            const val = words[++i] ?? ''
+            groups.push(
+              ...val
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean),
+            )
+            continue
+          }
+          if (tok.startsWith('--with=') || tok.startsWith('--group=')) {
+            const val = tok.slice(tok.indexOf('=') + 1)
+            groups.push(
+              ...val
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean),
+            )
+            continue
+          }
+          if (tok === '--all-groups') {
+            groups.push('all')
+            continue
+          }
+          continue
+        }
+        if (tok === '-r' || tok === '--requirement') {
+          const rf = words[++i]
+          if (rf && !rf.includes('$')) requirementFiles.push(rf)
+          continue
+        }
+        if (tok.startsWith('--requirement=')) {
+          const rf = tok.slice('--requirement='.length)
+          if (rf && !rf.includes('$')) requirementFiles.push(rf)
+          continue
+        }
+        if (tok === '-e' || tok === '--editable') {
+          const ed = words[++i]
+          if (ed && !ed.includes('$')) {
+            const local = parseLocalEditableSpec(ed)
+            if (local) editablePaths.push(local)
+          }
+          continue
+        }
+        if (pipValuedFlags.has(tok)) {
+          i++
+          continue
+        }
+        if (tok.startsWith('-')) continue
+        if (tok.includes('$') || tok.includes('*')) continue
+        const local = parseLocalEditableSpec(tok)
+        if (local) {
+          editablePaths.push(local)
+          continue
+        }
+        if (/^(?:https?|git\+|file:)/i.test(tok) || /\.(?:whl|tar\.gz|zip)$/i.test(tok)) continue
+        const parsed = parseRequirement(tok)
+        if (parsed) requirements.push(parsed)
+      }
+    }
+  }
+  return {
+    allExtras,
+    editablePaths,
+    groups: [...new Set(groups)],
+    requirementFiles: [...new Set(requirementFiles)],
+    requirements,
+  }
+}
+
 export function parsePyproject(
   text: string,
-  options: { groups?: 'all' | 'test' } = {},
+  options: { extras?: 'all' | readonly string[]; groups?: 'all' | 'test' | readonly string[] } = {},
 ): Requirement[] {
   let doc: Record<string, unknown>
   try {
@@ -79,15 +508,35 @@ export function parsePyproject(
   } catch {
     return []
   }
+  const groupOpt = options.groups ?? 'all'
+  const groupSet = Array.isArray(groupOpt) ? new Set(groupOpt) : undefined
+  const includeGroup = (gName: string): boolean => {
+    if (groupOpt === 'all') return true
+    if (groupSet) return groupSet.has('all') || groupSet.has(gName)
+    return gName === 'test' || gName === 'tests'
+  }
+  const extraSet = Array.isArray(options.extras) ? new Set(options.extras) : undefined
+  const includeExtra = (eName: string): boolean => {
+    if (options.extras === 'all') return true
+    if (extraSet) return extraSet.has(eName)
+    return false
+  }
   const raw: string[] = []
   const project = doc['project'] as Record<string, unknown> | undefined
   if (Array.isArray(project?.['dependencies'])) {
     for (const item of project['dependencies']) if (typeof item === 'string') raw.push(item)
   }
+  const optDeps = project?.['optional-dependencies'] as Record<string, unknown> | undefined
+  if (optDeps && typeof optDeps === 'object') {
+    for (const [eName, list] of Object.entries(optDeps)) {
+      if (!includeExtra(eName) || !Array.isArray(list)) continue
+      for (const item of list) if (typeof item === 'string') raw.push(item)
+    }
+  }
   const groups = doc['dependency-groups'] as Record<string, unknown> | undefined
   if (groups && typeof groups === 'object') {
     for (const [gName, list] of Object.entries(groups)) {
-      if (options.groups === 'test' && gName !== 'test' && gName !== 'tests') continue
+      if (!includeGroup(gName)) continue
       if (!Array.isArray(list)) continue
       for (const item of list) if (typeof item === 'string') raw.push(item)
     }
@@ -117,10 +566,15 @@ export function parsePyproject(
     }
   }
   addPoetryDeps(poetry?.['dependencies'])
+  if (groupOpt === 'all' || groupSet?.has('dev') || groupSet?.has('all')) {
+    addPoetryDeps(poetry?.['dev-dependencies'])
+  }
   const poetryGroups = poetry?.['group'] as Record<string, unknown> | undefined
   if (poetryGroups && typeof poetryGroups === 'object') {
     for (const [gName, grp] of Object.entries(poetryGroups)) {
-      if ((gName === 'test' || gName === 'tests') && grp && typeof grp === 'object')
+      const wantPoetryGroup =
+        gName === 'test' || gName === 'tests' || (groupSet !== undefined && includeGroup(gName))
+      if (wantPoetryGroup && grp && typeof grp === 'object')
         addPoetryDeps((grp as Record<string, unknown>)['dependencies'])
     }
   }
@@ -259,14 +713,34 @@ type PypiReleaseFile = {
 
 type PypiJson = {
   info?: { requires_dist?: string[] | null; version?: string }
+  releases?: Record<string, (PypiReleaseFile & { yanked?: boolean })[]>
   urls?: PypiReleaseFile[]
+}
+
+function compareVersionStrings(a: string, b: string): number {
+  const pa = a
+    .split(/[^0-9]+/)
+    .filter(Boolean)
+    .map(Number)
+  const pb = b
+    .split(/[^0-9]+/)
+    .filter(Boolean)
+    .map(Number)
+  const len = Math.max(pa.length, pb.length)
+  for (let i = 0; i < len; i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (d !== 0) return d
+  }
+  return a.localeCompare(b)
 }
 
 async function resolveFromPypi(input: {
   fetchFn: typeof fetch
   name: string
   version?: string
-}): Promise<{ deps: Requirement[]; sha256?: string; url: string } | undefined> {
+}): Promise<
+  { deps: Requirement[]; kind: 'sdist' | 'wheel'; sha256?: string; url: string } | undefined
+> {
   const endpoint = input.version
     ? 'https://pypi.org/pypi/' +
       encodeURIComponent(input.name) +
@@ -280,19 +754,47 @@ async function resolveFromPypi(input: {
     return undefined
   }
   const payload = (await response.json()) as PypiJson
-  const wheel = (payload.urls ?? []).find(
+  let wheel = (payload.urls ?? []).find(
     (file) => file.packagetype === 'bdist_wheel' && isPureWheelFilename(file.filename),
   )
-  if (!wheel) return undefined
+  let usedHistorical = false
+  if (!wheel && !input.version && payload.releases) {
+    const versions = Object.keys(payload.releases)
+      .filter((v) => !/[a-zA-Z]/.test(v.replace(/\.post\d+$/, '')))
+      .sort((a, b) => compareVersionStrings(b, a))
+    for (const ver of versions) {
+      const pure = (payload.releases[ver] ?? []).find(
+        (file) =>
+          !file.yanked && file.packagetype === 'bdist_wheel' && isPureWheelFilename(file.filename),
+      )
+      if (pure) {
+        wheel = pure
+        usedHistorical = true
+        break
+      }
+    }
+  }
+  const sdist = wheel
+    ? undefined
+    : (payload.urls ?? []).find(
+        (file) =>
+          file.packagetype === 'sdist' &&
+          (file.filename.endsWith('.tar.gz') || file.filename.endsWith('.tgz')),
+      )
+  const chosen = wheel ?? sdist
+  if (!chosen) return undefined
   const deps: Requirement[] = []
-  for (const raw of payload.info?.requires_dist ?? []) {
-    const parsed = parseRequirement(raw)
-    if (parsed) deps.push(parsed)
+  if (!usedHistorical) {
+    for (const raw of payload.info?.requires_dist ?? []) {
+      const parsed = parseRequirement(raw)
+      if (parsed) deps.push(parsed)
+    }
   }
   return {
     deps,
-    ...(wheel.digests?.sha256 ? { sha256: wheel.digests.sha256 } : {}),
-    url: wheel.url,
+    kind: wheel ? 'wheel' : 'sdist',
+    ...(chosen.digests?.sha256 ? { sha256: chosen.digests.sha256 } : {}),
+    url: chosen.url,
   }
 }
 
@@ -326,6 +828,8 @@ function unpackWheel(wheelBytes: Uint8Array): { deps: Requirement[]; files: File
     if (top.endsWith('.dist-info')) {
       const base = rel.slice(top.length + 1)
       if (base === 'METADATA') deps = metadataRequires(entry.data)
+      if (base === 'entry_points.txt')
+        files.push(...consoleScriptWrappers(Bytes.toText(entry.data)))
       if (base !== 'METADATA' && base !== 'top_level.txt' && base !== 'entry_points.txt') continue
     }
     files.push({
@@ -333,6 +837,106 @@ function unpackWheel(wheelBytes: Uint8Array): { deps: Requirement[]; files: File
       executable: entry.executable,
       path: 'site-packages/' + rel,
     })
+  }
+  return { deps, files }
+}
+
+function unpackSdist(
+  sdistBytes: Uint8Array,
+  fallbackName: string,
+  fallbackVersion: string,
+): { deps: Requirement[]; files: FileEntry[] } | undefined {
+  let tarBytes: Uint8Array
+  try {
+    tarBytes = new Uint8Array(Zlib.gunzipSync(sdistBytes))
+  } catch {
+    return undefined
+  }
+  const entries = Tar.unpack(tarBytes)
+  const stripped = new Map<string, { data: Uint8Array; executable: boolean }>()
+  for (const entry of entries) {
+    const slash = entry.path.indexOf('/')
+    if (slash < 0) continue
+    const rel = entry.path.slice(slash + 1)
+    if (!rel || rel.includes('__pycache__') || rel.endsWith('.pyc')) continue
+    stripped.set(rel, { data: entry.data, executable: entry.executable === true })
+  }
+  if (!optionalCompiledSdist.has(normalizeName(fallbackName))) {
+    for (const path of stripped.keys()) {
+      if (
+        sdistNativeExtensions.test(path) &&
+        !/(^|\/)(tests?|docs?|examples?|benchmarks?)\//.test(path)
+      )
+        return undefined
+    }
+  }
+  const paths = [...stripped.keys()]
+  const base = paths.some((p) => /^src\/[^/]+\/__init__\.py$/.test(p) || /^src\/[^/]+\.py$/.test(p))
+    ? 'src/'
+    : ''
+  const roots = new Set<string>()
+  for (const path of paths) {
+    if (!path.startsWith(base)) continue
+    const rest = path.slice(base.length)
+    const pkg = /^([A-Za-z_]\w*)\/__init__\.py$/.exec(rest)
+    if (pkg && !/^(tests?|docs?|examples?|build|dist|scripts|tools)$/.test(pkg[1]!))
+      roots.add(pkg[1]! + '/')
+    const mod = /^([A-Za-z_]\w*)\.py$/.exec(rest)
+    if (mod && !/^(setup|conftest|noxfile|tasks|fabfile|test_.*|.*_test)$/.test(mod[1]!))
+      roots.add(mod[1]! + '.py')
+  }
+  if (!roots.size) return undefined
+  const files: FileEntry[] = []
+  let deps: Requirement[] = []
+  for (const [path, info] of stripped) {
+    if (!path.startsWith(base)) continue
+    const rest = path.slice(base.length)
+    if ([...roots].some((r) => (r.endsWith('/') ? rest.startsWith(r) : rest === r))) {
+      files.push({ data: info.data, executable: info.executable, path: 'site-packages/' + rest })
+    }
+  }
+  const pkgInfo = stripped.get('PKG-INFO')
+  let pkgName = fallbackName
+  let pkgVersion = fallbackVersion
+  if (pkgInfo) {
+    const text = Bytes.toText(pkgInfo.data)
+    pkgName = /^Name:\s*(.+)$/m.exec(text)?.[1]?.trim() || pkgName
+    pkgVersion = /^Version:\s*(.+)$/m.exec(text)?.[1]?.trim() || pkgVersion
+    deps = metadataRequires(pkgInfo.data)
+  }
+  const dist = pkgName.replace(/[-_.]+/g, '_') + '-' + pkgVersion + '.dist-info'
+  files.push({
+    data:
+      pkgInfo?.data ??
+      Bytes.fromText('Metadata-Version: 2.1\nName: ' + pkgName + '\nVersion: ' + pkgVersion + '\n'),
+    executable: false,
+    path: 'site-packages/' + dist + '/METADATA',
+  })
+  for (const [path, info] of stripped) {
+    if (path.endsWith('.egg-info/entry_points.txt')) {
+      files.push({
+        data: info.data,
+        executable: false,
+        path: 'site-packages/' + dist + '/entry_points.txt',
+      })
+      files.push(...consoleScriptWrappers(Bytes.toText(info.data)))
+      break
+    }
+  }
+  for (const [path, info] of stripped) {
+    if (/^(?:filters|bin)\/[A-Za-z0-9._-]+$/.test(path)) {
+      const scriptText = Bytes.toText(info.data)
+      if (scriptText.startsWith('#!')) {
+        const scriptName = path.slice(path.lastIndexOf('/') + 1)
+        if (!skipConsoleScripts.has(scriptName)) {
+          files.push({
+            data: Bytes.fromText(scriptText.replace(/^#![^\n]+/, '#!/usr/bin/env python3')),
+            executable: true,
+            path: 'fs/usr/local/bin/' + scriptName,
+          })
+        }
+      }
+    }
   }
   return { deps, files }
 }
@@ -440,11 +1044,16 @@ function venvWrappers(venvPath: string): FileEntry[] {
 export async function materialize(input: {
   cache: string
   dockerfile?: string
+  excludePackages?: ReadonlySet<string>
+  extraRequirements?: readonly Requirement[]
+  extras?: 'all' | readonly string[]
   fetch?: typeof fetch
-  groups?: 'all' | 'test'
+  groups?: 'all' | 'test' | readonly string[]
   maxDownloadBytes?: number
   pyproject?: string
   requirements?: string
+  setupCfg?: string
+  setupPy?: string
   uvLock?: string
 }): Promise<Materialized> {
   const fetchFn = input.fetch ?? fetch
@@ -457,8 +1066,19 @@ export async function materialize(input: {
   }
 
   const queue: Requirement[] = [
-    ...(input.pyproject ? parsePyproject(input.pyproject, { groups: input.groups ?? 'all' }) : []),
+    ...(input.pyproject
+      ? parsePyproject(input.pyproject, {
+          ...(input.extras ? { extras: input.extras } : {}),
+          groups: input.groups ?? 'all',
+        })
+      : []),
+    ...(input.setupCfg
+      ? parseSetupCfg(input.setupCfg, input.extras ? { extras: input.extras } : undefined)
+      : []),
+    ...(input.setupPy ? parseSetupPy(input.setupPy) : []),
     ...(input.requirements ? parseRequirements(input.requirements) : []),
+    ...(input.dockerfile ? parseDockerfilePip(input.dockerfile).requirements : []),
+    ...(input.extraRequirements ?? []),
   ]
   const lockMap = input.uvLock ? parseUvLock(input.uvLock) : new Map<string, LockedPackage[]>()
   const visited = new Set<string>()
@@ -469,7 +1089,8 @@ export async function materialize(input: {
   while (queue.length > 0) {
     const req = queue.shift()!
     const name = normalizeName(req.name)
-    if (visited.has(name) || providedPackages.has(name)) continue
+    if (visited.has(name) || providedPackages.has(name) || input.excludePackages?.has(name))
+      continue
     visited.add(name)
 
     const candidates = lockMap.get(name) ?? []
@@ -478,6 +1099,7 @@ export async function materialize(input: {
 
     let wheelUrl: string | undefined
     let wheelSha: string | undefined
+    let distKind: 'sdist' | 'wheel' = 'wheel'
     let extraDeps: Requirement[] = []
 
     if (locked) {
@@ -507,10 +1129,13 @@ export async function materialize(input: {
       }
       wheelUrl = resolved.url
       wheelSha = resolved.sha256
+      distKind = resolved.kind
       extraDeps = resolved.deps
     }
 
-    const cacheKey = (wheelSha ?? sha256Hex(Bytes.fromText(wheelUrl))) + '.whl'
+    const cacheKey =
+      (wheelSha ?? sha256Hex(Bytes.fromText(wheelUrl))) +
+      (distKind === 'sdist' ? '.tar.gz' : '.whl')
     const wheelBytes = await fetchCached({
       cacheDir: wheelCacheDir,
       fetchFn,
@@ -523,13 +1148,25 @@ export async function materialize(input: {
       continue
     }
 
-    const unpacked = unpackWheel(wheelBytes)
+    const unpacked =
+      distKind === 'sdist'
+        ? unpackSdist(wheelBytes, name, req.version ?? '0.0.0')
+        : unpackWheel(wheelBytes)
+    if (!unpacked) {
+      native.push(name)
+      continue
+    }
     packages.push(name)
     for (const file of unpacked.files) pushFile(file)
     const nextDeps = locked ? extraDeps : [...extraDeps, ...unpacked.deps]
     for (const dep of nextDeps) {
       const depName = normalizeName(dep.name)
-      if (!visited.has(depName) && !providedPackages.has(depName)) queue.push(dep)
+      if (
+        !visited.has(depName) &&
+        !providedPackages.has(depName) &&
+        !input.excludePackages?.has(depName)
+      )
+        queue.push(dep)
     }
   }
 

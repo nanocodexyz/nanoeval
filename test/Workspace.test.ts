@@ -1491,3 +1491,140 @@ test('Workspace.run surfaces non-zero exit code and stderr from isolate.collect 
   assert.match(ran.stderr, /collect-warn/)
   assert.match(Workspace.log(ran), /collect-boom/)
 })
+
+test('Workspace.eligible allows conditional package.json npm guards while rejecting unconditional JS installs', async () => {
+  const baseFiles = {
+    'environment/Dockerfile': Bytes.fromText('FROM python:3.12-slim\n'),
+    'instruction.md': Bytes.fromText('Test\n'),
+    'task.toml': Bytes.fromText(
+      [
+        'schema_version = "1.1"',
+        '[task]',
+        'name = "vulture"',
+        '[agent]',
+        'timeout_sec = 60',
+        '[verifier]',
+        'timeout_sec = 60',
+        '[environment]',
+        'cpus = 1',
+        'memory_mb = 512',
+        'storage_mb = 1024',
+      ].join('\n') + '\n',
+    ),
+    'tests/test.sh': Bytes.fromText('#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n'),
+  }
+  const task = await Task.load({ files: baseFiles })
+  const guarded = Workspace.eligible({
+    dockerfile: [
+      'FROM python:3.12-slim',
+      'RUN if [ -f package.json ]; then npm install --no-audit --no-fund; fi',
+      'RUN pip install -e . pytest',
+    ].join('\n'),
+    task,
+  })
+  assert.deepEqual(guarded, { ok: true })
+  const unguarded = Workspace.eligible({
+    dockerfile: ['FROM node:22-slim', 'RUN npm install --no-audit'].join('\n'),
+    task,
+  })
+  assert.equal(unguarded.ok, false)
+})
+
+test('WorkspaceDeps parses Dockerfile pip/poetry directives, emits editable metadata and console scripts, and honors excludePackages', async () => {
+  const info = WorkspaceDeps.parseDockerfilePip(
+    [
+      'FROM python:3.12-slim',
+      'RUN pip install --no-cache-dir -r requirements-dev.txt -e ".[test,dev]" -e libs/core hypothesis attrs==24.2.0',
+      'RUN poetry install --with dev',
+    ].join('\n'),
+  )
+  assert.deepEqual(info.requirementFiles, ['requirements-dev.txt'])
+  assert.deepEqual(info.editablePaths, [
+    { extras: ['test', 'dev'], path: '.' },
+    { extras: [], path: 'libs/core' },
+  ])
+  assert.deepEqual(info.groups, ['dev'])
+  assert.deepEqual(info.requirements, [
+    { name: 'hypothesis' },
+    { name: 'attrs', version: '24.2.0' },
+  ])
+
+  const meta = WorkspaceDeps.editableMetadata({
+    dirName: 'aiomonitor',
+    pyproject: [
+      '[project]',
+      'name = "aiomonitor"',
+      'version = "0.7.1"',
+      '[project.scripts]',
+      'mycli = "aiomonitor.cli:main"',
+    ].join('\n'),
+  })
+  assert.ok(meta.some((f) => f.path === 'site-packages/aiomonitor-0.7.1.dist-info/METADATA'))
+  assert.ok(meta.some((f) => f.path === 'fs/usr/local/bin/mycli' && f.executable))
+
+  const wheel = buildZip([
+    { data: Bytes.fromText('X = 1\n'), name: 'demo_pkg/__init__.py' },
+    {
+      data: Bytes.fromText('Metadata-Version: 2.1\nName: demo-pkg\nVersion: 1.0.0\n'),
+      name: 'demo_pkg-1.0.0.dist-info/METADATA',
+    },
+    {
+      data: Bytes.fromText('[console_scripts]\ndemo-cli = demo_pkg:main\n'),
+      name: 'demo_pkg-1.0.0.dist-info/entry_points.txt',
+    },
+  ])
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input)
+    if (url.endsWith('/pypi/demo-pkg/json')) {
+      return new Response(
+        JSON.stringify({
+          info: { requires_dist: [] },
+          urls: [
+            {
+              filename: 'demo_pkg-1.0.0-py3-none-any.whl',
+              packagetype: 'bdist_wheel',
+              url: 'https://files.pythonhosted.org/demo_pkg-1.0.0-py3-none-any.whl',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (url.endsWith('/demo_pkg-1.0.0-py3-none-any.whl'))
+      return new Response(new Uint8Array(wheel), { status: 200 })
+    return new Response('not found', { status: 404 })
+  }
+  const cache = temporary()
+  const included = await WorkspaceDeps.materialize({
+    cache,
+    dockerfile: 'FROM python:3.12-slim\nRUN pip install demo-pkg\n',
+    fetch: mockFetch,
+  })
+  assert.deepEqual(included.packages, ['demo-pkg'])
+  assert.ok(included.files.some((f) => f.path === 'fs/usr/local/bin/demo-cli' && f.executable))
+
+  const excluded = await WorkspaceDeps.materialize({
+    cache,
+    dockerfile: 'FROM python:3.12-slim\nRUN pip install demo-pkg\n',
+    excludePackages: new Set(['demo-pkg']),
+    fetch: mockFetch,
+  })
+  assert.deepEqual(excluded.packages, [])
+})
+
+test('Workspace.run permits >1 MiB command output without truncating with exit 126', async () => {
+  const fs = MemoryFileSystem.create()
+  await fs.mkdir('/app')
+  const ran = await Workspace.run({
+    exec: {
+      cwd: '/app',
+      env: {},
+      files: [],
+      script: 'python3 -c \'print("x" * 1500000)\' | wc -c',
+      timeoutMs: 15_000,
+    },
+    fs,
+  })
+  assert.equal(ran.code, 0, ran.stderr)
+  assert.equal(Number(ran.stdout.trim()), 1500001)
+})
