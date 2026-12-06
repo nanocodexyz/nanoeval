@@ -53,11 +53,11 @@ export async function runSandboxlessDiscriminators(): Promise<readonly Discrimin
       },
       fs: tracked,
     })
-    const passed = out.code === 0 && out.stdout === 'alpha\nbeta\n' && writeManyCalls === 1
+    const passed = out.code === 0 && out.stdout === 'alpha\nbeta\n' && writeManyCalls === 0
     checks.push({
       detail: 'exit=' + out.code + ' writeManyCalls=' + writeManyCalls,
       ms: Date.now() - t0,
-      name: 'writeMany-batch-seed',
+      name: 'streaming-file-seed',
       passed,
     })
   }
@@ -118,7 +118,7 @@ export async function runSandboxlessDiscriminators(): Promise<readonly Discrimin
         env: {},
         files: [],
         script:
-          'test -x /usr/local/bin/bun && test -x /usr/local/bin/node && test -x /usr/bin/apt-get',
+          'command -v bun >/dev/null && command -v node >/dev/null && command -v apt-get >/dev/null && test -x /usr/bin/python3 && test -x /usr/local/bin/pytest',
         timeoutMs: 10_000,
       },
       fs,
@@ -126,7 +126,7 @@ export async function runSandboxlessDiscriminators(): Promise<readonly Discrimin
     checks.push({
       detail: 'exit=' + out.code + ' seededFiles=' + seeded.files.length,
       ms: Date.now() - t0,
-      name: 'bun-node-apt-wrappers-present',
+      name: 'bun-node-apt-commands-present',
       passed: out.code === 0,
     })
   }
