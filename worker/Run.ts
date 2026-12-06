@@ -759,7 +759,7 @@ export class Run extends DurableObject<Env> {
 
   private webSearch(
     row: Ledger.Attempt,
-    provider: Config.Agent['provider'] = this.agentOf(row).provider,
+    provider: 'claude' | 'codex' = Config.wireProvider(this.agentOf(row)),
   ): Pick<Turn.Turn, 'webSearch'> {
     return Eval.offline(this.task(row.task)).includes('agent') ||
       (Boolean(this.config().webBlocklist) && provider === 'codex')
@@ -933,6 +933,14 @@ export class Run extends DurableObject<Env> {
     if (config.payer === 'plan') return false
     const users: readonly Pick<Config.Agent, 'api' | 'model' | 'provider'>[] = [
       ...config.agents,
+      ...config.agents.flatMap((agent) => [
+        ...(agent.fixProvider
+          ? [{ model: agent.fixModel ?? '', provider: agent.fixProvider }]
+          : []),
+        ...(agent.verifierProvider
+          ? [{ model: Picker.model(agent), provider: agent.verifierProvider }]
+          : []),
+      ]),
       ...(config.judge ? [config.judge] : []),
     ]
     return users.some((agent) => {
@@ -4569,7 +4577,7 @@ export class Run extends DurableObject<Env> {
   private warm(row: Ledger.Attempt, branch: number, session: string): void {
     const agent = this.agentOf(row)
     const stage = Cascade.stage(agent, branch)
-    if (stage.provider !== 'claude' && stage.provider !== 'codex') return
+    if (!Config.isSession(stage.provider)) return
     const deadline = Turn.deadline(this.config().limits, {
       limitMs: this.task(row.task).agent.timeoutSec * 1000,
       now: Date.now(),
@@ -4738,17 +4746,19 @@ export class Run extends DurableObject<Env> {
       now,
     })
     const provider = Picker.provider(agent)
+    const model = Picker.model(agent)
+    const wire = Config.wireProvider({ model, provider })
     const thinking = agent.verifierThinking ?? agent.thinking
     const turn: Turn.Turn = {
       ...(deadline ? { deadline } : {}),
       hand: Protocol.handName,
-      model: Picker.model(agent),
-      payer: await this.payer(provider),
+      model,
+      payer: await this.payer(wire),
       prompt: input.prompt,
       provider,
       requestId: Picker.requestId,
       ...(thinking ? { thinking } : {}),
-      ...this.webSearch(row, provider),
+      ...this.webSearch(row, wire),
     }
     this.mine(row)
     try {
@@ -5036,6 +5046,7 @@ export class Run extends DurableObject<Env> {
   ): Promise<Turn.Turn> {
     const agent = this.agentOf(row)
     const stage = Cascade.stage(agent, input.branch ?? 0)
+    const wire = Config.wireProvider(stage)
     const deadline = input.deadline
     const full: Turn.Turn = {
       ...(agent.briefFinal ? { briefFinal: true } : {}),
@@ -5069,18 +5080,11 @@ export class Run extends DurableObject<Env> {
       ...(agent.minWaitMs === undefined ? {} : { minWaitMs: agent.minWaitMs }),
       model: stage.model,
       ...(agent.orchestration ? { orchestration: agent.orchestration } : {}),
-      payer: await this.payer(
-        agent.provider === 'nanocode-pi' && !Cascade.fixing(agent, input.branch ?? 0)
-          ? Config.wireProvider(agent)
-          : stage.provider,
-      ),
+      payer: await this.payer(wire),
       ...(agent.persistFinish ? { persistFinish: true } : {}),
       prompt: input.prompt,
       ...(agent.promptVariant ? { promptVariant: agent.promptVariant } : {}),
-      provider:
-        agent.provider === 'nanocode-pi' && !Cascade.fixing(agent, input.branch ?? 0)
-          ? 'pi'
-          : stage.provider,
+      provider: Config.turnProvider(stage.provider),
       ...(agent.refusalFallback ? { refusalFallback: agent.refusalFallback } : {}),
       requestId: input.requestId,
       ...(agent.resultEffort ? { resultEffort: agent.resultEffort } : {}),
@@ -5096,7 +5100,7 @@ export class Run extends DurableObject<Env> {
       ...(agent.toolResultTokens === undefined ? {} : { toolResultTokens: agent.toolResultTokens }),
       ...(agent.verificationRequested ? { verificationRequested: true } : {}),
       ...(agent.singleVerification ? { singleVerification: true } : {}),
-      ...this.webSearch(row, stage.provider),
+      ...this.webSearch(row, wire),
       ...(agent.yieldFloorMs === undefined ? {} : { yieldFloorMs: agent.yieldFloorMs }),
       ...(agent.yieldShare === undefined ? {} : { yieldShare: agent.yieldShare }),
     }
@@ -5524,7 +5528,7 @@ export class Run extends DurableObject<Env> {
       this.keep(row, judgeRequest, body.request)
       try {
         this.mine(row)
-        const judgePayer = await this.payer(config.judge!.provider)
+        const judgePayer = await this.payer(Config.wireProvider(config.judge!))
         await Promise.all(
           requests.map((entry, index) =>
             Harness.submit(this.env, row.session + '-judge-' + index, {

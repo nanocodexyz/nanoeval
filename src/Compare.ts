@@ -1,3 +1,4 @@
+import * as Config from './Config.ts'
 import * as Installed from './Installed.ts'
 import * as Pins from './Pins.ts'
 import * as Result from './Result.ts'
@@ -116,7 +117,9 @@ export function harness(agent: Result.Attempt['agent'], nanocode?: Pins.Pins): s
   if (Installed.is(agent.provider))
     return Installed.name(agent) + ' ' + Installed.releases[agent.provider].version
   const base = nanocode ? Pins.text(nanocode) : 'nanocode'
-  return agent.provider === 'nanocode-pi' ? base + ' (pi)' : base
+  if (agent.provider === 'nanocode-pi') return base + ' (pi)'
+  if (Config.wireProvider(agent) !== agent.provider) return base + ' (' + agent.provider + ')'
+  return base
 }
 
 export function model(agent: Result.Attempt['agent']): string {

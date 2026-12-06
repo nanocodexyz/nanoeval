@@ -19,7 +19,11 @@ type Bare = {
   refusalFallback?: unknown
 }
 
-export type Stage = { model: string; provider: 'claude' | 'codex'; thinking?: string }
+export type Stage = {
+  model: string
+  provider: 'claude' | 'codex' | 'nanocode-pi'
+  thinking?: string
+}
 
 export type Usage = {
   escalated: boolean

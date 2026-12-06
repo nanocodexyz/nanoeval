@@ -4,9 +4,11 @@ import * as Fs from 'node:fs'
 import * as Path from 'node:path'
 import * as Zlib from 'node:zlib'
 import * as NanoevalCli from '../../cli/nanoeval.ts'
+import * as Compare from '../../src/Compare.ts'
 import * as Compose from '../../src/Compose.ts'
 import * as Config from '../../src/Config.ts'
 import * as Eval from '../../src/Eval.ts'
+import * as Harbor from '../../src/Harbor.ts'
 import * as HarnessBisect from '../../src/HarnessBisect.ts'
 import * as Installed from '../../src/Installed.ts'
 import * as Plans from '../../src/Plans.ts'
@@ -3333,7 +3335,7 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
           })
         }
       }
-      for (const [id, item] of [...held.entries()]) {
+      for (const [id, item] of held.entries()) {
         if (item.phase === 'session') {
           const opened = await apiJson<Protocol.Session>(world, {
             body: { claim: item.claim },
@@ -3438,6 +3440,245 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
           a.claims ?? 1,
           a.failure?.kind,
         ]),
+      }),
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallDeterminism()
+    uninstallClock()
+  }
+}
+
+export async function runCrossProviderMatrix(seed: number): Promise<ScenarioMetrics> {
+  const { worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed ^ 0x5c3055ed)
+  const clock = Clock.create(1_800_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallDeterminism = world.installDeterminism()
+  const uninstallFetch = world.installFetch(async (request) => {
+    throw new Error('unexpected external fetch in crossProviderMatrix: ' + request.url)
+  })
+  const origError = console.error
+  console.error = () => {}
+  try {
+    const recordedTurns: Record<string, unknown>[] = []
+    const sessionFaults: SimSession.SessionFaults = {
+      corruptSseProbability: 0,
+      dropSseProbability: 0,
+      events503Probability: 0,
+      handsAsObjects: false,
+      midStreamResetProbability: 0,
+      turnDurationMs: [30, 60],
+      workspaceExecErrorProbability: 0,
+    }
+    const codexLoginHeld = prng.bool(0.5)
+    const claudeLoginHeld = prng.bool(0.5)
+    const env: Record<string, unknown> = world.createEnv({
+      ANTHROPIC_API_KEY: honeytraps.anthropic,
+      ...(claudeLoginHeld ? { CLAUDE_LOGIN_URL: 'https://claude-login.example' } : {}),
+      ...(codexLoginHeld ? { CHATGPT_LOGIN_URL: 'https://chatgpt-login.example' } : {}),
+      EVALS: world.namespace('EVALS', worker.Evals),
+      OPENAI_API_KEY: honeytraps.openai,
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService(
+        SimSession.createSelfHandler({
+          env: () => env,
+          faults: sessionFaults,
+          onTurn: (body) => recordedTurns.push(body),
+          world,
+        }),
+      ),
+      SESSIONS: world.namespace(
+        'SESSIONS',
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'SESSIONS',
+          world,
+        }),
+      ),
+      TICK_MS: '100',
+      WORKSPACES: world.namespace(
+        'WORKSPACES',
+        SimSession.createSessionClass({
+          faults: sessionFaults,
+          namespace: 'WORKSPACES',
+          world,
+        }),
+      ),
+    })
+
+    const gptModel = prng.pick(['gpt-6.2-astra', 'gpt-6.2-sol'] as const)
+    const claudeModel = prng.pick([
+      'claude-opus-5-5',
+      'claude-sonnet-5-5',
+      'claude-fable-5-2',
+    ] as const)
+    const agents = [
+      NanoevalCli.parseAgent('cx-gpt=codex:' + gptModel + ':max'),
+      NanoevalCli.parseAgent('cl-gpt=claude:' + gptModel + ':max'),
+      NanoevalCli.parseAgent('pi-gpt=nanocode-pi:' + gptModel + ':max'),
+      NanoevalCli.parseAgent('cl-claude=claude:' + claudeModel + ':max'),
+      NanoevalCli.parseAgent('cx-claude=codex:' + claudeModel + ':max'),
+      NanoevalCli.parseAgent('pi-claude=nanocode-pi:' + claudeModel + ':max'),
+    ]
+
+    const { tasks } = await buildTasks(world, { count: 1, kind: 'workspace' })
+    const uploaded = await apiJson<{ version: { digest: string } }>(world, {
+      body: { dataset: 'dst-cross-provider', source: {}, tasks },
+      env,
+      method: 'POST',
+      path: '/v1/evals/dst-cross-provider',
+      worker: worker.default,
+    })
+    assert.equal(uploaded.status, 201)
+
+    const runConfig: Config.Config = {
+      agents,
+      attempts: 1,
+      budget: { modelUsd: 50, sandboxUsd: 0 },
+      eval: { name: 'dst-cross-provider', version: uploaded.data.version.digest },
+      limits: { attachSec: 60, claims: 6, leaseSec: 15, setupSec: 300, stepRetries: 3 },
+      name: 'dst-cross-provider-' + seed,
+      sandbox: {
+        backend: 'workspace',
+        disks: 'keep',
+        max: 0,
+        network: 'host',
+        pollMs: 50,
+        provider: 'local',
+        slots: 6,
+      },
+      webBlocklist: ['github.com'],
+    }
+    const created = await apiJson<{ attempts: number; id: string }>(world, {
+      body: runConfig,
+      env,
+      method: 'POST',
+      path: '/v1/runs',
+      worker: worker.default,
+    })
+    assert.equal(created.status, 201)
+    const runId = created.data.id
+    let finished = false
+    let results: { attempts: Result.Attempt[]; state: string } = { attempts: [], state: 'running' }
+    let steps = 0
+    const converged = await clock.runUntil(() => finished, {
+      maxMs: 60_000,
+      maxSteps: 10_000,
+      onStep: async () => {
+        steps++
+        if (steps === 3) world.evict('RUNS', runId)
+        if (steps % 4 === 0) {
+          const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+            env,
+            path: '/v1/runs/' + runId + '/results',
+            worker: worker.default,
+          })
+          if (polled.status === 200 && polled.data.state === 'finished') {
+            results = polled.data
+            finished = true
+          }
+        }
+      },
+    })
+    assert.equal(converged, true, 'crossProviderMatrix did not converge')
+    const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
+      expectedCount: 6,
+      results,
+      runId,
+    })
+    assert.equal(recordedTurns.length, 6)
+    const serializedTurns = JSON.stringify(recordedTurns)
+    const serializedResults = JSON.stringify(results)
+    for (const secret of Object.values(honeytraps)) {
+      assert.equal(serializedTurns.includes(secret), false, 'honeytrap leaked in turns')
+      assert.equal(serializedResults.includes(secret), false, 'honeytrap leaked in results')
+    }
+
+    const expectedTurn = (
+      harnessProvider: 'claude' | 'codex' | 'pi',
+      model: string,
+      wire: 'claude' | 'codex',
+    ) => {
+      const found = recordedTurns.find(
+        (turn) => turn['provider'] === harnessProvider && turn['model'] === model,
+      )
+      assert.ok(found, 'missing turn for ' + harnessProvider + ':' + model)
+      assert.equal(found['thinking'], 'max')
+      const expectedPayer =
+        wire === 'codex'
+          ? codexLoginHeld
+            ? undefined
+            : 'deployment'
+          : claudeLoginHeld
+            ? undefined
+            : 'deployment'
+      assert.equal(found['payer'], expectedPayer)
+      assert.equal(found['web_search'], wire === 'codex' ? false : undefined)
+    }
+    expectedTurn('codex', gptModel, 'codex')
+    expectedTurn('claude', gptModel, 'codex')
+    expectedTurn('pi', gptModel, 'codex')
+    expectedTurn('claude', claudeModel, 'claude')
+    expectedTurn('codex', claudeModel, 'claude')
+    expectedTurn('pi', claudeModel, 'claude')
+
+    const compared = Compare.arms([
+      {
+        attempts: results.attempts,
+        eval: { name: 'dst-cross-provider', version: uploaded.data.version.digest },
+        id: runId,
+        name: runConfig.name,
+        state: 'finished',
+      },
+    ])
+    assert.equal(compared.length, 6)
+    const harnessByAgent = Object.fromEntries(compared.map((arm) => [arm.agent, arm.harness]))
+    assert.deepEqual(harnessByAgent, {
+      'cl-claude': 'nanocode',
+      'cl-gpt': 'nanocode (claude)',
+      'cx-claude': 'nanocode (codex)',
+      'cx-gpt': 'nanocode',
+      'pi-claude': 'nanocode (pi)',
+      'pi-gpt': 'nanocode (pi)',
+    })
+    for (const attempt of results.attempts) {
+      const trial = Harbor.trial(attempt, {
+        job: { finishedAt: clock.now(), id: runId, name: runConfig.name, startedAt: 1000 },
+        source: 'dst-cross-provider@' + uploaded.data.version.digest,
+        uri: 'file:///job/' + attempt.task.name + '__' + attempt.agent.id + '__1',
+        version: '0.1.0',
+      })
+      const expectedHarbor =
+        Config.wireProvider(attempt.agent) === 'claude' ? 'anthropic' : 'openai'
+      const agentInfo = trial['agent_info'] as {
+        model_info: { provider: string } | null
+      }
+      assert.equal(agentInfo.model_info?.provider, expectedHarbor)
+    }
+    assert.deepEqual(world.violations, [])
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: results.attempts.length,
+      doEvictions,
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'cross-provider-matrix',
+      staleClaimsFenced: 0,
+      traceHash: sha256Short({
+        claudeLoginHeld,
+        claudeModel,
+        codexLoginHeld,
+        gptModel,
+        harnessByAgent,
+        turns: recordedTurns
+          .map((t) => [t['provider'], t['model'], t['payer'] ?? null, t['web_search'] ?? null])
+          .sort(),
       }),
     }
   } finally {

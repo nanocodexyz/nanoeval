@@ -273,8 +273,10 @@ export function missing(
 }
 
 export function credentials(input: {
-  agents: readonly Pick<Config.Agent, 'api' | 'id' | 'provider'>[]
-  judge?: Pick<Config.Judge, 'provider'>
+  agents: readonly (Pick<Config.Agent, 'api' | 'id' | 'provider'> & {
+    model?: string | undefined
+  })[]
+  judge?: Pick<Config.Judge, 'provider'> & { model?: string | undefined }
   logins: { claude?: string; codex?: string }
   variables: Record<string, string | undefined>
 }): (keyof typeof keys)[] {
@@ -284,8 +286,10 @@ export function credentials(input: {
     const provider = Config.wireProvider(agent)
     wanted.set(provider, [...(wanted.get(provider) ?? []), 'the agent ' + agent.id])
   }
-  if (input.judge)
-    wanted.set(input.judge.provider, [...(wanted.get(input.judge.provider) ?? []), 'the judge'])
+  if (input.judge) {
+    const provider = Config.wireProvider(input.judge)
+    wanted.set(provider, [...(wanted.get(provider) ?? []), 'the judge'])
+  }
   const served: (keyof typeof keys)[] = []
   for (const [provider, users] of wanted) {
     if (input.logins[provider]) served.push(provider)

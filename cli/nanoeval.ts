@@ -1331,7 +1331,7 @@ export function parseAgent(text: string): Config.Agent {
       ? 'codex'
       : claudeDirect || claudeCodeMode
         ? 'claude'
-        : (installed?.kind ?? (match[2] as 'claude')),
+        : (installed?.kind ?? (match[2] as 'claude' | 'nanocode-pi')),
     ...nativeDefaults,
     ...(thinking ? { thinking } : {}),
     ...parsedOptions,
@@ -4092,14 +4092,32 @@ async function main(
                   provider: Config.wireProvider(agent),
                 },
                 ...(agent.fixProvider
-                  ? [{ name: 'the fix of ' + agent.id, provider: agent.fixProvider }]
+                  ? [
+                      {
+                        name: 'the fix of ' + agent.id,
+                        provider: Config.wireProvider({
+                          model: agent.fixModel,
+                          provider: agent.fixProvider,
+                        }),
+                      },
+                    ]
                   : []),
                 ...(agent.verifierProvider
-                  ? [{ name: 'the verifier of ' + agent.id, provider: agent.verifierProvider }]
+                  ? [
+                      {
+                        name: 'the verifier of ' + agent.id,
+                        provider: Config.wireProvider({
+                          model: Picker.model(agent),
+                          provider: agent.verifierProvider,
+                        }),
+                      },
+                    ]
                   : []),
               ],
         ),
-        ...(config.judge ? [{ name: 'the judge', provider: config.judge.provider }] : []),
+        ...(config.judge
+          ? [{ name: 'the judge', provider: Config.wireProvider(config.judge) }]
+          : []),
       ],
     })
     if (unserved) throw new Error(unserved)

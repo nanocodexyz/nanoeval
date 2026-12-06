@@ -459,15 +459,24 @@ export function isSession(
   return provider === 'claude' || provider === 'codex' || provider === 'nanocode-pi'
 }
 
+const claudeModel = /^(anthropic\/)?(claude|opus|sonnet|haiku|fable|mythos)/i
+const codexModel = /^(openai\/)?(gpt-|o1|o3|o4|codex)/i
+
 export function wireProvider(
   agent: Pick<Agent, 'api' | 'provider'> & { model?: string | undefined },
 ): 'claude' | 'codex' {
   if (Installed.is(agent.provider)) return Installed.provider(agent.provider, agent.api)
-  if (agent.provider === 'nanocode-pi')
-    return !agent.model || /^(claude|opus|sonnet|haiku|fable)/i.test(agent.model)
-      ? 'claude'
-      : 'codex'
+  if (isSession(agent.provider) && agent.model) {
+    if (claudeModel.test(agent.model)) return 'claude'
+    if (codexModel.test(agent.model)) return 'codex'
+  }
   return agent.provider === 'codex' ? 'codex' : 'claude'
+}
+
+export function turnProvider(
+  provider: 'claude' | 'codex' | 'nanocode-pi',
+): 'claude' | 'codex' | 'pi' {
+  return provider === 'nanocode-pi' ? 'pi' : provider
 }
 
 export function harness(agent: Pick<Agent, 'provider'>): Harness {
@@ -972,21 +981,33 @@ export function parse(value: unknown): Config {
       ? [
           ...agents.flatMap((agent) => {
             const resolved = agent.provider === 'oracle' ? 'oracle' : wireProvider(agent)
+            const fix = agent.fixProvider
+              ? wireProvider({ model: agent.fixModel, provider: agent.fixProvider })
+              : undefined
+            const verifier = agent.verifierProvider
+              ? wireProvider({ model: Picker.model(agent), provider: agent.verifierProvider })
+              : undefined
             return [
               {
                 id: agent.id,
-                provider:
-                  resolved === 'claude' || resolved === 'oracle' ? resolved : agent.provider,
+                label: Installed.is(agent.provider) ? agent.provider : resolved,
+                provider: resolved,
               },
-              ...(agent.fixProvider
-                ? [{ id: agent.id + ' fix', provider: agent.fixProvider }]
-                : []),
-              ...(agent.verifierProvider
-                ? [{ id: agent.id + ' verifier', provider: agent.verifierProvider }]
+              ...(fix ? [{ id: agent.id + ' fix', label: fix, provider: fix }] : []),
+              ...(verifier
+                ? [{ id: agent.id + ' verifier', label: verifier, provider: verifier }]
                 : []),
             ]
           }),
-          ...(judge ? [{ id: 'the judge', provider: judge.provider as string }] : []),
+          ...(judge
+            ? [
+                {
+                  id: 'the judge',
+                  label: wireProvider(judge),
+                  provider: wireProvider(judge) as string,
+                },
+              ]
+            : []),
         ].find((agent) => agent.provider !== 'claude' && agent.provider !== 'oracle')
       : undefined
   if (unpaid)
@@ -994,7 +1015,7 @@ export function parse(value: unknown): Config {
       'payer plan pays for claude agents with the Claude plan signed in on the Worker, and ' +
         unpaid.id +
         ' is ' +
-        unpaid.provider,
+        unpaid.label,
     )
 
   let webBlocklist: Blocklist.List | undefined
