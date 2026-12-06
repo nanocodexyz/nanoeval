@@ -1629,6 +1629,21 @@ test('Workspace.run permits >1 MiB command output without truncating with exit 1
   assert.equal(Number(ran.stdout.trim()), 1500001)
 })
 
+test('Workspace.isTransientRuntimeError identifies Cloudflare Worker isolate resets and cancellations', () => {
+  assert.equal(Workspace.isTransientRuntimeError(new Error('Worker exceeded memory limit.')), true)
+  assert.equal(
+    Workspace.isTransientRuntimeError(
+      new Error(
+        "The Workers runtime canceled this request because it detected that your Worker's code had hung and would never generate a response.",
+      ),
+    ),
+    true,
+  )
+  assert.equal(Workspace.isTransientRuntimeError(new Error('Network connection lost.')), true)
+  assert.equal(Workspace.isTransientRuntimeError({ message: 'reset', retryable: true }), true)
+  assert.equal(Workspace.isTransientRuntimeError(new Error('invalid JSON payload')), false)
+})
+
 test('Workspace.defaultMaxMemoryBytes caps Worker PythonSci isolates at 80 MiB and gives host 256 MiB', async () => {
   assert.equal(Workspace.defaultMaxMemoryBytes(), 256 * 1024 * 1024)
   assert.equal(

@@ -2331,6 +2331,21 @@ export class Run extends DurableObject<Env> {
     }
   }
 
+  private async retryHarness<T>(run: () => Promise<T>): Promise<T> {
+    let last: unknown
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await run()
+      } catch (error) {
+        last = error
+        if (!(error instanceof Harness.RequestError) || !error.retryable || attempt === 2)
+          throw error
+        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)))
+      }
+    }
+    throw last
+  }
+
   private async advance(claimed: Ledger.Attempt): Promise<void> {
     const task = this.task(claimed.task)
     const name = claimed.session!
@@ -2347,7 +2362,7 @@ export class Run extends DurableObject<Env> {
         (task.environment.dirs?.length ?? 0) > 0 ||
         Object.keys(seeded.env).length > 0
       )
-        await Harness.exec(env, { exec: seeded, name })
+        await this.retryHarness(() => Harness.exec(env, { exec: seeded, name }))
     }
     let row = this.mine(claimed)
     if (row.phase === 'claimed' || row.phase === 'attach') {
@@ -2359,7 +2374,9 @@ export class Run extends DurableObject<Env> {
     if (row.phase === 'run') {
       if (oracle) {
         const solution = await this.blob(task.solution!.archive)
-        const solved = await Harness.exec(env, { exec: Workspace.solve({ solution, task }), name })
+        const solved = await this.retryHarness(() =>
+          Harness.exec(env, { exec: Workspace.solve({ solution, task }), name }),
+        )
         this.keep(
           row,
           'agent/oracle.txt',
@@ -2375,7 +2392,18 @@ export class Run extends DurableObject<Env> {
         const pollMs = Math.max(50, this.config().sandbox.pollMs)
         for (;;) {
           const before = Date.now()
-          const state = await this.agent(this.mine(row), { waitMs: hold })
+          let state: Protocol.Agent
+          try {
+            state = await this.agent(this.mine(row), { waitMs: hold })
+          } catch (error) {
+            if (error instanceof Harness.RequestError && error.retryable) {
+              const latest = this.mine(row)
+              if (latest.deadline_at !== null && Date.now() > latest.deadline_at) throw error
+              await new Promise((resolve) => setTimeout(resolve, Math.max(pollMs, 500)))
+              continue
+            }
+            throw error
+          }
           if (state.state === 'completed') said = state.message
           if (state.state === 'completed' || state.state === 'timeout') break
           if (state.state === 'failed') {
@@ -2405,15 +2433,17 @@ export class Run extends DurableObject<Env> {
     let answered = this.textArtifact(row.id, judgeResponse)
     let ran: Workspace.Ran | undefined
     if (this.mine(row).phase === 'verify' && answered === undefined) {
-      ran = await Harness.exec(env, {
-        exec: Workspace.verifier({
-          ...(verifierEnvironment ? { environment: verifierEnvironment } : {}),
-          message: said,
-          task,
-          tests,
+      ran = await this.retryHarness(() =>
+        Harness.exec(env, {
+          exec: Workspace.verifier({
+            ...(verifierEnvironment ? { environment: verifierEnvironment } : {}),
+            message: said,
+            task,
+            tests,
+          }),
+          name,
         }),
-        name,
-      })
+      )
       const ask = task.verifier.judge && config.judge ? Workspace.judgeRequest(ran) : undefined
       if (ask !== undefined) {
         const first = await this.judge(this.mine(row), { request: ask })
@@ -2445,16 +2475,18 @@ export class Run extends DurableObject<Env> {
       }
     }
     if (answered !== undefined || ran === undefined)
-      ran = await Harness.exec(env, {
-        exec: Workspace.verifier({
-          ...(verifierEnvironment ? { environment: verifierEnvironment } : {}),
-          ...(answered === undefined ? {} : { judgeResponse: answered }),
-          message: said,
-          task,
-          tests,
+      ran = await this.retryHarness(() =>
+        Harness.exec(env, {
+          exec: Workspace.verifier({
+            ...(verifierEnvironment ? { environment: verifierEnvironment } : {}),
+            ...(answered === undefined ? {} : { judgeResponse: answered }),
+            message: said,
+            task,
+            tests,
+          }),
+          name,
         }),
-        name,
-      })
+      )
     const current = this.mine(row)
     for (const [file, data] of ran.collected)
       this.keep(current, 'verifier/' + file, Bytes.fromBase64(data))
@@ -4769,7 +4801,9 @@ export class Run extends DurableObject<Env> {
     }
     this.mine(row)
     try {
-      const report = await Harness.submit(this.sessions(row), input.session, turn)
+      const report = await this.retryHarness(() =>
+        Harness.submit(this.sessions(row), input.session, turn),
+      )
       this.keep(
         row,
         Turn.record,

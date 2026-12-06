@@ -60,12 +60,23 @@ async function call(
   // so AgentRuntime runs in horizontally-scaled Worker isolates while the Session DO
   // remains thin and SQLite-only (zero WASM, zero model fetches in DOs).
   const prefix = workspaced.has(env) ? '/workspaces' : ''
-  return env.SELF.fetch(
-    new Request('https://nanoeval.internal' + prefix + session(name) + suffix, {
-      ...init,
-      headers,
-    }),
-  )
+  try {
+    return await env.SELF.fetch(
+      new Request('https://nanoeval.internal' + prefix + session(name) + suffix, {
+        ...init,
+        headers,
+      }),
+    )
+  } catch (error) {
+    if (Workspace.isTransientRuntimeError(error)) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new RequestError('session request failed transiently: ' + detail, {
+        retryable: true,
+        status: 503,
+      })
+    }
+    throw error
+  }
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -271,11 +282,21 @@ export async function exec(
 ): Promise<Workspace.Ran> {
   if (!workspaced.has(env)) throw new RequestError('only a workspace session runs commands itself')
   const stub = env.SESSIONS.get(env.SESSIONS.idFromName(JSON.stringify([account, input.name])))
-  return json<Workspace.Ran>(
-    await stub.fetch('https://workspace.internal' + Workspace.execPath, {
+  let response: Response
+  try {
+    response = await stub.fetch('https://workspace.internal' + Workspace.execPath, {
       body: JSON.stringify(input.exec),
       method: 'POST',
-    }),
-    'running in the workspace',
-  )
+    })
+  } catch (error) {
+    if (Workspace.isTransientRuntimeError(error)) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new RequestError('running in the workspace failed transiently: ' + detail, {
+        retryable: true,
+        status: 503,
+      })
+    }
+    throw error
+  }
+  return json<Workspace.Ran>(response, 'running in the workspace')
 }
