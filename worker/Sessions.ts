@@ -71,7 +71,10 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
       const planOnly = dispatch.payer === 'plan'
       const planVault =
         name === 'claude' &&
-        (planOnly || (dispatch.subscription && (await Plans.defaultClaudePlan(env))))
+        (planOnly ||
+          (dispatch.subscription &&
+            !env.CLAUDE_LOGIN_URL &&
+            ((await Plans.defaultClaudePlan(env)) || (await Plans.ready(env)))))
       const login = dispatch.subscription && !planVault && !planOnly && Logins.held(env, name)
       const signed = planOnly || (dispatch.subscription && !login)
       let target = request.url
@@ -243,7 +246,14 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
           }
         }
       }
-      const relay = (to: { headers: Headers; url: string }) =>
+      if ((signed || login) && (name === 'claude' || name === 'codex')) {
+        body = Proxy.planBody({
+          body,
+          path: source.pathname.replace(/^\/+/, ''),
+          provider: name,
+        })
+      }
+      const relay = (to: { headers: Headers; retry?: boolean; url: string }) =>
         Meter.relay({
           body,
           ...(workersAi ? { cost: false as const } : {}),
@@ -253,7 +263,8 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
               ? { fetch: (url: string, init: RequestInit) => relayed(new Request(url, init)) }
               : {}),
           headers: to.headers,
-          hooks: signed || login ? Meter.rejecting(hooks) : hooks,
+          hooks:
+            signed || login ? (to.retry ? Meter.retrying(hooks) : Meter.rejecting(hooks)) : hooks,
           method: request.method,
           provider: name,
           signal: request.signal,
@@ -263,7 +274,8 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
       try {
         if (login)
           return await Logins.send({
-            attempt: (held) => relay({ headers: carrying(held), url: target }),
+            attempt: (held, retry) =>
+              relay({ headers: carrying(held), ...(retry ? { retry } : {}), url: target }),
             credential,
           })
         return await Plans.send(Vault.vault(env), {

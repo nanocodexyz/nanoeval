@@ -922,7 +922,7 @@ export class Run extends DurableObject<Env> {
 
   private async payer(provider: 'claude' | 'codex'): Promise<Config.Payer | undefined> {
     if (this.config().payer === 'plan') return 'plan'
-    if (provider === 'claude' && (await Plans.defaultClaudePlan(this.env))) return 'plan'
+    if (provider === 'claude' && (await Plans.preferredClaudePlan(this.env))) return 'plan'
     return Logins.held(this.env, provider) ? undefined : 'deployment'
   }
 
@@ -2518,7 +2518,7 @@ export class Run extends DurableObject<Env> {
       ...Model.paid(this.env, {
         plan:
           this.config().payer === 'plan' ||
-          (provider === 'claude' && (await Plans.defaultClaudePlan(this.env))),
+          (provider === 'claude' && (await Plans.preferredClaudePlan(this.env))),
         provider,
       }),
       ...reported,

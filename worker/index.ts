@@ -46,7 +46,7 @@ export default {
         protocol: Protocol.version,
       } satisfies Protocol.Version)
     if (resource === 'routes') {
-      const claudePlan = await Plans.defaultClaudePlan(env)
+      const claudePlan = await Plans.preferredClaudePlan(env)
       return json({
         claude: Model.paid(env, { plan: claudePlan, provider: 'claude' }) ?? null,
         codex: Model.paid(env, { plan: false, provider: 'codex' }) ?? null,

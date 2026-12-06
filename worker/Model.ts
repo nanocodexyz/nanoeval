@@ -106,7 +106,7 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
   if (chat && model?.startsWith('@cf/'))
     return bound(env, { at, body: chat, hooks: input.hooks, model, request })
   const planVault =
-    provider === 'claude' && (Boolean(input.plan) || (await Plans.defaultClaudePlan(env)))
+    provider === 'claude' && (Boolean(input.plan) || (await Plans.preferredClaudePlan(env)))
   if (input.plan && !planVault) {
     const message = 'no ' + provider + ' plan vault is configured'
     await input.hooks.settle({ at, ms: Date.now() - at, refusal: 'plan', status: 401 })
@@ -146,7 +146,7 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
           Meter.relay({
             body,
             headers: to.headers,
-            hooks: Meter.rejecting(input.hooks),
+            hooks: to.retry ? Meter.retrying(input.hooks) : Meter.rejecting(input.hooks),
             method: request.method,
             provider: 'claude',
             url: to.url,

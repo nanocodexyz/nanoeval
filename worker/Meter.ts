@@ -63,6 +63,14 @@ export function rejecting(hooks: Hooks): Hooks {
   }
 }
 
+export function retrying(hooks: Hooks): Hooks {
+  return {
+    ...hooks,
+    settle: (outcome) =>
+      hooks.settle(outcome.status === 401 ? { ...outcome, again: true } : outcome),
+  }
+}
+
 export function routed(hooks: Hooks, route: Route): Hooks {
   return { ...hooks, settle: (outcome) => hooks.settle({ ...outcome, route }) }
 }

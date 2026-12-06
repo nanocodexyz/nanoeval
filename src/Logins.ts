@@ -105,7 +105,7 @@ export declare namespace headers {
 
 export async function send(input: send.Input): Promise<Response> {
   const first = await input.credential()
-  const response = await input.attempt(first)
+  const response = await input.attempt(first, true)
   const rejected = token(first)
   if (response.status !== 401 || rejected === undefined) return response
   let second: Headers
@@ -117,12 +117,12 @@ export async function send(input: send.Input): Promise<Response> {
   }
   if (token(second) === rejected) return response
   await response.body?.cancel()
-  return input.attempt(second)
+  return input.attempt(second, false)
 }
 
 export declare namespace send {
   type Input = {
-    attempt(headers: Headers): Promise<Response>
+    attempt(headers: Headers, retry?: boolean): Promise<Response>
     credential(rejected?: string): Promise<Headers>
   }
 }

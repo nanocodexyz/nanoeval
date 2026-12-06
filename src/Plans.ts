@@ -66,6 +66,15 @@ export async function defaultClaudePlan(
   return ready(env, name)
 }
 
+export async function preferredClaudePlan(
+  env: VaultVariables & { CLAUDE_CODE_OAUTH_TOKEN?: string },
+  name: string = defaultAccount,
+): Promise<boolean> {
+  if (env.CLAUDE_LOGIN_URL) return false
+  if (await defaultClaudePlan(env, name)) return true
+  return Boolean(env.CLAUDE_CODE_OAUTH_TOKEN) && (await ready(env, name))
+}
+
 export const tables = [
   `CREATE TABLE IF NOT EXISTS plan_records (
     key TEXT PRIMARY KEY,
@@ -150,23 +159,27 @@ function unusable(error: unknown): never {
 
 export async function send(plans: Account, input: send.Input): Promise<Response> {
   const url = target(Egress.destination('claude', input.endpoint).toString(), input.url)
-  const attempt = async () => {
+  const attempt = async (retry: boolean) => {
     const injection = await plans.inject('claude').catch(unusable)
-    const response = await input.relay({ headers: Egress.headers(input.headers, injection), url })
+    const response = await input.relay({
+      headers: Egress.headers(input.headers, injection),
+      retry,
+      url,
+    })
     return { injection, response }
   }
-  const first = await attempt()
+  const first = await attempt(true)
   if (first.response.status !== 401) return first.response
   await first.response.body?.cancel()
   await plans.rejected('claude', { generation: first.injection.generation }).catch(unusable)
-  return (await attempt()).response
+  return (await attempt(false)).response
 }
 
 export declare namespace send {
   type Input = {
     endpoint: string
     headers: Iterable<[string, string]>
-    relay(request: { headers: Headers; url: string }): Promise<Response>
+    relay(request: { headers: Headers; retry?: boolean; url: string }): Promise<Response>
     url?: string
   }
 }

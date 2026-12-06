@@ -483,3 +483,39 @@ test('Model.forward with explicit plan: true uses PlanVault even when ANTHROPIC_
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
+
+test('preferredClaudePlan beats static CLAUDE_CODE_OAUTH_TOKEN even when TEMPO_KEY or ANTHROPIC_API_KEY is set', async () => {
+  const readyVault = {
+    get: () => ({ unusable: async () => undefined }),
+    idFromName: () => ({}),
+  } as unknown as Plans.VaultNamespace
+  const envBase = { PLAN_SECRET: 'secret', PLANS: readyVault }
+
+  assert.equal(await Plans.preferredClaudePlan(envBase), true)
+  assert.equal(await Plans.preferredClaudePlan({ ...envBase, TEMPO_KEY: 'tempo-key' }), false)
+  assert.equal(
+    await Plans.preferredClaudePlan({
+      ...envBase,
+      CLAUDE_CODE_OAUTH_TOKEN: 'stale-static-token',
+      TEMPO_KEY: 'tempo-key',
+    }),
+    true,
+  )
+  assert.equal(
+    await Plans.preferredClaudePlan({
+      ...envBase,
+      ANTHROPIC_API_KEY: 'sk-ant',
+      CLAUDE_CODE_OAUTH_TOKEN: 'stale-static-token',
+    }),
+    true,
+  )
+  assert.equal(
+    await Plans.preferredClaudePlan({
+      ...envBase,
+      CLAUDE_CODE_OAUTH_TOKEN: 'stale-static-token',
+      CLAUDE_LOGIN_URL: 'http://127.0.0.1:9999',
+      TEMPO_KEY: 'tempo-key',
+    }),
+    false,
+  )
+})
