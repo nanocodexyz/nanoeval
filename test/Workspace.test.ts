@@ -1655,6 +1655,15 @@ test('Workspace.isTransientRuntimeError identifies Cloudflare Worker isolate res
     true,
   )
   assert.equal(Workspace.isTransientRuntimeError(new Error('turn requires reopen')), true)
+  assert.equal(
+    Workspace.isTransientRuntimeError(
+      new Error(
+        'Durable Object storage operation exceeded timeout which caused object to be reset.',
+      ),
+    ),
+    true,
+  )
+  assert.equal(Workspace.isTransientRuntimeError(new Error('Durable Object is overloaded.')), true)
   assert.equal(Workspace.isTransientRuntimeError({ message: 'reset', retryable: true }), true)
   assert.equal(Workspace.isTransientRuntimeError(new Error('invalid JSON payload')), false)
 })
