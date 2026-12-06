@@ -595,3 +595,32 @@ test('Proxy.generates, Proxy.metered, and Proxy.planBody cover backend-api/codex
   assert.equal(normalized['max_output_tokens'], undefined)
   assert.equal(normalized['store'], false)
 })
+
+test('Proxy.egressProvider and Config.wireProvider handle all cross-provider pairs', () => {
+  assert.equal(
+    Proxy.egressProvider('claude', new URL('https://chatgpt.com/backend-api/codex/responses')),
+    'codex',
+  )
+  assert.equal(
+    Proxy.egressProvider('claude', new URL('https://api.openai.com/v1/responses')),
+    'codex',
+  )
+  assert.equal(
+    Proxy.egressProvider('codex', new URL('https://api.anthropic.com/v1/messages?beta=true')),
+    'claude',
+  )
+  assert.equal(
+    Proxy.egressProvider('pi', new URL('https://chatgpt.com/backend-api/codex/responses')),
+    'codex',
+  )
+  assert.equal(
+    Proxy.egressProvider('pi', new URL('https://api.anthropic.com/v1/messages')),
+    'claude',
+  )
+
+  assert.equal(Config.wireProvider({ model: 'gpt-6.2-astra', provider: 'claude' }), 'codex')
+  assert.equal(Config.wireProvider({ model: 'gpt-6.2-sol', provider: 'claude' }), 'codex')
+  assert.equal(Config.wireProvider({ model: 'claude-opus-5-5', provider: 'codex' }), 'claude')
+  assert.equal(Config.wireProvider({ model: 'claude-sonnet-5-5', provider: 'codex' }), 'claude')
+  assert.equal(Config.wireProvider({ model: 'claude-fable-5-2', provider: 'codex' }), 'claude')
+})

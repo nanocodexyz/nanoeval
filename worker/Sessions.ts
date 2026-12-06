@@ -52,6 +52,19 @@ async function agentOf(env: Env, session: Proxy.Session): Promise<Config.Agent> 
   return answer.json<Config.Agent>()
 }
 
+export function subscriptionWireProvider(
+  provider: 'claude' | 'codex' | 'pi',
+  model?: string,
+): Proxy.Provider | undefined {
+  if (model) {
+    return Config.wireProvider({
+      model,
+      provider: provider === 'pi' ? 'nanocode-pi' : provider,
+    })
+  }
+  return provider === 'pi' ? undefined : provider
+}
+
 export const revision =
   (bound as Env).NANOCODE_TS_REVISION || Pins.pinned(manifest.dependencies['nanocode-ts'])
 
@@ -62,12 +75,7 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
       if (requested === 'antigravity') return refuse('no ' + requested + ' credential is set')
       const headers = new Headers(request.headers)
       const source = new URL(request.url)
-      const name: Proxy.Provider =
-        requested === 'pi'
-          ? source.hostname === 'api.anthropic.com' || source.pathname.includes('/v1/messages')
-            ? 'claude'
-            : 'codex'
-          : requested
+      const name: Proxy.Provider = Proxy.egressProvider(requested, source)
       const planOnly = dispatch.payer === 'plan'
       const planVault =
         name === 'claude' &&
@@ -75,8 +83,11 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
           (dispatch.subscription &&
             !env.CLAUDE_LOGIN_URL &&
             ((await Plans.defaultClaudePlan(env)) || (await Plans.ready(env)))))
-      const login = dispatch.subscription && !planVault && !planOnly && Logins.held(env, name)
-      const signed = planOnly || (dispatch.subscription && !login)
+      const login =
+        (dispatch.subscription || (planOnly && name === 'codex')) &&
+        !planVault &&
+        Logins.held(env, name)
+      const signed = (planOnly && !login) || (dispatch.subscription && !login)
       let target = request.url
       const workersAi = Proxy.workersAi(request.url, env.WORKERS_AI_GATEWAY_URL)
 
@@ -319,16 +330,12 @@ const options: App.create.Options<Env> = {
   },
   subscription: async (_account, env, provider, model?: string) => {
     if (provider === 'antigravity') return false
-    if (provider === 'pi') {
-      if (model) {
-        const wire = /^(claude|opus|sonnet|haiku|fable)/i.test(model) ? 'claude' : 'codex'
-        return wire === 'claude'
-          ? Logins.held(env, 'claude') || (await Plans.ready(env))
-          : Logins.held(env, 'codex')
-      }
+    const wire = subscriptionWireProvider(provider, model)
+    if (!wire)
       return Logins.held(env, 'claude') || Logins.held(env, 'codex') || (await Plans.ready(env))
-    }
-    return Logins.held(env, provider) || (provider === 'claude' && (await Plans.ready(env)))
+    return wire === 'claude'
+      ? Logins.held(env, 'claude') || (await Plans.ready(env))
+      : Logins.held(env, 'codex')
   },
 }
 

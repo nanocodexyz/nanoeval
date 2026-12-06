@@ -171,6 +171,22 @@ function canonicalPath(provider: Provider, path: string): string {
   return clean
 }
 
+export function egressProvider(
+  requested: 'claude' | 'codex' | 'pi',
+  source: Pick<URL, 'hostname' | 'pathname'>,
+): Provider {
+  if (source.hostname === 'api.anthropic.com' || source.pathname.includes('/v1/messages'))
+    return 'claude'
+  if (
+    source.hostname === 'api.openai.com' ||
+    source.hostname === 'chatgpt.com' ||
+    source.pathname.includes('/responses') ||
+    source.pathname.includes('/chat/completions')
+  )
+    return 'codex'
+  return requested === 'codex' ? 'codex' : 'claude'
+}
+
 export function generates(provider: Provider, path: string): boolean {
   return generations[provider].includes(canonicalPath(provider, path))
 }
