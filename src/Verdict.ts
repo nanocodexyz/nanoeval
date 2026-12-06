@@ -8,6 +8,8 @@ export const killedCode = 137
 
 export const fullPrefix = 'the slot ran out of disk while the verifier ran'
 export const emptyRewardPrefix = 'the verifier left reward.txt without a reward'
+export const baselineIncompletePrefix =
+  'the verifier reference baseline timed out or exited abnormally'
 export const brokenPrefix = 'the disk of the slot failed while the verifier ran'
 export const unfetchedPrefix = 'the verifier could not download what its test.sh installs'
 export const withdrawnPrefix =
@@ -141,6 +143,8 @@ export function verifier(input: verifier.Input): {
     facts.memoryMb < input.memoryMb &&
     Boolean(facts.oom) &&
     facts.reward !== 1
+  const baselineIncomplete =
+    facts.reward !== 1 && /Incomplete benchmark: Human sample \d+ exited/i.test(input.log)
   const found: Result.Failure | undefined = short
     ? {
         at: now,
@@ -154,52 +158,61 @@ export function verifier(input: verifier.Input): {
           facts.oom +
           ' of its processes',
       }
-    : timeoutCodes.includes(facts.code)
+    : baselineIncomplete
       ? {
           at: now,
-          kind: 'verifier_timeout',
-          message: 'the verifier did not finish within ' + input.timeoutSec + ' s',
+          kind: 'environment',
+          message: baselineIncompletePrefix + ': ' + tail,
         }
-      : facts.reward === null
+      : timeoutCodes.includes(facts.code)
         ? {
             at: now,
-            ...(untested({ diskMb: facts.diskMb, tail }) ??
-              (facts.files.includes(reward)
-                ? {
-                    kind: 'environment',
-                    message:
-                      emptyRewardPrefix + ' after it exited with ' + facts.code + ': ' + tail,
-                  }
-                : facts.files.includes(rewardJson)
-                  ? {
-                      kind: 'verifier',
-                      message:
-                        'the verifier exited with ' +
-                        facts.code +
-                        ' and wrote reward.json without a number for reward: ' +
-                        tail,
-                    }
-                  : {
-                      kind: 'verifier',
-                      message:
-                        'the verifier exited with ' + facts.code + ' and wrote no reward: ' + tail,
-                    })),
+            kind: 'verifier_timeout',
+            message: 'the verifier did not finish within ' + input.timeoutSec + ' s',
           }
-        : facts.reward !== 1 && input.ctrf && !facts.files.includes(report)
+        : facts.reward === null
           ? {
               at: now,
-              ...(untested({ diskMb: facts.diskMb, tail }) ?? {
-                kind: 'verifier',
-                message:
-                  'the verifier wrote reward ' +
-                  facts.reward +
-                  ' without the test report its test.sh names, ' +
-                  report +
-                  ', so its tests did not run: ' +
-                  tail,
-              }),
+              ...(untested({ diskMb: facts.diskMb, tail }) ??
+                (facts.files.includes(reward)
+                  ? {
+                      kind: 'environment',
+                      message:
+                        emptyRewardPrefix + ' after it exited with ' + facts.code + ': ' + tail,
+                    }
+                  : facts.files.includes(rewardJson)
+                    ? {
+                        kind: 'verifier',
+                        message:
+                          'the verifier exited with ' +
+                          facts.code +
+                          ' and wrote reward.json without a number for reward: ' +
+                          tail,
+                      }
+                    : {
+                        kind: 'verifier',
+                        message:
+                          'the verifier exited with ' +
+                          facts.code +
+                          ' and wrote no reward: ' +
+                          tail,
+                      })),
             }
-          : input.earlier
+          : facts.reward !== 1 && input.ctrf && !facts.files.includes(report)
+            ? {
+                at: now,
+                ...(untested({ diskMb: facts.diskMb, tail }) ?? {
+                  kind: 'verifier',
+                  message:
+                    'the verifier wrote reward ' +
+                    facts.reward +
+                    ' without the test report its test.sh names, ' +
+                    report +
+                    ', so its tests did not run: ' +
+                    tail,
+                }),
+              }
+            : input.earlier
   const failure = found && bounded(found, input.ownSec)
   return {
     ...(failure ? { failure } : {}),

@@ -2548,7 +2548,7 @@ export class Run extends DurableObject<Env> {
 
   private metered(row: Ledger.Attempt): Atif.Usage {
     return Proxy.metered(
-      Installed.provider(this.installed(row)!, this.agentOf(row).api),
+      Config.wireProvider(this.agentOf(row)),
       this.sql
         .all(
           'SELECT path, status, usage, again FROM model_requests WHERE attempt = ? AND claim = ? ORDER BY id',
@@ -4867,6 +4867,7 @@ export class Run extends DurableObject<Env> {
           )
         this.keep(row, Preflight.artifact, body.facts)
       }
+      const turnStartedAt = Date.now()
       if (Config.isSession(agent.provider))
         for (const [branch, name] of this.branchSessions(row).entries())
           await this.ask(row, {
@@ -4875,7 +4876,7 @@ export class Run extends DurableObject<Env> {
               ? {
                   deadlineAt: Cascade.executorDeadline(agent, {
                     limitMs: task.agent.timeoutSec * 1000,
-                    startedAt: Date.now(),
+                    startedAt: turnStartedAt,
                   }),
                 }
               : {}),
@@ -4888,18 +4889,18 @@ export class Run extends DurableObject<Env> {
           })
       const now = Date.now()
       this.mine(row)
-      Timeline.add(this.sql, { at: now, attempt: row.id, name: 'attempt.agent' })
+      Timeline.add(this.sql, { at: turnStartedAt, attempt: row.id, name: 'attempt.agent' })
       this.amend(row, {
-        deadline_at: now + task.agent.timeoutSec * 1000,
+        deadline_at: turnStartedAt + task.agent.timeoutSec * 1000,
         phase: 'run',
         phase_at: now,
         timing: Ledger.mark(
           Ledger.mark(Ledger.get(this.sql, row.id)!.timing, 'agentSetup', {
-            at: now,
+            at: turnStartedAt,
             edge: 'finish',
           }),
           'agentExecution',
-          { at: now, edge: 'start' },
+          { at: turnStartedAt, edge: 'start' },
         ),
       })
       return harness === 'session'
@@ -5863,6 +5864,8 @@ export class Run extends DurableObject<Env> {
         if (agent.picker && verifierUsage.length) usage = Atif.sum([usage, ...verifierUsage])
       } catch (error) {
         kept.push(['agent/events-error.txt', message(error)])
+        const fallback = this.metered(row)
+        if (fallback.modelCalls > 0) usage = fallback
       }
     }
     if (!Ledger.current(this.sql, row)) return false

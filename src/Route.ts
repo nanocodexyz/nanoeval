@@ -93,18 +93,23 @@ function host(url: unknown): string | undefined {
 export function reported(
   events: readonly Atif.SessionEvent[],
 ): Pick<Route, 'effort' | 'host' | 'transport'> {
+  let effort: string | undefined
+  let reached: string | undefined
+  let transport: string | undefined
   for (const entry of events) {
     const event = entry.event.event
     if (entry.event.source !== 'agent' || event?.type !== 'run.started') continue
-    const { effort, transport, websocket_url: url } = event.payload
-    const reached = host(url)
-    return {
-      ...(typeof effort === 'string' && effort ? { effort } : {}),
-      ...(reached ? { host: reached } : {}),
-      ...(typeof transport === 'string' && transport ? { transport } : {}),
-    }
+    const { effort: e, transport: t, websocket_url: url } = event.payload
+    if (!effort && typeof e === 'string' && e) effort = e
+    if (!reached) reached = host(url)
+    if (!transport && typeof t === 'string' && t) transport = t
+    if (effort && reached && transport) break
   }
-  return {}
+  return {
+    ...(effort ? { effort } : {}),
+    ...(reached ? { host: reached } : {}),
+    ...(transport ? { transport } : {}),
+  }
 }
 
 export function payer(route: Pick<Route, 'payer' | 'through'>): string | undefined {

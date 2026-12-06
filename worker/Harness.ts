@@ -141,35 +141,53 @@ export async function cancel(env: Env, name: string, requestId: string): Promise
   await response.body?.cancel()
 }
 
+async function retryable<T>(run: () => Promise<T>): Promise<T> {
+  let last: unknown
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await run()
+    } catch (error) {
+      last = error
+      if (!(error instanceof RequestError) || !error.retryable || attempt === 2) throw error
+      await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)))
+    }
+  }
+  throw last
+}
+
 export async function events(
   env: Env,
   name: string,
   requestId: string,
 ): Promise<Atif.SessionEvent[]> {
-  await turn(env, name, requestId)
+  await retryable(() => turn(env, name, requestId))
   const all: Atif.SessionEvent[] = []
   let after = 0
   for (;;) {
-    const page = await json<{
-      events: Atif.SessionEvent[]
-      has_more: boolean
-      next_cursor: number
-    }>(
-      await call(env, name, '/events?after=' + after + '&limit=' + env.EVENT_PAGE_SIZE),
-      'reading events',
-    )
-    const telemetry = await json<Telemetry.Row[]>(
-      await stubOf(env, name).fetch(
-        'https://session.internal' +
-          telemetryPath +
-          '?after=' +
-          after +
-          '&through=' +
-          page.next_cursor +
-          '&last=' +
-          (page.has_more ? '0' : '1'),
+    const page = await retryable(async () =>
+      json<{
+        events: Atif.SessionEvent[]
+        has_more: boolean
+        next_cursor: number
+      }>(
+        await call(env, name, '/events?after=' + after + '&limit=' + env.EVENT_PAGE_SIZE),
+        'reading events',
       ),
-      'reading telemetry',
+    )
+    const telemetry = await retryable(async () =>
+      json<Telemetry.Row[]>(
+        await stubOf(env, name).fetch(
+          'https://session.internal' +
+            telemetryPath +
+            '?after=' +
+            after +
+            '&through=' +
+            page.next_cursor +
+            '&last=' +
+            (page.has_more ? '0' : '1'),
+        ),
+        'reading telemetry',
+      ),
     )
     all.push(...(telemetry.length ? Telemetry.merge(page.events, telemetry) : page.events))
     if (!page.has_more || page.next_cursor <= after) return all

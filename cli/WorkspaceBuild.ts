@@ -1420,7 +1420,7 @@ async function runBuild(input: Input): Promise<Built> {
   const needWordlist = usesWordlist(input.dockerfile)
   const wordlistBytes = needWordlist ? await loadWordlist(input.cache, fetchFn) : undefined
   const executableSet = new Set(input.executable ?? [])
-  const pyFiles = WorkspacePython.files().map(
+  const pyFiles = WorkspacePython.agentFiles().map(
     ([path, b64]) => [path, Bytes.fromBase64(b64)] as const,
   )
   const stageFilesystems: MemoryFileSystem.MemoryFileSystem[] = []

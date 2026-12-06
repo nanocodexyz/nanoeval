@@ -359,7 +359,7 @@ export const workspaces = App.create<Env>({
   hands: 'attached',
   workspace: {
     cwd: Workspace.defaultWorkdir,
-    files: WorkspacePython.rawFiles(),
+    files: WorkspacePython.agentRawFiles(),
     limits: { maxMemoryBytes: 64 * 1024 * 1024 },
     pythonCpuMs: 120_000,
     pythonModule: unbound,

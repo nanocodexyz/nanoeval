@@ -173,7 +173,11 @@ const disconnectedHandPatterns: readonly RegExp[] = [
   /\bno hand is selected to run this session's scripts\b/i,
   /\bthe hand is not connected to its brain\b/i,
   /\b`?hand`?\s+must be the name of an attached hand\b/i,
+  /\bremote_poll is already pending\b/i,
+  /\brunner connection failed:[^\n]*(?:nothing was dispatched|the operation was not dispatched)\b/i,
 ]
+const remoteDeadlinePattern = /\bremote operation deadline elapsed\b/i
+const wedgedDeadlineThreshold = 3
 
 const localOnlyTools = new Set(['list_agents', 'TodoWrite', 'update_plan'])
 
@@ -211,6 +215,9 @@ export function disconnectedHand(input: {
   let disconnectedCount = 0
   let lastDisconnectedIndex = -1
   let lastDisconnectedSnippet = ''
+  let trailingDeadlineCount = 0
+  let lastDeadlineIndex = -1
+  let lastDeadlineSnippet = ''
   let lastSuccessfulToolIndex = -1
   let toolIndex = 0
   for (const entry of events) {
@@ -231,26 +238,51 @@ export function disconnectedHand(input: {
       disconnectedCount++
       lastDisconnectedIndex = toolIndex
       lastDisconnectedSnippet = text.trim().slice(0, 200)
+      trailingDeadlineCount = 0
+    } else if (remoteDeadlinePattern.test(text) && (isError || status === '')) {
+      trailingDeadlineCount++
+      lastDeadlineIndex = toolIndex
+      lastDeadlineSnippet = text.trim().slice(0, 200)
     } else if (!isError && !localOnlyTools.has(toolName)) {
       lastSuccessfulToolIndex = toolIndex
+      trailingDeadlineCount = 0
     }
     toolIndex++
   }
-  if (disconnectedCount === 0 || lastSuccessfulToolIndex > lastDisconnectedIndex) return undefined
-  return {
-    at: failure?.at ?? input.at,
-    kind: 'environment',
-    message:
-      disconnectedHandPrefix +
-      ': ' +
-      disconnectedCount +
-      ' tool call' +
-      (disconnectedCount === 1 ? '' : 's') +
-      ' failed with disconnected hand (' +
-      lastDisconnectedSnippet +
-      ')' +
-      (failure ? ': ' + failure.message : ''),
+  if (disconnectedCount > 0 && lastSuccessfulToolIndex <= lastDisconnectedIndex) {
+    return {
+      at: failure?.at ?? input.at,
+      kind: 'environment',
+      message:
+        disconnectedHandPrefix +
+        ': ' +
+        disconnectedCount +
+        ' tool call' +
+        (disconnectedCount === 1 ? '' : 's') +
+        ' failed with disconnected hand (' +
+        lastDisconnectedSnippet +
+        ')' +
+        (failure ? ': ' + failure.message : ''),
+    }
   }
+  if (
+    trailingDeadlineCount >= wedgedDeadlineThreshold &&
+    lastSuccessfulToolIndex <= lastDeadlineIndex
+  ) {
+    return {
+      at: failure?.at ?? input.at,
+      kind: 'environment',
+      message:
+        disconnectedHandPrefix +
+        ': ' +
+        trailingDeadlineCount +
+        ' consecutive tool calls timed out on unresponsive remote hand (' +
+        lastDeadlineSnippet +
+        ')' +
+        (failure ? ': ' + failure.message : ''),
+    }
+  }
+  return undefined
 }
 
 export function stalled(input: {

@@ -474,7 +474,7 @@ export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec 
         ),
       ],
       ...systemWrappers,
-      ...WorkspacePython.files(),
+      ...WorkspacePython.agentFiles(),
       ...mapped(input.environment, {
         mounts: envSpec.mounts ?? [],
         workdir: envSpec.workdir,

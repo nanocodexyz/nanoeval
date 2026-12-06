@@ -3,11 +3,14 @@ import * as Bytes from './internal/Bytes.ts'
 
 export const sitePackagesRoot = '/usr/local/lib/python3.14/site-packages'
 
-const harborPackages: readonly (readonly [relativePath: string, content: string])[] = [
+const agentPackages: readonly (readonly [relativePath: string, content: string])[] = [
   [
     'lxml/__init__.py',
     'import xml.etree.ElementTree as _et\nfrom lxml import etree as _etree\nif not hasattr(_etree, "register_namespace"):\n    _etree.register_namespace = _et.register_namespace\n__version__ = "5.4.0"\n',
   ],
+]
+
+const harborPackages: readonly (readonly [relativePath: string, content: string])[] = [
   [
     'rewardkit/__init__.py',
     'import os as _os\nimport signal as _signal\nif not hasattr(_signal, "SIGALRM"):\n    _signal.SIGALRM = 14\n    _orig_signal = _signal.signal\n    def _safe_signal(sig, handler):\n        if sig == _signal.SIGALRM:\n            return None\n        return _orig_signal(sig, handler)\n    _signal.signal = _safe_signal\nif not hasattr(_signal, "alarm"):\n    _signal.alarm = lambda seconds=0: 0\nif not hasattr(_os, "chown"):\n    _os.chown = lambda path, uid, gid, **kwargs: None\nif not hasattr(_os, "fchown"):\n    _os.fchown = lambda fd, uid, gid: None\nif not hasattr(_os, "fchmod"):\n    _os.fchmod = lambda fd, mode: None\nfrom rewardkit.runner import Reward, Score, aggregate_scores, discover, run, run_multi\nfrom rewardkit.sandbox import Worker, WorkerError, WorkerResult, WorkerSetupError\nfrom rewardkit.session import criterion\n\n__all__ = ["Reward", "Score", "Worker", "WorkerError", "WorkerResult", "WorkerSetupError", "aggregate_scores", "criterion", "discover", "run", "run_multi"]\n\ndef __getattr__(name):\n    import rewardkit.criteria\n    from rewardkit.session import _factory_registry\n    if name in _factory_registry: return _factory_registry[name]\n    raise AttributeError(f"module \'rewardkit\' has no attribute {name!r}")\n',
@@ -36,10 +39,26 @@ const harborPackages: readonly (readonly [relativePath: string, content: string]
 
 const rawPackages: readonly (readonly [relativePath: string, content: string])[] = [
   ...Browser.pythonFiles(),
+  ...agentPackages,
   ...harborPackages,
 ]
 
 let cached: readonly (readonly [path: string, base64: string])[] | undefined
+let cachedAgent: readonly (readonly [path: string, base64: string])[] | undefined
+
+export function agentFiles(): readonly (readonly [path: string, base64: string])[] {
+  cachedAgent ??= agentPackages.map(([rel, content]) => [
+    sitePackagesRoot + '/' + rel,
+    Bytes.toBase64(Bytes.fromText(content)),
+  ])
+  return cachedAgent
+}
+
+export function agentRawFiles(): Record<string, string> {
+  return Object.fromEntries(
+    agentPackages.map(([rel, content]) => [sitePackagesRoot + '/' + rel, content]),
+  )
+}
 
 export function files(): readonly (readonly [path: string, base64: string])[] {
   cached ??= rawPackages.map(([rel, content]) => [
