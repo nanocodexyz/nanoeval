@@ -126,8 +126,7 @@ export function trial(attempt: Result.Attempt, options: trial.Options): Record<s
         ? null
         : {
             name: attempt.agent.model,
-            provider:
-              Config.wireProvider(attempt.agent) === 'claude' ? 'anthropic' : 'openai',
+            provider: Config.wireProvider(attempt.agent) === 'claude' ? 'anthropic' : 'openai',
           },
     },
     agent_result:

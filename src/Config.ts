@@ -450,7 +450,9 @@ export function network(sandbox: Pick<Config['sandbox'], 'backend'>): Slot.Netwo
   return sandbox.backend === 'dir' || sandbox.backend === 'workspace' ? 'host' : 'private'
 }
 
-export function isSession(provider: Agent['provider']): provider is 'claude' | 'codex' | 'nanocode-pi' {
+export function isSession(
+  provider: Agent['provider'],
+): provider is 'claude' | 'codex' | 'nanocode-pi' {
   return provider === 'claude' || provider === 'codex' || provider === 'nanocode-pi'
 }
 

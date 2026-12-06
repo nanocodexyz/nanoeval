@@ -132,7 +132,7 @@ test('an agent names a session harness or an installed command', () => {
   )
   assert.throws(
     () => Config.parse({ ...config, agents: [{ id: 'x', model: 'm', provider: 'cursor' }] }),
-    /provider must be one of claude, codex, oracle, claude-code, codex-cli, fx, goose, nanocode-claude, nanocode-codex, opencode, pi/,
+    /provider must be one of claude, codex, nanocode-pi, oracle, claude-code, codex-cli, fx, goose, nanocode-claude, nanocode-codex, opencode, pi/,
   )
   assert.throws(
     () => Config.parse({ ...config, judge: { model: 'gpt-6.1-sol', provider: 'codex-cli' } }),
