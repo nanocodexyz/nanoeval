@@ -2243,6 +2243,69 @@ export async function runPlanVaultAuth(seed: number): Promise<ScenarioMetrics> {
       'defaultClaudePlan must be false when CLAUDE_LOGIN_URL is present',
     )
 
+    if (sessions.egress) {
+      const egress = sessions.egress(env)
+      const piClaude = await egress.fetch(
+        new Request('https://egress.internal/model', {
+          body: JSON.stringify({
+            messages: [{ content: 'pi-claude', role: 'user' }],
+            model: 'claude-haiku-4-5',
+          }),
+          headers: {
+            'content-type': 'application/json',
+            'x-nanocode-model': JSON.stringify({
+              authority: { account_id: 'owner', session_id: 's1', session_name: 's1' },
+              endpoint: 'https://api.anthropic.com/v1/messages?beta=true',
+              headers: [
+                ['content-type', 'application/json'],
+                ['anthropic-beta', 'interleaved-thinking-2025-05-14'],
+              ],
+              origin: null,
+              payer: 'plan',
+              provider: 'pi',
+              subagent: null,
+              subscription: true,
+            }),
+          },
+          method: 'POST',
+        }),
+      )
+      assert.equal(
+        piClaude.status,
+        200,
+        'Sessions.egress with provider=pi targeting Anthropic must use PlanVault, got ' +
+          piClaude.status,
+      )
+      await piClaude.body?.cancel()
+
+      const piCodex = await egress.fetch(
+        new Request('https://egress.internal/model', {
+          body: JSON.stringify({ input: 'pi-codex', model: 'gpt-6.2-sol' }),
+          headers: {
+            'content-type': 'application/json',
+            'x-nanocode-model': JSON.stringify({
+              authority: { account_id: 'owner', session_id: 's1', session_name: 's1' },
+              endpoint: 'https://api.openai.com/v1/responses',
+              headers: [['content-type', 'application/json']],
+              origin: null,
+              payer: 'plan',
+              provider: 'pi',
+              subagent: null,
+              subscription: true,
+            }),
+          },
+          method: 'POST',
+        }),
+      )
+      assert.equal(
+        piCodex.status,
+        401,
+        'Sessions.egress with provider=pi payer=plan targeting OpenAI must refuse without leaking OPENAI_API_KEY, got ' +
+          piCodex.status,
+      )
+      await piCodex.body?.cancel()
+    }
+
     assert.equal(apiKeyLeaks, 0, 'API key leaked ' + apiKeyLeaks + ' time(s)')
     assert.deepEqual(world.violations, [], 'violations: ' + world.violations.join('; '))
 

@@ -58,10 +58,16 @@ export const revision =
 export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
   Forward.create({
     fetch: async (request, dispatch) => {
-      const name = dispatch.provider ?? 'claude'
-      if (name === 'antigravity') return refuse('no ' + name + ' credential is set')
+      const requested = dispatch.provider ?? 'claude'
+      if (requested === 'antigravity') return refuse('no ' + requested + ' credential is set')
       const headers = new Headers(request.headers)
       const source = new URL(request.url)
+      const name: Proxy.Provider =
+        (requested as string) === 'pi'
+          ? source.hostname === 'api.anthropic.com' || source.pathname.includes('/v1/messages')
+            ? 'claude'
+            : 'codex'
+          : requested
       const planOnly = dispatch.payer === 'plan'
       const planVault =
         name === 'claude' &&
@@ -299,10 +305,17 @@ const options: App.create.Options<Env> = {
         : { hedge: { cap_percent: agent.hedgeCapPercent } }),
     }
   },
-  subscription: async (_account, env, provider) => {
+  subscription: async (_account, env, provider, model?: string) => {
     if (provider === 'antigravity') return false
-    if ((provider as string) === 'pi')
+    if ((provider as string) === 'pi') {
+      if (model) {
+        const wire = /^(claude|opus|sonnet|haiku|fable)/i.test(model) ? 'claude' : 'codex'
+        return wire === 'claude'
+          ? Logins.held(env, 'claude') || (await Plans.ready(env))
+          : Logins.held(env, 'codex')
+      }
       return Logins.held(env, 'claude') || Logins.held(env, 'codex') || (await Plans.ready(env))
+    }
     return Logins.held(env, provider) || (provider === 'claude' && (await Plans.ready(env)))
   },
 }

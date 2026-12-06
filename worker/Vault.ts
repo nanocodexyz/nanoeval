@@ -20,6 +20,9 @@ export class PlanVault extends DurableObject<Env> {
       secret: this.env.PLAN_SECRET ?? '',
       sql: Storage.sql(this.ctx),
       ...(this.env.CLAUDE_PLAN_URL ? { url: this.env.CLAUDE_PLAN_URL } : {}),
+    }).catch((error: unknown) => {
+      this.opened = undefined
+      throw error
     }))
   }
 
