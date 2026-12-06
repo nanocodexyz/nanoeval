@@ -140,3 +140,36 @@ test('context.notice events appear as system or user steps in the trajectory', (
   assert.ok(notice, 'no system step from context.notice')
   assert.equal(notice!.message, 'You have new instructions')
 })
+
+test('fromEvents falls back to options.model when run.started omits model', () => {
+  const trajectory = Atif.fromEvents(
+    [
+      event('input.accepted', { kind: 'prompt', request_id: 'attempt' }),
+      event('run.started', { request_id: 'attempt' }),
+      event('model.call.completed', {
+        call_index: 0,
+        model: 'claude-opus-5-5',
+        usage: {
+          input_tokens: 12469,
+          input_tokens_details: { cached_tokens: 11487, cache_write_tokens: 978 },
+          output_tokens: 151,
+        },
+      }),
+      event('assistant.message', { text: 'done' }),
+      event('run.completed', { request_id: 'attempt', status: 'completed' }),
+    ],
+    {
+      model: 'claude-opus-5-5',
+      name: 'nanocode',
+      session: 'sess-undef-model',
+      version: '1.0',
+    },
+  )
+  assert.equal(trajectory.agent.model_name, 'claude-opus-5-5')
+  const agentStep = trajectory.steps.find((s) => s.source === 'agent')
+  assert.equal(agentStep?.model_name, 'claude-opus-5-5')
+  assert.equal(agentStep?.metrics?.prompt_tokens, 12469)
+  assert.equal(agentStep?.metrics?.cached_tokens, 11487)
+  assert.equal(agentStep?.metrics?.completion_tokens, 151)
+  assert.equal(agentStep?.metrics?.extra?.['cache_write_input_tokens'], 978)
+})
