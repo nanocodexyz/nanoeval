@@ -472,3 +472,11 @@ test('disconnected hand tool errors classify as environment errors, trigger retr
     'the hand of the slot disconnected',
   )
 })
+
+test('Retry.safetyRefusal detects OpenAI policy and content_filter refusals', () => {
+  assert.equal(Retry.safetyRefusal('error code: misalignment_policy_violation'), true)
+  assert.equal(Retry.safetyRefusal('incomplete_details.reason=content_filter'), true)
+  assert.equal(Retry.safetyRefusal('cyber_policy violation'), true)
+  assert.equal(Retry.safetyRefusal('bio_policy violation'), true)
+  assert.equal(Retry.safetyRefusal('transient 502 bad gateway'), false)
+})

@@ -63,6 +63,10 @@ const denyFetch: typeof fetch = () =>
   Promise.reject(new Error('network access is disabled in this workspace'))
 
 export const rootCommands: Record<string, Command.Handler> = {
+  'apt-get': (ctx) => {
+    ctx.stderr.write('apt-get: package installation is disabled in this workspace\n')
+    return Promise.resolve(1)
+  },
   id: (ctx) => {
     const args = new Set(ctx.args)
     if (
@@ -87,15 +91,21 @@ export const rootCommands: Record<string, Command.Handler> = {
   },
 }
 const systemWrappers: readonly (readonly [path: string, base64: string])[] = (() => {
-  const py = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec python3 "$@"\n'))
+  const aptGet = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec apt-get "$@"\n'))
+  const bun = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec bun "$@"\n'))
+  const node = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec node "$@"\n'))
   const pip = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec pip "$@"\n'))
+  const py = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec python3 "$@"\n'))
   const pytest = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec python3 -m pytest "$@"\n'))
   const runuser = Bytes.toBase64(Bytes.fromText('#!/bin/sh\nexec runuser "$@"\n'))
   return [
+    ['/usr/bin/apt-get', aptGet],
     ['/usr/bin/pip', pip],
     ['/usr/bin/pip3', pip],
     ['/usr/bin/python', py],
     ['/usr/bin/python3', py],
+    ['/usr/local/bin/bun', bun],
+    ['/usr/local/bin/node', node],
     ['/usr/local/bin/pip', pip],
     ['/usr/local/bin/pip3', pip],
     ['/usr/local/bin/pytest', pytest],
@@ -672,7 +682,7 @@ export async function run(input: run.Input): Promise<Ran> {
         cwd: exec.cwd,
         fetch: activeFetch,
         fs: input.fs,
-        limits: { maxMemoryBytes: Math.floor(3.75 * 1024 ** 3), timeoutMs: exec.timeoutMs },
+        limits: { maxMemoryBytes: 64 * 1024 * 1024, timeoutMs: exec.timeoutMs },
         python,
       })
       for (const hook of exec.isolate.collect)
@@ -690,20 +700,51 @@ export async function run(input: run.Input): Promise<Ran> {
     cwd: exec.cwd,
     fetch: activeFetch,
     fs: targetFs,
-    limits: { maxMemoryBytes: Math.floor(3.75 * 1024 ** 3), timeoutMs: exec.timeoutMs },
+    limits: { maxMemoryBytes: 64 * 1024 * 1024, timeoutMs: exec.timeoutMs },
     python,
   })
-  for (const [path, data] of exec.files) {
-    const bytes = Bytes.fromBase64(data)
-    await shell.writeFile(path, bytes)
-    const explicitMode = exec.modes?.[path]
-    if (explicitMode !== undefined) {
-      await targetFs.chmod?.(path, explicitMode)
-    } else if (
-      (bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) ||
-      (bytes[0] === 0x23 && bytes[1] === 0x21)
-    ) {
-      await targetFs.chmod?.(path, 0o755)
+  if (targetFs.writeMany && exec.files.length > 0) {
+    const dirs = new Set<string>()
+    const batch: FileSystem.NewFile[] = []
+    const modes: (readonly [path: string, mode: number])[] = []
+    const now = Date.now()
+    for (const [path, data] of exec.files) {
+      const full = normalize(path)
+      const bytes = Bytes.fromBase64(data)
+      let slash = full.lastIndexOf('/')
+      while (slash > 0) {
+        dirs.add(full.slice(0, slash))
+        slash = full.lastIndexOf('/', slash - 1)
+      }
+      batch.push({ data: bytes, mtime: now, path: full })
+      const explicitMode = exec.modes?.[path]
+      if (explicitMode !== undefined) {
+        modes.push([full, explicitMode])
+      } else if (
+        (bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) ||
+        (bytes[0] === 0x23 && bytes[1] === 0x21)
+      ) {
+        modes.push([full, 0o755])
+      }
+    }
+    await targetFs.writeMany(
+      [...dirs].sort((a, b) => a.length - b.length),
+      batch,
+    )
+    for (const [path, mode] of modes) await targetFs.chmod?.(path, mode)
+  } else {
+    for (const [path, data] of exec.files) {
+      const bytes = Bytes.fromBase64(data)
+      await shell.writeFile(path, bytes)
+      const explicitMode = exec.modes?.[path]
+      if (explicitMode !== undefined) {
+        await targetFs.chmod?.(path, explicitMode)
+      } else if (
+        (bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) ||
+        (bytes[0] === 0x23 && bytes[1] === 0x21)
+      ) {
+        await targetFs.chmod?.(path, 0o755)
+      }
     }
   }
   if (exec.isolate) await copyArtifacts(input.fs, targetFs, exec.isolate.artifacts)
