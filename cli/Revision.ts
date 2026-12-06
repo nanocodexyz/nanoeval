@@ -7,7 +7,6 @@ import * as Os from 'node:os'
 import * as Path from 'node:path'
 import type * as Dataset from '../datasets/Dataset.ts'
 import * as Config from '../src/Config.ts'
-import * as Installed from '../src/Installed.ts'
 import * as Pins from '../src/Pins.ts'
 import type * as Runs from '../src/Runs.ts'
 
