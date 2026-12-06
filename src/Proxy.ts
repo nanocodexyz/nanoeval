@@ -277,34 +277,53 @@ export function planBody(input: planBody.Input): ArrayBuffer {
         return body
     }
     const block = { text: claudePlanIdentity, type: 'text' }
+    const first = Array.isArray(system)
+      ? (system[0] as { text?: unknown } | undefined)?.text
+      : undefined
+    const hasBillingHeader =
+      typeof first === 'string' && first.startsWith('x-anthropic-billing-header:')
     parsed['system'] = Array.isArray(system)
-      ? [block, ...system]
+      ? hasBillingHeader
+        ? [system[0], block, ...system.slice(1)]
+        : [block, ...system]
       : typeof system === 'string' && system
         ? [block, { text: system, type: 'text' }]
         : [block]
     return new TextEncoder().encode(JSON.stringify(parsed)).buffer as ArrayBuffer
   }
-  if (typeof parsed['instructions'] === 'string' || !Array.isArray(parsed['input'])) return body
-  const lines: string[] = []
-  const rest: unknown[] = []
-  let leading = true
-  for (const item of parsed['input']) {
-    const obj = typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : null
-    const role = obj?.['role']
-    const hasTools = obj !== null && 'tools' in obj
-    if (leading && (role === 'developer' || role === 'system') && !hasTools) {
-      const text = itemText(obj?.['content'])
-      if (text) lines.push(text)
-    } else {
-      if (!hasTools) leading = false
-      rest.push(item)
+  let mutated = false
+  if (typeof parsed['instructions'] !== 'string' && Array.isArray(parsed['input'])) {
+    const lines: string[] = []
+    const rest: unknown[] = []
+    let leading = true
+    for (const item of parsed['input']) {
+      const obj =
+        typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : null
+      const role = obj?.['role']
+      const hasTools = obj !== null && 'tools' in obj
+      if (leading && (role === 'developer' || role === 'system') && !hasTools) {
+        const text = itemText(obj?.['content'])
+        if (text) lines.push(text)
+      } else {
+        if (!hasTools) leading = false
+        rest.push(item)
+      }
+    }
+    if (lines.length) {
+      parsed['instructions'] = lines.join('\n\n')
+      parsed['input'] = rest
+      mutated = true
     }
   }
-  if (!lines.length) return body
-  parsed['instructions'] = lines.join('\n\n')
-  parsed['input'] = rest
-  parsed['store'] = false
-  delete parsed['max_output_tokens']
+  if (parsed['store'] !== false) {
+    parsed['store'] = false
+    mutated = true
+  }
+  if ('max_output_tokens' in parsed) {
+    delete parsed['max_output_tokens']
+    mutated = true
+  }
+  if (!mutated) return body
   return new TextEncoder().encode(JSON.stringify(parsed)).buffer as ArrayBuffer
 }
 
