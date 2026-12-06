@@ -90,11 +90,9 @@ test('WorkspaceCompose normalizes absolute COPY paths and Import accepts Compose
   const composeYaml = [
     'services:',
     '  main:',
-    '    build: .',
+    '    image: harborframework/terminal-bench:compose-demo-environment@sha256:' + 'a'.repeat(64),
     '  api:',
-    '    build:',
-    '      context: .',
-    '      dockerfile: api/Dockerfile',
+    '    image: harborframework/terminal-bench:compose-demo-sidecar-api@sha256:' + 'b'.repeat(64),
     '    expose:',
     '      - "8080"',
   ].join('\n')
@@ -102,7 +100,7 @@ test('WorkspaceCompose normalizes absolute COPY paths and Import accepts Compose
   const files: Record<string, Uint8Array> = {
     'environment/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /app\n'),
     'environment/api/Dockerfile': Bytes.fromText(
-      'FROM python:3.12-slim\nCOPY api/pyproject.toml /tmp/deps/\nCOPY api/server.py /srv/app/server.py\nEXPOSE 8080\n',
+      'FROM python:3.12-slim\nCOPY pyproject.toml /tmp/deps/\nCOPY server.py /srv/app/server.py\nEXPOSE 8080\n',
     ),
     'environment/api/pyproject.toml': Bytes.fromText('[project]\nname = "api"\n'),
     'environment/api/server.py': Bytes.fromText(
@@ -121,6 +119,9 @@ test('WorkspaceCompose normalizes absolute COPY paths and Import accepts Compose
         'timeout_sec = 60',
         '[environment]',
         'cpus = 1',
+        'docker_image = "harborframework/terminal-bench:compose-demo-environment@sha256:' +
+          'a'.repeat(64) +
+          '"',
         'memory_mb = 512',
         'storage_mb = 1024',
       ].join('\n') + '\n',

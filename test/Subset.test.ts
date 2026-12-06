@@ -130,12 +130,32 @@ test('terminal-bench-4.1 sandboxless subsets are sorted and canary is a subset o
   const subsets = Subset.parse(await Fs.readFile(file, 'utf8'), file)
   for (const evalName of ['terminal-bench-4.1', 'terminal-bench-4.1-workspace']) {
     const full = new Set(Subset.named(subsets, { eval: evalName, file, names: ['sandboxless'] }))
+    const live = Subset.named(subsets, { eval: evalName, file, names: ['sandboxless-live'] })
+    const worker = Subset.named(subsets, { eval: evalName, file, names: ['sandboxless-worker'] })
     const canary = Subset.named(subsets, { eval: evalName, file, names: ['sandboxless-canary'] })
-    assert.equal(full.size, 20)
+    assert.equal(full.size, 22)
+    assert.equal(live.length, 19)
+    assert.equal(worker.length, 15)
     assert.equal(canary.length, 3)
     assert.deepEqual(
       canary.filter((task) => !full.has(task)),
       [],
     )
+    assert.deepEqual(
+      worker.filter((task) => !live.includes(task)),
+      [],
+    )
   }
+  const dsLive = Subset.named(subsets, {
+    eval: 'deep-swe-1.1',
+    file,
+    names: ['sandboxless-live'],
+  })
+  const dsWorker = Subset.named(subsets, {
+    eval: 'deep-swe-1.1',
+    file,
+    names: ['sandboxless-worker'],
+  })
+  assert.deepEqual(dsLive, ['cattrs-partial-structuring-recovery', 'textual-kitty-key-phases'])
+  assert.deepEqual(dsWorker, dsLive)
 })
