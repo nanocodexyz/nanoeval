@@ -40,7 +40,7 @@ export type Env = App.Env & {
   PYTHON?: Fetcher & Partial<PythonSci.Service>
   RUN_LOCATION_HINT?: string
   RUNS: DurableObjectNamespace
-  SELF?: Fetcher
+  SELF: Fetcher
   STORE_SECRET?: string
   STORE_URL?: string
   TEMPO_GATEWAY_URL?: string
