@@ -1776,7 +1776,7 @@ async function attend(
         }
         if (
           state.state === 'running' &&
-          state.detached &&
+          (state.detached || (item.row.agent.branches ?? 1) === 1) &&
           Slot.exit(await phase(Path.join(target, 'hand.status'))) !== undefined
         ) {
           if (await gone(item)) return

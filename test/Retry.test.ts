@@ -480,3 +480,102 @@ test('Retry.safetyRefusal detects OpenAI policy and content_filter refusals', ()
   assert.equal(Retry.safetyRefusal('bio_policy violation'), true)
   assert.equal(Retry.safetyRefusal('transient 502 bad gateway'), false)
 })
+
+test('Retry.disconnectedHand classifies bare hand-not-connected Code Mode Script failed results as environment', () => {
+  assert.equal(
+    Retry.isDisconnectedHandMessage(
+      'Script failed\nOutput:\nhand is not connected; the operation was not executed',
+    ),
+    true,
+  )
+  assert.equal(Retry.isDisconnectedHandMessage('hand is not connected'), true)
+
+  // Exact prod shape: Code Mode exec returns content_blocks with status: completed + Script failed
+  const codeModeEvents = [
+    {
+      created_at: 1000,
+      event: {
+        event: {
+          payload: {
+            call_id: 'call_1',
+            result: {
+              content_blocks: [
+                { text: 'Script failed\nWall time 0.0 seconds\nOutput:\n', type: 'text' },
+                { text: 'hand is not connected; the operation was not executed', type: 'text' },
+              ],
+            },
+            status: 'completed',
+            tool: 'exec',
+          },
+          type: 'tool.result',
+        },
+        source: 'agent',
+      },
+      request_id: 'attempt',
+      seq: 1,
+    },
+  ]
+  const classified = Retry.disconnectedHand({ at: 2000, events: codeModeEvents })
+  assert.ok(classified)
+  assert.equal(classified.kind, 'environment')
+  assert.equal(Result.outcome(null, classified), 'errored')
+  assert.equal(
+    Retry.infrastructure({ failure: classified, statuses: [200] }),
+    'the hand of the slot disconnected',
+  )
+
+  // Plain string Script failed result paired with agent_timeout also classifies as environment
+  const timedOutEvents = [
+    {
+      created_at: 1000,
+      event: {
+        event: {
+          payload: {
+            call_id: 'call_2',
+            result: 'Script failed\nOutput:\nhand is not connected; the operation was not executed',
+            status: 'completed',
+            tool: 'exec',
+          },
+          type: 'tool.result',
+        },
+        source: 'agent',
+      },
+      request_id: 'attempt',
+      seq: 2,
+    },
+  ]
+  const classifiedTimeout = Retry.disconnectedHand({
+    at: 5400_000,
+    events: timedOutEvents,
+    failure: { at: 5400_000, kind: 'agent_timeout', message: 'the agent timed out after 5400 s' },
+  })
+  assert.ok(classifiedTimeout)
+  assert.equal(classifiedTimeout.kind, 'environment')
+
+  // A genuinely succeeding Script completed that happens to print the phrase is NOT misclassified
+  const benignEvents = [
+    {
+      created_at: 1000,
+      event: {
+        event: {
+          payload: {
+            call_id: 'call_3',
+            result: {
+              content_blocks: [
+                { text: 'Script completed\nWall time 0.1 seconds\nOutput:\n', type: 'text' },
+                { text: 'App.ts:1058: hand is not connected', type: 'text' },
+              ],
+            },
+            status: 'completed',
+            tool: 'exec',
+          },
+          type: 'tool.result',
+        },
+        source: 'agent',
+      },
+      request_id: 'attempt',
+      seq: 3,
+    },
+  ]
+  assert.equal(Retry.disconnectedHand({ at: 2000, events: benignEvents }), undefined)
+})

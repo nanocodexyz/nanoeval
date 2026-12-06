@@ -168,6 +168,7 @@ export function safetyRefusal(message: string): boolean {
 
 const disconnectedHandPatterns: readonly RegExp[] = [
   /\bhand\s+[`'"]?[^`'"\s]+[`'"]?\s+(?:selected for this session\s+)?is not connected\b/i,
+  /\bhand is not connected(?:\s*;\s*(?:the operation was not executed|nothing was dispatched))?\b/i,
   /\bthis session's hands are gone\b/i,
   /\bhand\s+[`'"]?[^`'"\s]+[`'"]?\s+is not attached\b/i,
   /\bno hand is selected to run this session's scripts\b/i,
@@ -194,6 +195,7 @@ function toolResultText(value: unknown): string {
   for (const key of ['error', 'message', 'output', 'text']) {
     if (typeof record[key] === 'string') return record[key]
   }
+  if ('content_blocks' in record) return toolResultText(record['content_blocks'])
   if ('content' in record) return toolResultText(record['content'])
   return JSON.stringify(value)
 }
@@ -221,29 +223,36 @@ export function disconnectedHand(input: {
   let lastSuccessfulToolIndex = -1
   let toolIndex = 0
   for (const entry of events) {
-    const envelope = entry.event
+    const envelope = entry.event as typeof entry.event & {
+      update?: { event?: { payload?: Record<string, unknown>; type?: string }; type?: string }
+    }
     const inner =
       envelope.source === 'agent' && envelope.event
         ? envelope.event
-        : envelope.type === 'tool.result'
-          ? { payload: envelope as Record<string, unknown>, type: 'tool.result' }
-          : undefined
+        : envelope.source === 'subagent' &&
+            envelope.update?.type === 'event' &&
+            envelope.update.event
+          ? envelope.update.event
+          : envelope.type === 'tool.result'
+            ? { payload: envelope as Record<string, unknown>, type: 'tool.result' }
+            : undefined
     if (!inner || inner.type !== 'tool.result') continue
     const payload = inner.payload ?? {}
     const status = String(payload['status'] ?? '').toLowerCase()
     const toolName = String(payload['tool'] ?? '')
     const text = toolResultText(payload['result'])
     const isError = status === 'error' || status === 'failed'
-    if (isDisconnectedHandMessage(text) && (isError || status === '')) {
+    const isScriptFailure = /^\s*Script failed\b/im.test(text)
+    if (isDisconnectedHandMessage(text) && (isError || status === '' || isScriptFailure)) {
       disconnectedCount++
       lastDisconnectedIndex = toolIndex
       lastDisconnectedSnippet = text.trim().slice(0, 200)
       trailingDeadlineCount = 0
-    } else if (remoteDeadlinePattern.test(text) && (isError || status === '')) {
+    } else if (remoteDeadlinePattern.test(text) && (isError || status === '' || isScriptFailure)) {
       trailingDeadlineCount++
       lastDeadlineIndex = toolIndex
       lastDeadlineSnippet = text.trim().slice(0, 200)
-    } else if (!isError && !localOnlyTools.has(toolName)) {
+    } else if (!isError && !isScriptFailure && !localOnlyTools.has(toolName)) {
       lastSuccessfulToolIndex = toolIndex
       trailingDeadlineCount = 0
     }
