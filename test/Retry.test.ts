@@ -579,3 +579,90 @@ test('Retry.disconnectedHand classifies bare hand-not-connected Code Mode Script
   ]
   assert.equal(Retry.disconnectedHand({ at: 2000, events: benignEvents }), undefined)
 })
+
+test('Retry.disconnectedHand classifies exact prod not-dispatched shape, empty sibling output, payload.error, and trailing local-only tools', () => {
+  assert.equal(
+    Retry.isDisconnectedHandMessage(
+      'Script failed\nOutput:\nhand is not connected; the operation was not dispatched',
+    ),
+    true,
+  )
+
+  // Empty sibling output string must not shadow content_blocks holding the disconnect error,
+  // and trailing brain-only subagent tools must not count as hand recovery.
+  const eventsWithEmptySiblingAndLocalTool = [
+    {
+      created_at: 1000,
+      event: {
+        event: {
+          payload: {
+            call_id: 'call_1',
+            result: {
+              content_blocks: [
+                {
+                  text: 'Script failed\nOutput:\nhand is not connected; the operation was not dispatched',
+                  type: 'text',
+                },
+              ],
+              output: '',
+            },
+            status: 'completed',
+            tool: 'exec',
+          },
+          type: 'tool.result',
+        },
+        source: 'agent',
+      },
+      request_id: 'attempt',
+      seq: 1,
+    },
+    {
+      created_at: 1100,
+      event: {
+        event: {
+          payload: {
+            call_id: 'call_2',
+            result: { agents: [] },
+            status: 'completed',
+            tool: 'wait_agent',
+          },
+          type: 'tool.result',
+        },
+        source: 'agent',
+      },
+      request_id: 'attempt',
+      seq: 2,
+    },
+  ]
+  const classified = Retry.disconnectedHand({
+    at: 2000,
+    events: eventsWithEmptySiblingAndLocalTool,
+  })
+  assert.ok(classified)
+  assert.equal(classified.kind, 'environment')
+  assert.equal(Result.outcome(null, classified), 'errored')
+
+  // Disconnect error carried on payload.error with undefined result
+  const payloadErrorEvents = [
+    {
+      created_at: 1000,
+      event: {
+        event: {
+          payload: {
+            call_id: 'call_3',
+            error: 'hand is not connected; the operation was not dispatched',
+            is_error: true,
+            tool: 'exec',
+          },
+          type: 'tool.result',
+        },
+        source: 'agent',
+      },
+      request_id: 'attempt',
+      seq: 1,
+    },
+  ]
+  const fromPayloadError = Retry.disconnectedHand({ at: 2000, events: payloadErrorEvents })
+  assert.ok(fromPayloadError)
+  assert.equal(fromPayloadError.kind, 'environment')
+})

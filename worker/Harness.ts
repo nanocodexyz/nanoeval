@@ -152,14 +152,29 @@ export async function cancel(env: Env, name: string, requestId: string): Promise
   await response.body?.cancel()
 }
 
-async function retryable<T>(run: () => Promise<T>): Promise<T> {
+const memoryLimitPattern = /Worker exceeded memory limit/i
+
+function isMemoryLimitError(error: unknown): boolean {
+  return error instanceof Error && memoryLimitPattern.test(error.message)
+}
+
+async function retryable<T>(
+  run: () => Promise<T>,
+  shouldRetry?: (error: RequestError) => boolean,
+): Promise<T> {
   let last: unknown
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       return await run()
     } catch (error) {
       last = error
-      if (!(error instanceof RequestError) || !error.retryable || attempt === 2) throw error
+      if (
+        !(error instanceof RequestError) ||
+        !error.retryable ||
+        (shouldRetry && !shouldRetry(error)) ||
+        attempt === 2
+      )
+        throw error
       await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)))
     }
   }
@@ -174,17 +189,34 @@ export async function events(
   await retryable(() => turn(env, name, requestId))
   const all: Atif.SessionEvent[] = []
   let after = 0
+  let pageSize = Math.max(1, Number(env.EVENT_PAGE_SIZE) || 128)
   for (;;) {
-    const page = await retryable(async () =>
-      json<{
-        events: Atif.SessionEvent[]
-        has_more: boolean
-        next_cursor: number
-      }>(
-        await call(env, name, '/events?after=' + after + '&limit=' + env.EVENT_PAGE_SIZE),
-        'reading events',
-      ),
-    )
+    let page: {
+      events: Atif.SessionEvent[]
+      has_more: boolean
+      next_cursor: number
+    }
+    for (;;) {
+      const limit = pageSize
+      try {
+        page = await retryable(
+          async () =>
+            json<{
+              events: Atif.SessionEvent[]
+              has_more: boolean
+              next_cursor: number
+            }>(
+              await call(env, name, '/events?after=' + after + '&limit=' + limit),
+              'reading events',
+            ),
+          (error) => !(isMemoryLimitError(error) && limit > 1),
+        )
+        break
+      } catch (error) {
+        if (!isMemoryLimitError(error) || pageSize <= 1) throw error
+        pageSize = Math.max(1, Math.floor(pageSize / 2))
+      }
+    }
     const telemetry = await retryable(async () =>
       json<Telemetry.Row[]>(
         await stubOf(env, name).fetch(

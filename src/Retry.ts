@@ -168,7 +168,7 @@ export function safetyRefusal(message: string): boolean {
 
 const disconnectedHandPatterns: readonly RegExp[] = [
   /\bhand\s+[`'"]?[^`'"\s]+[`'"]?\s+(?:selected for this session\s+)?is not connected\b/i,
-  /\bhand is not connected(?:\s*;\s*(?:the operation was not executed|nothing was dispatched))?\b/i,
+  /\bhand is not connected(?:\s*;\s*(?:the operation was not executed|the operation was not dispatched|nothing was dispatched))?\b/i,
   /\bthis session's hands are gone\b/i,
   /\bhand\s+[`'"]?[^`'"\s]+[`'"]?\s+is not attached\b/i,
   /\bno hand is selected to run this session's scripts\b/i,
@@ -180,7 +180,18 @@ const disconnectedHandPatterns: readonly RegExp[] = [
 const remoteDeadlinePattern = /\bremote operation deadline elapsed\b/i
 const wedgedDeadlineThreshold = 3
 
-const localOnlyTools = new Set(['list_agents', 'TodoWrite', 'update_plan'])
+const localOnlyTools = new Set([
+  'list_agents',
+  'wait_agent',
+  'close_agent',
+  'interrupt_agent',
+  'send_agent_message',
+  'spawn_agent',
+  'TaskOutput',
+  'TaskStop',
+  'TodoWrite',
+  'update_plan',
+])
 
 export function isDisconnectedHandMessage(message: string): boolean {
   return disconnectedHandPatterns.some((pattern) => pattern.test(message))
@@ -193,7 +204,7 @@ function toolResultText(value: unknown): string {
     return value === undefined || value === null ? '' : String(value)
   const record = value as Record<string, unknown>
   for (const key of ['error', 'message', 'output', 'text']) {
-    if (typeof record[key] === 'string') return record[key]
+    if (typeof record[key] === 'string' && record[key].length > 0) return record[key]
   }
   if ('content_blocks' in record) return toolResultText(record['content_blocks'])
   if ('content' in record) return toolResultText(record['content'])
@@ -240,8 +251,10 @@ export function disconnectedHand(input: {
     const payload = inner.payload ?? {}
     const status = String(payload['status'] ?? '').toLowerCase()
     const toolName = String(payload['tool'] ?? '')
-    const text = toolResultText(payload['result'])
-    const isError = status === 'error' || status === 'failed'
+    const text = [toolResultText(payload['error']), toolResultText(payload['result'])]
+      .filter((part) => part.length > 0)
+      .join('\n')
+    const isError = payload['is_error'] === true || status === 'error' || status === 'failed'
     const isScriptFailure = /^\s*Script failed\b/im.test(text)
     if (isDisconnectedHandMessage(text) && (isError || status === '' || isScriptFailure)) {
       disconnectedCount++

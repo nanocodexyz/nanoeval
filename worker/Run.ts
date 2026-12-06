@@ -5832,6 +5832,7 @@ export class Run extends DurableObject<Env> {
       )
       .map((request) => request['status'] as number)
     const prefetchedEvents = new Map<string, Atif.SessionEvent[]>()
+    const prefetchedErrors = new Map<string, unknown>()
     let disconnected: Result.Failure | undefined
     if (Result.outcome(end.reward, end.failure) !== 'passed') {
       let chosenEvents: Atif.SessionEvent[] | undefined
@@ -5845,10 +5846,13 @@ export class Run extends DurableObject<Env> {
           ? Branch.session(current.session, chosen)
           : this.meta()!.id + '-' + current.id
         try {
-          chosenEvents = await Harness.events(this.sessions(current), sessionName, requestId)
+          chosenEvents = await this.retryHarness(() =>
+            Harness.events(this.sessions(current), sessionName, requestId),
+          )
           prefetchedEvents.set(sessionName, chosenEvents)
-        } catch {
+        } catch (error) {
           chosenEvents = undefined
+          prefetchedErrors.set(sessionName, error)
         }
       }
       disconnected = Retry.disconnectedHand({
@@ -5894,7 +5898,8 @@ export class Run extends DurableObject<Env> {
       await this.lose(current, 'retried')
       return { evict: false }
     }
-    if (!(await this.complete(current, end, prefetchedEvents))) throw new Refusal(410, Claim.gone)
+    if (!(await this.complete(current, end, prefetchedEvents, prefetchedErrors)))
+      throw new Refusal(410, Claim.gone)
 
     const disk = (name: string) => {
       const environment = this.task(name).environment
@@ -5919,6 +5924,7 @@ export class Run extends DurableObject<Env> {
       reward: number | null
     },
     prefetchedEvents?: ReadonlyMap<string, Atif.SessionEvent[]>,
+    prefetchedErrors?: ReadonlyMap<string, unknown>,
   ): Promise<boolean> {
     const meta = this.meta()!
     const config = this.config()
@@ -5966,6 +5972,8 @@ export class Run extends DurableObject<Env> {
         const chosen = this.branchRecord(row)?.chosen ?? 0
         const usages: Atif.Usage[] = []
         for (const [index, name] of sessions.entries()) {
+          const priorError = prefetchedErrors?.get(name)
+          if (priorError !== undefined) throw priorError
           const events =
             prefetchedEvents?.get(name) ??
             (await this.retryHarness(() => Harness.events(this.sessions(row), name, requestId)))
