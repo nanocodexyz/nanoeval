@@ -290,7 +290,7 @@ const options: App.create.Options<Env> = {
   },
   subscription: async (_account, env, provider) =>
     provider !== 'antigravity' &&
-    (Logins.held(env, provider) || (provider === 'claude' && (await Plans.defaultClaudePlan(env)))),
+    (Logins.held(env, provider) || (provider === 'claude' && (await Plans.ready(env)))),
 }
 
 const unbound = () =>
