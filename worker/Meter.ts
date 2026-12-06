@@ -5,6 +5,7 @@ import type * as WorkersAi from './WorkersAi.ts'
 export type Outcome = {
   again?: true
   at: number
+  error?: string
   firstByteMs?: number
   firstDeltaMs?: number
   flight?: number
@@ -140,8 +141,10 @@ async function forwarded(
     if (upstream.status === 402) {
       const text = await upstream.text()
       const kind = Proxy.refusal(text)
+      const error = errorExcerpt(text)
       await hooks.settle({
         at,
+        ...(error ? { error } : {}),
         ms: Date.now() - at,
         ...(kind ? { refusal: kind } : {}),
         status: upstream.status,
@@ -191,12 +194,16 @@ async function forwarded(
     const streamed = upstream.headers.get('content-type')?.includes('text/event-stream') ?? false
     let firstByteMs: number | undefined
     let firstDeltaMs: number | undefined
+    const captureError = upstream.status >= 400
+    let errorText = ''
     const settle = async () => {
       if (settled) return
       settled = true
       const usage = meter.usage()
+      const error = captureError ? errorExcerpt(errorText) : undefined
       await hooks.settle({
         at,
+        ...(error ? { error } : {}),
         ...(firstByteMs === undefined ? {} : { firstByteMs }),
         ...(firstDeltaMs === undefined ? {} : { firstDeltaMs }),
         ...(held.flight === undefined ? {} : { flight: held.flight }),
@@ -219,13 +226,17 @@ async function forwarded(
         try {
           const next = await reader.read()
           if (next.done) {
-            meter.push(decoder.decode())
+            const tail = decoder.decode()
+            if (captureError && errorText.length < errorExcerptLimit) errorText += tail
+            meter.push(tail)
             await settle()
             controller.close()
             return
           }
           if (streamed) firstByteMs ??= Date.now() - at
-          meter.push(decoder.decode(next.value, { stream: true }))
+          const chunk = decoder.decode(next.value, { stream: true })
+          if (captureError && errorText.length < errorExcerptLimit) errorText += chunk
+          meter.push(chunk)
           if (firstDeltaMs === undefined && meter.delivered()) firstDeltaMs = Date.now() - at
           controller.enqueue(next.value)
         } catch (error) {
@@ -239,6 +250,13 @@ async function forwarded(
     })
     return new Response(body, { headers, status: upstream.status })
   }
+}
+
+const errorExcerptLimit = 2048
+
+function errorExcerpt(text: string): string | undefined {
+  const trimmed = text.trim()
+  return trimmed ? trimmed.slice(0, errorExcerptLimit) : undefined
 }
 
 export declare namespace relay {

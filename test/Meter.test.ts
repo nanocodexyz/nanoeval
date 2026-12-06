@@ -551,3 +551,30 @@ test('Meter.relay still settles its flight reservation when the upstream stream 
   assert.equal(settled[0]!.flight, 42)
   assert.equal(settled[0]!.status, 200)
 })
+
+test('Meter.relay records the upstream error body excerpt on HTTP 400 responses', async () => {
+  const settled: Meter.Outcome[] = []
+  const upstreamBody = JSON.stringify({
+    error: { message: "Item with id 'rs_1' not found.", type: 'invalid_request_error' },
+  })
+  const response = await Meter.relay({
+    body: new TextEncoder().encode('{}').buffer as ArrayBuffer,
+    fetch: async () =>
+      new Response(upstreamBody, {
+        headers: { 'content-type': 'application/json' },
+        status: 400,
+      }),
+    headers: new Headers({ 'content-type': 'application/json' }),
+    hooks: {
+      settle: (outcome) => void settled.push(outcome),
+    },
+    method: 'POST',
+    provider: 'codex',
+    url: 'https://chatgpt.com/backend-api/codex/responses',
+  })
+  assert.equal(response.status, 400)
+  assert.equal(await response.text(), upstreamBody)
+  assert.equal(settled.length, 1)
+  assert.equal(settled[0]!.status, 400)
+  assert.equal(settled[0]!.error, upstreamBody)
+})

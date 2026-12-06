@@ -202,7 +202,8 @@ const tables = [
     again INTEGER,
     route TEXT,
     first_byte INTEGER,
-    first_delta INTEGER
+    first_delta INTEGER,
+    error TEXT
   )`,
   'CREATE INDEX IF NOT EXISTS model_requests_attempt ON model_requests (attempt, claim)',
   `CREATE TABLE IF NOT EXISTS model_flights (
@@ -327,6 +328,7 @@ export class Run extends DurableObject<Env> {
       ['model_requests', 'tools_usd', 'REAL'],
       ['model_requests', 'unpriced', 'INTEGER'],
       ['model_requests', 'wait', 'INTEGER'],
+      ['model_requests', 'error', 'TEXT'],
       ['runners', 'drained', 'TEXT'],
       ['runners', 'ends_at', 'INTEGER'],
       ['runners', 'backend', 'TEXT'],
@@ -1028,7 +1030,7 @@ export class Run extends DurableObject<Env> {
     if (outcome.flight !== undefined)
       this.sql.run('DELETE FROM model_flights WHERE id = ?', outcome.flight)
     this.sql.run(
-      'INSERT INTO model_requests (attempt, claim, at, path, ms, status, usage, cost, refusal, searches, tools_usd, unpriced, wait, listed, again, route, first_byte, first_delta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO model_requests (attempt, claim, at, path, ms, status, usage, cost, refusal, searches, tools_usd, unpriced, wait, listed, again, route, first_byte, first_delta, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       input.attempt,
       input.claim,
       outcome.at,
@@ -1047,6 +1049,7 @@ export class Run extends DurableObject<Env> {
       outcome.route ?? null,
       outcome.firstByteMs ?? null,
       outcome.firstDeltaMs ?? null,
+      outcome.error ?? null,
     )
     const { refused, ...rest } = this.meta()!
     if (refused && outcome.status < 400) {
@@ -1777,16 +1780,17 @@ export class Run extends DurableObject<Env> {
 
   private requestLog(attempt: string): string | undefined {
     const requests = this.sql.all(
-      'SELECT again, claim, at, path, ms, status, usage, refusal, route, wait, first_byte, first_delta FROM model_requests WHERE attempt = ? ORDER BY id',
+      'SELECT again, claim, at, path, ms, status, usage, refusal, route, wait, first_byte, first_delta, error FROM model_requests WHERE attempt = ? ORDER BY id',
       attempt,
     )
     return requests.length
       ? requests
           .map(
-            ({ again, first_byte, first_delta, refusal, route, wait, ...request }) =>
+            ({ again, error, first_byte, first_delta, refusal, route, wait, ...request }) =>
               JSON.stringify({
                 ...request,
                 ...(again === null ? {} : { again: true }),
+                ...(error === null ? {} : { error }),
                 ...(first_byte === null ? {} : { first_byte }),
                 ...(first_delta === null ? {} : { first_delta }),
                 ...(refusal === null ? {} : { refusal }),
