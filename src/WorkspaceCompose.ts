@@ -273,7 +273,14 @@ export function analyze(input: {
           destRaw.startsWith('/shared') ||
           destRaw.startsWith('/var/')
             ? destRaw
-            : svcRoot + '/' + destRaw.replace(/^\/app\/?/, '').replace(/^\.\/?/, '')
+            : (
+                svcRoot +
+                '/' +
+                destRaw
+                  .replace(/^\/app\/?/, '')
+                  .replace(/^\.\/?/, '')
+                  .replace(/^\/+/, '')
+              ).replace(/\/+/g, '/')
         // Find matching files in input.files
         const basePrefixes =
           ctxPrefix === 'environment/' ? ['environment/'] : [ctxPrefix, 'environment/']
@@ -297,10 +304,11 @@ export function analyze(input: {
             cleanSrc && !cleanSrc.includes('*') && relInCtx.startsWith(cleanSrc + '/')
               ? relInCtx.slice(cleanSrc.length + 1)
               : relInCtx.split('/').at(-1)!
-          const targetPath =
+          const targetPath = (
             dest.endsWith('/') || cleanSrc.includes('*') || relInCtx.startsWith(cleanSrc + '/')
               ? dest.replace(/\/+$/, '') + '/' + subRel
               : dest
+          ).replace(/\/+/g, '/')
           if (!mounts.some((m) => m.to === targetPath))
             mounts.push({ from: fileKey, to: targetPath })
           if (fileKey.endsWith('.py') && /server|app|main/i.test(fileKey)) {

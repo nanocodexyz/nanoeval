@@ -230,10 +230,23 @@ export async function normalize(
   const verifierDockerfileText =
     item.files['tests/Dockerfile'] && Bytes.toText(item.files['tests/Dockerfile'])
   const testText = item.files['tests/test.sh'] && Bytes.toText(item.files['tests/test.sh'])
+  const composeKey = Object.keys(item.files).find((k) =>
+    /^environment\/(?:docker-)?compose\.ya?ml$/i.test(k),
+  )
+  const composeYamlText = composeKey ? Bytes.toText(item.files[composeKey]!) : undefined
+  const composePlan =
+    task.compose && composeYamlText
+      ? WorkspaceCompose.analyze({
+          composeYaml: composeYamlText,
+          files: item.files,
+        })
+      : undefined
   const chosen: Eval.Environment['kind'] =
     options.format === 'hybrid'
       ? Workspace.eligible({
+          ...(composeYamlText === undefined ? {} : { composeYaml: composeYamlText }),
           ...(dockerfileText === undefined ? {} : { dockerfile: dockerfileText }),
+          files: item.files,
           task,
           ...(testText === undefined ? {} : { tests: testText }),
           ...(verifierDockerfileText === undefined
@@ -243,7 +256,7 @@ export async function normalize(
         ? 'workspace'
         : 'disk'
       : options.format
-  if (task.compose && chosen !== 'disk')
+  if (task.compose && chosen !== 'disk' && !composePlan?.ok)
     throw new Task.UnsupportedError(
       'a task with Compose services runs on ns slots, and --backend ' +
         options.format +
@@ -306,16 +319,6 @@ export async function normalize(
     }
   } else if (chosen === 'workspace') {
     const layout = Workspace.dockerfile(dockerfileText)
-    const composeKey = Object.keys(item.files).find((k) =>
-      /^environment\/(?:docker-)?compose\.ya?ml$/i.test(k),
-    )
-    const composePlan =
-      task.compose && composeKey
-        ? WorkspaceCompose.analyze({
-            composeYaml: Bytes.toText(item.files[composeKey]!),
-            files: item.files,
-          })
-        : undefined
     const composeFiles: WorkspaceDeps.FileEntry[] = []
     if (composePlan?.ok) {
       for (const m of composePlan.mounts) {
