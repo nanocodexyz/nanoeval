@@ -1,0 +1,49 @@
+{
+  "name": "harness-bisect",
+  "version": "1.0.0",
+  "description": "Fast pressure-test and bisection micro-eval suite for the 5 confirmed same-model harness loss modes.",
+  "failure_modes": [
+    {
+      "id": "thinking-propagation",
+      "regression": "#243",
+      "description": "Verify thinking=max reaches the provider wire across cold start, warm reuse, queued turn, and DO hibernation/resume for GPT-6.2 and Claude.",
+      "command": "node scripts/bisect-thinking.ts"
+    },
+    {
+      "id": "cache-prefix-stability",
+      "description": "Enforce strict append-only message/tool-result prefix stability over 30-100 turn trajectories with zero in-place mutations and zero unforced cache busts back to the 11K system prompt.",
+      "profiles": ["arcane-timeout", "ontology-kg-querying", "sglang-qwen-burst"],
+      "command": "node scripts/bisect-cache-prefix.ts --turns 45"
+    },
+    {
+      "id": "code-mode-image-forwarding",
+      "regression": "layout-config-recreation",
+      "description": "Assert images read or returned inside Code Mode exec reach the model as genuine multimodal image blocks and never as stringified base64 JSON inside input_text.",
+      "synthetic_task": "suites/harness-bisect/tasks/code-mode-image-recreation",
+      "command": "node scripts/bisect-code-mode-image.ts"
+    },
+    {
+      "id": "formal-crypto-refusal-surface",
+      "description": "Automated A/B binary-search bisector across Codex vs Pi 1.8.0 prompt blocks, tool schemas, and wire headers for formal-crypto, interleaved-vigenere, and music-harmony.",
+      "tasks": ["formal-crypto", "interleaved-vigenere", "music-harmony"],
+      "command": "node scripts/bisect-formal-crypto.ts --task formal-crypto --mock"
+    },
+    {
+      "id": "early-stop-and-oom-discriminator",
+      "description": "Compact discriminator suite for Clean-Sonnet early-stop and Sandboxless Sol + 128 MiB Python verifier OOM stress test across nanocode (claude), nanocode (codex), nanocode (pi backend), Pi, and Claude Code.",
+      "claude_tasks": [
+        "biped-contact-dynamics",
+        "ks-solver-cpp",
+        "layout-config-recreation",
+        "nextjs-performance",
+        "roy-polymorph-cn"
+      ],
+      "sandboxless_sol_tasks": ["embedding-drift-monitor", "html-js-filter"],
+      "synthetic_tasks": [
+        "suites/harness-bisect/tasks/early-stop-multistep",
+        "suites/harness-bisect/tasks/python-verifier-128mib-oom"
+      ],
+      "command": "node scripts/bisect-discriminator.ts"
+    }
+  ]
+}

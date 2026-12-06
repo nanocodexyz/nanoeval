@@ -218,6 +218,16 @@
     ]
   },
   "terminal-bench-4.1": {
+    "harness-bisect-cache": ["arcane-timeout", "ontology-kg-querying", "sglang-qwen-burst"],
+    "harness-bisect-claude": [
+      "biped-contact-dynamics",
+      "ks-solver-cpp",
+      "layout-config-recreation",
+      "nextjs-performance",
+      "roy-polymorph-cn"
+    ],
+    "harness-bisect-refusal": ["formal-crypto", "interleaved-vigenere", "music-harmony"],
+    "harness-bisect-sol": ["embedding-drift-monitor", "html-js-filter"],
     "sandboxless": [
       "bun-sourcemap-leak",
       "cargo-flight-dispatch",
@@ -240,24 +250,7 @@
       "sound-change-cascade",
       "telecom-entity-resolution"
     ],
-    "sandboxless-worker": [
-      "bun-sourcemap-leak",
-      "cargo-flight-dispatch",
-      "embedding-drift-monitor",
-      "fin-saccr-rwa",
-      "foodstuff-beta-activity",
-      "glycan-ms2-elucidation",
-      "hof-topology-interpenetration",
-      "html-js-filter",
-      "interleaved-vigenere",
-      "music-harmony",
-      "ontology-kg-querying",
-      "risk-scorer-replay",
-      "session-window-debug",
-      "shadow-relay",
-      "sound-change-cascade",
-      "telecom-entity-resolution"
-    ],
+    "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"],
     "sandboxless-live": [
       "bun-sourcemap-leak",
       "cargo-flight-dispatch",
@@ -276,9 +269,36 @@
       "shadow-relay",
       "sound-change-cascade"
     ],
-    "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"]
+    "sandboxless-worker": [
+      "bun-sourcemap-leak",
+      "cargo-flight-dispatch",
+      "embedding-drift-monitor",
+      "fin-saccr-rwa",
+      "foodstuff-beta-activity",
+      "glycan-ms2-elucidation",
+      "hof-topology-interpenetration",
+      "html-js-filter",
+      "interleaved-vigenere",
+      "music-harmony",
+      "ontology-kg-querying",
+      "risk-scorer-replay",
+      "session-window-debug",
+      "shadow-relay",
+      "sound-change-cascade",
+      "telecom-entity-resolution"
+    ]
   },
   "terminal-bench-4.1-workspace": {
+    "harness-bisect-cache": ["arcane-timeout", "ontology-kg-querying", "sglang-qwen-burst"],
+    "harness-bisect-claude": [
+      "biped-contact-dynamics",
+      "ks-solver-cpp",
+      "layout-config-recreation",
+      "nextjs-performance",
+      "roy-polymorph-cn"
+    ],
+    "harness-bisect-refusal": ["formal-crypto", "interleaved-vigenere", "music-harmony"],
+    "harness-bisect-sol": ["embedding-drift-monitor", "html-js-filter"],
     "sandboxless": [
       "bun-sourcemap-leak",
       "cargo-flight-dispatch",
@@ -301,24 +321,7 @@
       "sound-change-cascade",
       "telecom-entity-resolution"
     ],
-    "sandboxless-worker": [
-      "bun-sourcemap-leak",
-      "cargo-flight-dispatch",
-      "embedding-drift-monitor",
-      "fin-saccr-rwa",
-      "foodstuff-beta-activity",
-      "glycan-ms2-elucidation",
-      "hof-topology-interpenetration",
-      "html-js-filter",
-      "interleaved-vigenere",
-      "music-harmony",
-      "ontology-kg-querying",
-      "risk-scorer-replay",
-      "session-window-debug",
-      "shadow-relay",
-      "sound-change-cascade",
-      "telecom-entity-resolution"
-    ],
+    "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"],
     "sandboxless-live": [
       "bun-sourcemap-leak",
       "cargo-flight-dispatch",
@@ -336,6 +339,23 @@
       "shadow-relay",
       "sound-change-cascade"
     ],
-    "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"]
+    "sandboxless-worker": [
+      "bun-sourcemap-leak",
+      "cargo-flight-dispatch",
+      "embedding-drift-monitor",
+      "fin-saccr-rwa",
+      "foodstuff-beta-activity",
+      "glycan-ms2-elucidation",
+      "hof-topology-interpenetration",
+      "html-js-filter",
+      "interleaved-vigenere",
+      "music-harmony",
+      "ontology-kg-querying",
+      "risk-scorer-replay",
+      "session-window-debug",
+      "shadow-relay",
+      "sound-change-cascade",
+      "telecom-entity-resolution"
+    ]
   }
 }

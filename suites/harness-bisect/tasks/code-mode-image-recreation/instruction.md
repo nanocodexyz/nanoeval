@@ -1,0 +1,1 @@
+Inspect /app/target-layout.png visually and write /app/layout.json describing its dimensions and four equal quadrants (top_left, top_right, bottom_left, bottom_right) with their exact uppercase hex colors (#RRGGBB).

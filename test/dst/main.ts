@@ -162,6 +162,7 @@ async function runBatch(input: WorkerInput): Promise<Aggregate> {
     await runOne('disconnected-hand-recovery', seed, () =>
       Scenarios.runDisconnectedHandRecovery(seed),
     )
+    await runOne('harness-bisect', seed, () => Scenarios.runHarnessBisect(seed))
     if (scaleSet.has(seed)) {
       await runOne('scale-200', seed, () => Scenarios.runScale200(seed))
     }
