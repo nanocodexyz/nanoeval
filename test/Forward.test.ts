@@ -386,6 +386,14 @@ test('a Claude or Codex plan request of an installed agent adapts non-native env
       model: 'claude-sonnet-5-5',
       system: [{ text: Proxy.claudePlanIdentity, type: 'text' }],
     })
+    const billedNativeMessages = JSON.stringify({
+      messages: [{ content: 'hi', role: 'user' }],
+      model: 'claude-opus-5-5',
+      system: [
+        { text: 'x-anthropic-billing-header: cc_version=2.1.337; cch=abc12;', type: 'text' },
+        { text: Proxy.claudePlanIdentity, type: 'text' },
+      ],
+    })
     const piResponses = JSON.stringify({
       input: [
         { content: 'You are pi.', role: 'developer' },
@@ -404,25 +412,36 @@ test('a Claude or Codex plan request of an installed agent adapts non-native env
       stream: true,
     })
 
-    await send(claudePlan, { body: piMessages, path: 'v1/messages', provider: 'claude' })
+    await send(claudePlan, {
+      body: piMessages,
+      headers: { 'anthropic-beta': 'claude-code-20250219,per-turn-control-2026-07-01' },
+      path: 'v1/messages',
+      provider: 'claude',
+    })
     await send(claudePlan, { body: nativeMessages, path: 'v1/messages', provider: 'claude' })
+    await send(claudePlan, { body: billedNativeMessages, path: 'v1/messages', provider: 'claude' })
     await send(codexPlan, { body: piResponses, path: 'responses', provider: 'codex' })
     await send(codexPlan, { body: nativeResponses, path: 'responses', provider: 'codex' })
 
-    assert.equal(provider.seen.length, 4)
+    assert.equal(provider.seen.length, 5)
     assert.deepEqual(JSON.parse(provider.seen[0]!.body).system, [
       { text: Proxy.claudePlanIdentity, type: 'text' },
       { text: 'You are pi.', type: 'text' },
     ])
+    assert.equal(
+      provider.seen[0]!.headers['anthropic-beta'],
+      'claude-code-20250219,per-turn-control-2026-07-01,oauth-2025-04-20',
+    )
     assert.equal(provider.seen[1]!.body, nativeMessages)
-    assert.deepEqual(JSON.parse(provider.seen[2]!.body), {
+    assert.equal(provider.seen[2]!.body, billedNativeMessages)
+    assert.deepEqual(JSON.parse(provider.seen[3]!.body), {
       input: [{ content: 'Say OK', role: 'user' }],
       instructions: 'You are pi.',
       model: 'gpt-6.2-sol',
       store: false,
       stream: true,
     })
-    assert.equal(provider.seen[3]!.body, nativeResponses)
+    assert.equal(provider.seen[4]!.body, nativeResponses)
   } finally {
     await provider.close()
   }

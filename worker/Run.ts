@@ -5070,6 +5070,7 @@ export class Run extends DurableObject<Env> {
       requestId: input.requestId,
       ...(agent.resultEffort ? { resultEffort: agent.resultEffort } : {}),
       ...(agent.skipFinishCheck ? { skipFinishCheck: true } : {}),
+      ...(agent.stallNudgeMs === undefined ? {} : { stallNudgeMs: agent.stallNudgeMs }),
       ...(agent.stopAtTarget ? { stopAtTarget: true } : {}),
       ...(agent.subagents === undefined ? {} : { subagents: agent.subagents }),
       ...(stage.thinking ? { thinking: stage.thinking } : {}),

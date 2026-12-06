@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { agentText, parseAgent } from '../cli/nanoeval.ts'
 import * as Config from '../src/Config.ts'
+import * as Proxy from '../src/Proxy.ts'
 
 const config = {
   attempts: 1,
@@ -54,5 +55,24 @@ test('the configuration takes stallNudgeMs for a claude agent only', () => {
         agents: [{ id: 'c', model: 'gpt-6-luna', provider: 'codex', stallNudgeMs: 300000 }],
       }),
     /only a claude session takes/,
+  )
+})
+
+test('Proxy.forward merges anthropic-beta headers instead of overwriting client betas', () => {
+  const forwarded = Proxy.forward({
+    credential: {
+      headers: { 'anthropic-beta': 'oauth-2025-04-20,custom-beta-1', authorization: 'Bearer tok' },
+      kind: 'plan',
+    },
+    headers: new Headers({
+      'anthropic-beta': 'claude-code-20250219,per-turn-control-2026-07-01,oauth-2025-04-20',
+    }),
+    path: 'v1/messages',
+    provider: 'claude',
+    search: '?beta=true',
+  })
+  assert.equal(
+    forwarded.headers.get('anthropic-beta'),
+    'claude-code-20250219,per-turn-control-2026-07-01,oauth-2025-04-20,custom-beta-1',
   )
 })

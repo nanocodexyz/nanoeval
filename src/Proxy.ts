@@ -189,7 +189,19 @@ export function forward(input: forward.Input): { headers: Headers; url: string }
     }
   }
 
-  for (const [name, value] of Object.entries(credential.headers)) headers.set(name, value)
+  for (const [name, value] of Object.entries(credential.headers)) {
+    if (name.toLowerCase() === 'anthropic-beta') {
+      const existing = headers.get('anthropic-beta')
+      const merged = [existing, value]
+        .filter((part): part is string => Boolean(part))
+        .flatMap((part) => part.split(','))
+        .map((beta) => beta.trim())
+        .filter(Boolean)
+      headers.set('anthropic-beta', [...new Set(merged)].join(','))
+      continue
+    }
+    headers.set(name, value)
+  }
   if (provider === 'claude') {
     const betas = (headers.get('anthropic-beta') ?? '')
       .split(',')
@@ -252,12 +264,18 @@ export function planBody(input: planBody.Input): ArrayBuffer {
   if (provider === 'claude') {
     const system = parsed['system']
     if (typeof system === 'string' && system.startsWith(claudePlanIdentity)) return body
-    if (
-      Array.isArray(system) &&
-      typeof (system[0] as { text?: unknown } | undefined)?.text === 'string' &&
-      (system[0] as { text: string }).text.startsWith(claudePlanIdentity)
-    )
-      return body
+    if (Array.isArray(system)) {
+      const first = (system[0] as { text?: unknown } | undefined)?.text
+      const second = (system[1] as { text?: unknown } | undefined)?.text
+      if (
+        (typeof first === 'string' && first.startsWith(claudePlanIdentity)) ||
+        (typeof first === 'string' &&
+          first.startsWith('x-anthropic-billing-header:') &&
+          typeof second === 'string' &&
+          second.startsWith(claudePlanIdentity))
+      )
+        return body
+    }
     const block = { text: claudePlanIdentity, type: 'text' }
     parsed['system'] = Array.isArray(system)
       ? [block, ...system]
