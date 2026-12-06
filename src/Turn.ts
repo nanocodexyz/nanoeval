@@ -11,6 +11,7 @@ export type Turn = {
   clearingCacheFloors?: true
   omitMediaOnEmptyCut?: true
   codesign?: false
+  cyberAccessProgram?: Config.CyberAccessProgram
   contextWindow?: number
   deadline?: { atMs: number; limitMs: number }
   escalateContextTokens?: number
@@ -162,6 +163,7 @@ export function sent(turn: Turn, input: { at: number; session: string }): string
       ...profiles(turn),
       ...(turn.cellYieldMs === undefined ? {} : { cell_yield_ms: turn.cellYieldMs }),
       ...(turn.codesign === false ? { codesign: false } : {}),
+      ...(turn.cyberAccessProgram ? { cyber_access_program: turn.cyberAccessProgram } : {}),
       deadline: turn.deadline
         ? { at_ms: turn.deadline.atMs, limit_ms: turn.deadline.limitMs }
         : null,
@@ -182,6 +184,7 @@ export function body(turn: Turn): Record<string, unknown> {
   return {
     ...levers(turn),
     ...profiles(turn),
+    ...(turn.cyberAccessProgram ? { cyber_access_program: turn.cyberAccessProgram } : {}),
     ...(turn.hand ? { hand: turn.hand } : {}),
     ...(turn.orchestration && turn.provider === 'claude'
       ? { claude_orchestration: turn.orchestration }

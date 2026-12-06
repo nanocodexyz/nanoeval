@@ -22,7 +22,7 @@ export const model: Record<string, unknown> = {
     mode: 'bytes',
     limit: 10000,
   },
-  supports_image_detail_original: false,
+  supports_image_detail_original: true,
   effective_context_window_percent: 95,
   experimental_supported_tools: [],
   input_modalities: ['text', 'image'],

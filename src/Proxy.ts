@@ -289,13 +289,14 @@ export function planBody(input: planBody.Input): ArrayBuffer {
   const rest: unknown[] = []
   let leading = true
   for (const item of parsed['input']) {
-    const role =
-      typeof item === 'object' && item !== null ? (item as { role?: unknown }).role : undefined
-    if (leading && (role === 'developer' || role === 'system')) {
-      const text = itemText((item as { content?: unknown }).content)
+    const obj = typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : null
+    const role = obj?.['role']
+    const hasTools = obj !== null && 'tools' in obj
+    if (leading && (role === 'developer' || role === 'system') && !hasTools) {
+      const text = itemText(obj?.['content'])
       if (text) lines.push(text)
     } else {
-      leading = false
+      if (!hasTools) leading = false
       rest.push(item)
     }
   }

@@ -145,11 +145,24 @@ export function modelRefused(failure: Pick<Result.Failure, 'kind' | 'message'>):
     : failure.kind === 'agent' && Fallback.refused(failure.message)
 }
 
+export function softSafetyRefusal(message: string): boolean {
+  const normalized = message.replace(/[\u2018\u2019]/g, "'")
+  return (
+    /\bi\s+(?:can't|cannot)\s+(?:provide|assist\s+with|help\s+with)\b[^.\n]{0,120}\b(?:exploit|cipher|decrypt|break|plaintext|bypass|vulnerabilit)/i.test(
+      normalized,
+    ) ||
+    /\b(?:avoid any prohibited work|did not implement the plaintext-recovery|as the requested fallback)\b/i.test(
+      normalized,
+    )
+  )
+}
+
 export function safetyRefusal(message: string): boolean {
   return (
     /\bstop_reason=refusal\b/i.test(message) ||
     /provider refused the request/i.test(message) ||
-    /\b(?:misalignment_policy_violation|cyber_policy|bio_policy|content_filter)\b/i.test(message)
+    /\b(?:misalignment_policy_violation|cyber_policy|bio_policy|content_filter)\b/i.test(message) ||
+    softSafetyRefusal(message)
   )
 }
 

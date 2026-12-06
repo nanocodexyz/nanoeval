@@ -5044,6 +5044,7 @@ export class Run extends DurableObject<Env> {
       ...(agent.clearingCacheFloors ? { clearingCacheFloors: true } : {}),
       ...(agent.omitMediaOnEmptyCut ? { omitMediaOnEmptyCut: true } : {}),
       ...(agent.codesign === false ? { codesign: false } : {}),
+      ...(agent.cyberAccessProgram ? { cyberAccessProgram: agent.cyberAccessProgram } : {}),
       ...(agent.contextWindow === undefined ? {} : { contextWindow: agent.contextWindow }),
       ...(deadline ? { deadline } : {}),
       ...(agent.escalateContextTokens === undefined

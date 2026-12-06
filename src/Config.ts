@@ -36,6 +36,7 @@ export type Agent = {
   clearingCacheFloors?: true
   omitMediaOnEmptyCut?: true
   codesign?: false
+  cyberAccessProgram?: CyberAccessProgram
   contextWindow?: number
   escalateContextTokens?: number
   escalateModel?: string
@@ -94,6 +95,7 @@ export const agentKeys: readonly (keyof Agent)[] = [
   'clearingCacheFloors',
   'omitMediaOnEmptyCut',
   'codesign',
+  'cyberAccessProgram',
   'contextWindow',
   'escalateContextTokens',
   'escalateModel',
@@ -158,6 +160,7 @@ export type Payer = 'deployment' | 'plan'
 export const payers: readonly Payer[] = ['deployment', 'plan']
 
 export type RefusalFallback = 'return_once' | 'session'
+export type CyberAccessProgram = 'standard' | 'daybreak_blue' | 'daybreak_red'
 
 export type PromptVariant = 'compact'
 
@@ -869,6 +872,7 @@ export function parseAgents(value: unknown): Agent[] {
       ...(agent.clearingCacheFloors ? { clearingCacheFloors: true as const } : {}),
       ...(agent.omitMediaOnEmptyCut ? { omitMediaOnEmptyCut: true as const } : {}),
       ...(agent.codesign === false ? { codesign: false as const } : {}),
+      ...(agent.cyberAccessProgram ? { cyberAccessProgram: agent.cyberAccessProgram } : {}),
       ...(agent.contextWindow === undefined ? {} : { contextWindow: agent.contextWindow }),
       ...(agent.escalateContextTokens === undefined
         ? {}
