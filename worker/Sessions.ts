@@ -157,7 +157,19 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
         Logins.headers(env, { provider: name, ...(rejected === undefined ? {} : { rejected }) })
       const carrying = (held: Logins.Headers): Headers => {
         const sent = new Headers(headers)
-        for (const [header, value] of Object.entries(held)) sent.set(header, value)
+        for (const [header, value] of Object.entries(held)) {
+          if (header.toLowerCase() === 'anthropic-beta') {
+            const existing = sent.get('anthropic-beta')
+            const merged = [existing, value]
+              .filter((part): part is string => Boolean(part))
+              .flatMap((part) => part.split(','))
+              .map((beta) => beta.trim())
+              .filter(Boolean)
+            sent.set('anthropic-beta', [...new Set(merged)].join(','))
+            continue
+          }
+          sent.set(header, value)
+        }
         return sent
       }
       if (binding && (request.method !== 'POST' || headers.has('upgrade')))
@@ -278,7 +290,7 @@ const options: App.create.Options<Env> = {
   },
   subscription: async (_account, env, provider) =>
     provider !== 'antigravity' &&
-    (Logins.held(env, provider) || (provider === 'claude' && (await Plans.ready(env)))),
+    (Logins.held(env, provider) || (provider === 'claude' && (await Plans.defaultClaudePlan(env)))),
 }
 
 const unbound = () =>

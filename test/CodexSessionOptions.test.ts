@@ -68,12 +68,27 @@ test('the configuration takes the codex session options only for a codex agent a
   for (const text of [
     'nanox=claude:claude-opus-5-5:high:lenient_patches=on',
     'nanox=claude-direct:claude-opus-5-5:high:min_wait_ms=2000',
-    'nanox=claude:claude-opus-5-5:high:max_output_tokens=8000',
-    'nanox=claude:claude-opus-5-5:high:context_window=200000',
   ])
     assert.throws(
       () => Config.parse({ ...config, agents: [parseAgent(text)] }),
-      /nanox has a (lenientPatches|minWaitMs|maxOutputTokens|contextWindow), which only a codex session takes/,
+      /nanox has a (lenientPatches|minWaitMs), which only a codex session takes/,
+    )
+  const [claudeLimited] = Config.parse({
+    ...config,
+    agents: [
+      parseAgent('nanox=claude:claude-opus-5-5:high:max_output_tokens=65536:context_window=200000'),
+    ],
+  }).agents
+  assert.equal(claudeLimited!.maxOutputTokens, 65536)
+  assert.equal(claudeLimited!.contextWindow, 200000)
+  for (const limit of [{ contextWindow: 200000 }, { maxOutputTokens: 65536 }])
+    assert.throws(
+      () =>
+        Config.parse({
+          ...config,
+          agents: [{ id: 'pi', model: 'm', provider: 'pi', ...limit }],
+        }),
+      /pi has a (contextWindow|maxOutputTokens), which only claude and codex sessions take/,
     )
   assert.throws(
     () =>

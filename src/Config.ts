@@ -799,11 +799,16 @@ export function parseAgents(value: unknown): Agent[] {
       if (provider !== 'codex')
         fail(agent.id + ' has a lenientPatches, which only a codex session takes')
     }
-    for (const limit of ['contextWindow', 'maxOutputTokens', 'minWaitMs'] as const) {
+    for (const limit of ['contextWindow', 'maxOutputTokens'] as const) {
       if (agent[limit] === undefined) continue
       integer(agent[limit], agent.id + ': ' + limit, 1)
+      if (provider !== 'codex' && provider !== 'claude')
+        fail(agent.id + ' has a ' + limit + ', which only claude and codex sessions take')
+    }
+    if (agent.minWaitMs !== undefined) {
+      integer(agent.minWaitMs, agent.id + ': minWaitMs', 1)
       if (provider !== 'codex')
-        fail(agent.id + ' has a ' + limit + ', which only a codex session takes')
+        fail(agent.id + ' has a minWaitMs, which only a codex session takes')
     }
     if (agent.verificationRequested !== undefined) {
       if (agent.verificationRequested !== true)
