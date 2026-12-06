@@ -214,6 +214,7 @@ const tables = [
   )`,
   'CREATE TABLE IF NOT EXISTS model_pace (model TEXT PRIMARY KEY, next_at REAL NOT NULL)',
   'CREATE TABLE IF NOT EXISTS model_paced (attempt TEXT NOT NULL, claim INTEGER NOT NULL, requests INTEGER NOT NULL, held REAL NOT NULL, PRIMARY KEY (attempt, claim))',
+  'CREATE TABLE IF NOT EXISTS ask_deadlines (session TEXT NOT NULL, request_id TEXT NOT NULL, deadline TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (session, request_id))',
   ...Ledger.tables,
   ...Payment.tables,
   ...Timeline.tables,
@@ -2154,6 +2155,7 @@ export class Run extends DurableObject<Env> {
       const finishedAt = Date.now()
       this.setMeta({ ...this.meta()!, finishedAt })
       this.askDeadlines.clear()
+      this.sql.run('DELETE FROM ask_deadlines')
       this.cursors.clear()
       this.evidenced.clear()
       this.warmed.clear()
@@ -5062,7 +5064,7 @@ export class Run extends DurableObject<Env> {
     const askKey = input.session + '\0' + input.requestId
     const warmed = input.deadlineAt === undefined ? this.warmed.get(input.session) : undefined
     const deadline =
-      this.askDeadlines.get(askKey) ??
+      this.readAskDeadline(input.session, input.requestId) ??
       (warmed && now - warmed.at < 30_000 ? warmed.deadline : undefined) ??
       Turn.deadline(this.config().limits, {
         limitMs:
@@ -5071,7 +5073,7 @@ export class Run extends DurableObject<Env> {
             : input.deadlineAt - now,
         now,
       })
-    this.rememberAskDeadline(askKey, deadline)
+    this.rememberAskDeadline(input.session, input.requestId, deadline)
     const turn = await this.turnOf(row, {
       ...(input.branch === undefined ? {} : { branch: input.branch }),
       deadline,
@@ -5083,6 +5085,11 @@ export class Run extends DurableObject<Env> {
       const report = await Harness.submit(this.sessions(row), input.session, turn)
       this.warmed.delete(input.session)
       this.askDeadlines.delete(askKey)
+      this.sql.run(
+        'DELETE FROM ask_deadlines WHERE session = ? AND request_id = ?',
+        input.session,
+        input.requestId,
+      )
       this.keep(
         row,
         Turn.record,
@@ -5100,14 +5107,55 @@ export class Run extends DurableObject<Env> {
     for (const key of this.askDeadlines.keys()) {
       if (key.startsWith(prefix)) this.askDeadlines.delete(key)
     }
+    this.sql.run('DELETE FROM ask_deadlines WHERE session = ?', session)
   }
 
-  private rememberAskDeadline(key: string, deadline: Turn.Turn['deadline']) {
+  private readAskDeadline(session: string, requestId: string): Turn.Turn['deadline'] | undefined {
+    const key = session + '\0' + requestId
+    const cached = this.askDeadlines.get(key)
+    if (cached !== undefined) return cached
+    const row = this.sql.all(
+      'SELECT deadline FROM ask_deadlines WHERE session = ? AND request_id = ?',
+      session,
+      requestId,
+    )[0]
+    if (!row || typeof row['deadline'] !== 'string') return undefined
+    try {
+      const parsed = JSON.parse(row['deadline']) as Turn.Turn['deadline']
+      this.askDeadlines.set(key, parsed)
+      return parsed
+    } catch {
+      this.sql.run(
+        'DELETE FROM ask_deadlines WHERE session = ? AND request_id = ?',
+        session,
+        requestId,
+      )
+      return undefined
+    }
+  }
+
+  private rememberAskDeadline(session: string, requestId: string, deadline: Turn.Turn['deadline']) {
+    const key = session + '\0' + requestId
     if (!this.askDeadlines.has(key) && this.askDeadlines.size >= 2000) {
       const oldest = this.askDeadlines.keys().next().value
       if (oldest !== undefined) this.askDeadlines.delete(oldest)
     }
     this.askDeadlines.set(key, deadline)
+    if (deadline === undefined) {
+      this.sql.run(
+        'DELETE FROM ask_deadlines WHERE session = ? AND request_id = ?',
+        session,
+        requestId,
+      )
+    } else {
+      this.sql.run(
+        'INSERT OR REPLACE INTO ask_deadlines (session, request_id, deadline, updated_at) VALUES (?, ?, ?, ?)',
+        session,
+        requestId,
+        JSON.stringify(deadline),
+        Date.now(),
+      )
+    }
   }
 
   private async turnOf(

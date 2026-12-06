@@ -360,3 +360,43 @@ test('Run disables webSearch for codex under webBlocklist, shares initialPrompt 
   assert.ok(workspaceDeletes[0]!.includes(sessionName), workspaceDeletes[0])
   assert.deepEqual(agentDeletes, [])
 })
+
+test('Run persists ask_deadlines in SQLite across Durable Object restarts and clears them per session', async () => {
+  const { worker } = await Runtime.loadWorker()
+  const storage = makeStorage()
+  const env = { REMOTE_TIMEOUT_MS: '30000' }
+  const ctx = {
+    id: { equals: () => true, name: 'run-ask-deadlines', toString: () => 'run-ask-deadlines' },
+    storage,
+    waitUntil: () => {},
+  } as unknown as Runtime.SimDoState
+  type RunWithDeadlines = {
+    clearAskDeadlines(session: string): void
+    readAskDeadline(session: string, requestId: string): { at: number; limitMs: number } | undefined
+    rememberAskDeadline(
+      session: string,
+      requestId: string,
+      deadline: { at: number; limitMs: number } | undefined,
+    ): void
+  }
+  const run1 = new worker.Run(ctx, env) as unknown as RunWithDeadlines
+  const deadline = { at: 1_800_000_000_000, limitMs: 600_000 }
+  run1.rememberAskDeadline('sess-a', 'req-1', deadline)
+  run1.rememberAskDeadline('sess-b', 'req-2', { at: 1_800_000_100_000, limitMs: 300_000 })
+
+  // Simulate a fresh Durable Object instance backed by the same SQLite storage
+  const run2 = new worker.Run(ctx, env) as unknown as RunWithDeadlines
+  assert.deepEqual(run2.readAskDeadline('sess-a', 'req-1'), deadline)
+  assert.deepEqual(run2.readAskDeadline('sess-b', 'req-2'), {
+    at: 1_800_000_100_000,
+    limitMs: 300_000,
+  })
+
+  run2.clearAskDeadlines('sess-a')
+  const run3 = new worker.Run(ctx, env) as unknown as RunWithDeadlines
+  assert.equal(run3.readAskDeadline('sess-a', 'req-1'), undefined)
+  assert.deepEqual(run3.readAskDeadline('sess-b', 'req-2'), {
+    at: 1_800_000_100_000,
+    limitMs: 300_000,
+  })
+})
