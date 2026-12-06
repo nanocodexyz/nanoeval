@@ -666,8 +666,13 @@ export async function isolateFs(
   return clean
 }
 
+export function defaultMaxMemoryBytes(python?: Python.Options): number {
+  return python?.sci ? 80 * 1024 * 1024 : 256 * 1024 * 1024
+}
+
 export async function run(input: run.Input): Promise<Ran> {
   const { exec } = input
+  const maxMemoryBytes = input.maxMemoryBytes ?? defaultMaxMemoryBytes(input.python)
   let targetFs: FileSystem.FileSystem = input.fs
   const activeFetch: typeof fetch = exec.offline
     ? denyFetch
@@ -687,7 +692,7 @@ export async function run(input: run.Input): Promise<Ran> {
         fetch: activeFetch,
         fs: input.fs,
         limits: {
-          maxMemoryBytes: 64 * 1024 * 1024,
+          maxMemoryBytes,
           maxOutputLength: 16 * 1024 * 1024,
           timeoutMs: exec.timeoutMs,
         },
@@ -717,7 +722,7 @@ export async function run(input: run.Input): Promise<Ran> {
     fetch: activeFetch,
     fs: targetFs,
     limits: {
-      maxMemoryBytes: 64 * 1024 * 1024,
+      maxMemoryBytes,
       maxOutputLength: 16 * 1024 * 1024,
       timeoutMs: exec.timeoutMs,
     },
@@ -752,7 +757,12 @@ export async function run(input: run.Input): Promise<Ran> {
 }
 
 export declare namespace run {
-  type Input = { exec: Exec; fs: FileSystem.FileSystem; python?: Python.Options }
+  type Input = {
+    exec: Exec
+    fs: FileSystem.FileSystem
+    maxMemoryBytes?: number
+    python?: Python.Options
+  }
 }
 
 async function gather(

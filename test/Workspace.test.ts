@@ -1628,3 +1628,32 @@ test('Workspace.run permits >1 MiB command output without truncating with exit 1
   assert.equal(ran.code, 0, ran.stderr)
   assert.equal(Number(ran.stdout.trim()), 1500001)
 })
+
+test('Workspace.defaultMaxMemoryBytes caps Worker PythonSci isolates at 80 MiB and gives host 256 MiB', async () => {
+  assert.equal(Workspace.defaultMaxMemoryBytes(), 256 * 1024 * 1024)
+  assert.equal(
+    Workspace.defaultMaxMemoryBytes({
+      sci: {
+        mode: 'all',
+        modules: ['numpy'],
+        run: async () => ({ code: 0, files: [], stderr: '', stdout: '' }),
+      } as never,
+    }),
+    80 * 1024 * 1024,
+  )
+  const fs = MemoryFileSystem.create()
+  await fs.mkdir('/app')
+  const ran = await Workspace.run({
+    exec: {
+      cwd: '/app',
+      env: {},
+      files: [],
+      script: 'python3 -c "print(sum(range(100)))"',
+      timeoutMs: 10_000,
+    },
+    fs,
+    maxMemoryBytes: 80 * 1024 * 1024,
+  })
+  assert.equal(ran.code, 0, ran.stderr)
+  assert.equal(ran.stdout.trim(), '4950')
+})
