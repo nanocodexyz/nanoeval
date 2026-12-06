@@ -7,6 +7,7 @@ import * as NanoevalCli from '../../cli/nanoeval.ts'
 import * as Compose from '../../src/Compose.ts'
 import * as Config from '../../src/Config.ts'
 import * as Eval from '../../src/Eval.ts'
+import * as HarnessBisect from '../../src/HarnessBisect.ts'
 import * as Installed from '../../src/Installed.ts'
 import * as Plans from '../../src/Plans.ts'
 import type * as Protocol from '../../src/Protocol.ts'
@@ -438,6 +439,176 @@ export async function runWorkspaceStorm(
     uninstallFetch()
     uninstallDeterminism()
     uninstallClock()
+  }
+}
+
+export async function runHarnessBisect(seed: number): Promise<ScenarioMetrics> {
+  const turns = 35 + (seed % 20)
+  const profiles: readonly HarnessBisect.CacheTrajectoryProfile[] = [
+    'arcane-timeout',
+    'ontology-kg-querying',
+    'sglang-qwen-burst',
+  ]
+  const profile = profiles[seed % profiles.length]!
+
+  const thinkingPass = HarnessBisect.evaluateWireThinkingSequence([
+    {
+      body: { model: 'gpt-6.2-astra', reasoning: { effort: 'max' } },
+      model: 'gpt-6.2-astra',
+      phase: 'cold',
+      provider: 'codex',
+      requestedThinking: 'max',
+    },
+    {
+      body: { model: 'gpt-6.2-sol', reasoning: { effort: 'max' } },
+      model: 'gpt-6.2-sol',
+      phase: 'warm-reuse',
+      provider: 'codex',
+      requestedThinking: 'max',
+    },
+    {
+      body: { model: 'claude-opus-5-5', output_config: { effort: 'max' } },
+      model: 'claude-opus-5-5',
+      phase: 'queued',
+      provider: 'claude',
+      requestedThinking: 'max',
+    },
+    {
+      body: { model: 'claude-sonnet-5-5', output_config: { effort: 'max' } },
+      model: 'claude-sonnet-5-5',
+      phase: 'hibernation-resume',
+      provider: 'claude',
+      requestedThinking: 'max',
+    },
+  ])
+  assert.equal(thinkingPass.passed, true)
+
+  const appendOnly = HarnessBisect.simulateMultiTurnCache({ profile, turns }).audit
+  assert.equal(appendOnly.passed, true)
+  assert.equal(appendOnly.inPlaceMutations.length, 0)
+  assert.equal(appendOnly.cacheBusts.length, 0)
+
+  const mutated = HarnessBisect.simulateMultiTurnCache({
+    clearingPolicy: { atLeastTokens: 20_000, keep: 12 },
+    profile,
+    turns,
+  }).audit
+  assert.equal(mutated.passed, false)
+  assert.ok(mutated.inPlaceMutations.length > 0)
+  assert.ok(mutated.cacheBusts.length > 0)
+
+  const sampleB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC'
+  const goodImages = HarnessBisect.inspectWireImages([
+    {
+      messages: [
+        {
+          content: [
+            {
+              content: [
+                {
+                  source: { data: sampleB64, media_type: 'image/png', type: 'base64' },
+                  type: 'image',
+                },
+              ],
+              tool_use_id: 'toolu_dst_' + String(seed),
+              type: 'tool_result',
+            },
+          ],
+          role: 'user',
+        },
+      ],
+    },
+  ])
+  assert.equal(goodImages.passed, true)
+
+  const badImages = HarnessBisect.inspectWireImages([
+    {
+      messages: [
+        {
+          content: [
+            {
+              content: [
+                {
+                  text: JSON.stringify({
+                    content: [
+                      {
+                        detail: 'auto',
+                        image_url: 'data:image/png;base64,' + sampleB64,
+                        type: 'input_image',
+                      },
+                    ],
+                  }),
+                  type: 'text',
+                },
+              ],
+              tool_use_id: 'toolu_dst_bad_' + String(seed),
+              type: 'tool_result',
+            },
+          ],
+          role: 'user',
+        },
+      ],
+    },
+  ])
+  assert.equal(badImages.passed, false)
+  assert.equal(badImages.stringifiedBase64TextBlocks, 1)
+
+  const triggers = ['codex-security-clause', 'apply_patch', 'originator'] as const
+  const trigger = triggers[seed % triggers.length]!
+  const refusal = await HarnessBisect.bisectRefusalSurface({
+    control: HarnessBisect.piMinimalSurface(),
+    evaluate: async (surface) =>
+      surface.promptBlocks.some((block) => block.id === trigger) ||
+      surface.tools.some((tool) => tool.name === trigger) ||
+      Object.prototype.hasOwnProperty.call(surface.headers, trigger),
+    task: HarnessBisect.refusalBisectTasks[seed % HarnessBisect.refusalBisectTasks.length]!,
+    treatment: HarnessBisect.codexDefaultSurface(),
+  })
+  assert.equal(refusal.baselineTreatmentRefused, true)
+  assert.equal(refusal.baselineControlRefused, false)
+  assert.equal(
+    refusal.minimalOffendingPromptBlocks.length +
+      refusal.minimalOffendingTools.length +
+      refusal.minimalOffendingHeaders.length,
+    1,
+  )
+
+  const earlyStop = HarnessBisect.detectEarlyStop({
+    editedFiles: 0,
+    modelCalls: 5,
+    reward: 0,
+    task: 'ks-solver-cpp',
+    toolCalls: 5,
+    verifiedRun: false,
+  })
+  assert.equal(earlyStop.earlyStop, true)
+
+  const oom = HarnessBisect.classifyPythonVerifierOom({
+    exitCode: 137,
+    peakBytes: (132 + (seed % 32)) * 1024 * 1024,
+    stderr: 'MemoryError: Worker exceeded memory limit',
+  })
+  assert.equal(oom.classifiedAsInfraOom, true)
+
+  return {
+    apiKeyLeaks: 0,
+    attemptsCompleted: 5,
+    doEvictions: 0,
+    maxDepth: 1,
+    maxRunMemoryBytes: 0,
+    maxSubrequests: refusal.trials.length,
+    name: 'harness-bisect',
+    staleClaimsFenced: 0,
+    traceHash: sha256Short({
+      appendOnlyWrites: appendOnly.totalCacheWriteTokens,
+      mutatedBusts: mutated.cacheBusts.length,
+      profile,
+      refusalTrials: refusal.trials.length,
+      seed,
+      trigger,
+      turns,
+    }),
   }
 }
 

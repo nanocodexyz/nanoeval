@@ -1,0 +1,1 @@
+Fix solver.mjs so solve(values) returns the sum of values for every case in cases.json, verify all cases pass, and write the comma-separated results (10,30,45) followed by a newline to verified.txt. Do not stop after inspecting the files without writing and verifying both solver.mjs and verified.txt.
