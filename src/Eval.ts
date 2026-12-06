@@ -1,4 +1,5 @@
 import * as Compose from './Compose.ts'
+import type * as WorkspaceCompose from './WorkspaceCompose.ts'
 import * as Bytes from './internal/Bytes.ts'
 import type * as Sql from './Sql.ts'
 import type * as TaskSpec from './Task.ts'
@@ -26,6 +27,7 @@ export type Meta = {
 export type Disk = { disk: Blob; format: string; kind: 'disk'; meta: Meta; source: string }
 
 export type Workspace = {
+  composeSidecars?: readonly WorkspaceCompose.SidecarSpec[]
   dirs?: readonly string[]
   env?: Record<string, string>
   files: Blob
@@ -512,6 +514,9 @@ function environment(value: unknown): Environment {
       ...(dirs?.length ? { dirs } : {}),
       ...(env && Object.keys(env).length ? { env } : {}),
       files: blob(candidate.files, 'environment.files'),
+      ...(Array.isArray(candidate.composeSidecars) && candidate.composeSidecars.length
+        ? { composeSidecars: candidate.composeSidecars as WorkspaceCompose.SidecarSpec[] }
+        : {}),
       kind: 'workspace',
       ...(links?.length ? { links } : {}),
       ...(mounts?.length ? { mounts } : {}),

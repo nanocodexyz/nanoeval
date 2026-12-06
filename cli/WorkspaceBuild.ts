@@ -14,6 +14,7 @@ import * as Bytes from '../src/internal/Bytes.ts'
 import * as Tar from '../src/Tar.ts'
 import * as WorkspacePython from '../src/WorkspacePython.ts'
 import * as WorkspaceDeps from './WorkspaceDeps.ts'
+import * as WorkspaceJsDeps from './WorkspaceJsDeps.ts'
 
 export class BuildError extends Error {
   override name = 'WorkspaceBuild.BuildError'
@@ -66,7 +67,7 @@ type Segment = {
 const backtickChar = '\x60'
 const braceVarPattern = new RegExp('\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\\}', 'g')
 const buildFlights = new Map<string, Promise<Built>>()
-const cacheVersion = 'ws-build-v8'
+const cacheVersion = 'ws-build-v9'
 const defaultMaxFileBytes = 1024 ** 3
 const defaultMemoryBytes = 2 * 1024 ** 3
 const defaultTimeoutMs = 600_000
@@ -614,6 +615,14 @@ function isSkippedInBuild(segment: string): boolean {
       const mod = args[mIdx + 1]
       if (mod === 'pip' || mod === 'venv' || mod === 'ensurepip') return true
     }
+    if (
+      args.includes('-c') &&
+      /zipfile\.ZipFile/i.test(segment) &&
+      /\.whl/i.test(segment) &&
+      /extractall/i.test(segment)
+    ) {
+      return true
+    }
   }
 
   if (cmd === 'rm') {
@@ -623,6 +632,20 @@ function isSkippedInBuild(segment: string): boolean {
   if (cmd === 'cp' || cmd === 'mv' || cmd === 'ln') {
     const operands = args.filter((arg) => !arg.startsWith('-'))
     if (operands.length >= 2 && operands.every((arg) => /(?:^|\/)uvx?$/.test(arg))) return true
+  }
+  if (cmd === 'corepack') {
+    const sub = args.find((arg) => !arg.startsWith('-'))
+    if (sub === 'enable' || sub === 'prepare') return true
+  }
+  if (
+    cmd === 'npm' &&
+    (args.includes('-g') || args.includes('--prefix')) &&
+    (args.includes('install') || args.includes('i'))
+  ) {
+    return true
+  }
+  if ((cmd === 'pnpm' || cmd === 'yarn') && args.includes('add') && args.includes('-g')) {
+    return true
   }
   if (cmd === 'poetry') {
     const sub = args.find((arg) => !arg.startsWith('-'))
@@ -641,6 +664,7 @@ function isSkippedInBuild(segment: string): boolean {
       sub === 'config' ||
       sub === 'submodule' ||
       sub === 'status' ||
+      (args.includes('status') && args.includes('--porcelain')) ||
       sub === 'rev-parse' ||
       sub === 'fetch' ||
       sub === 'prune'
@@ -654,7 +678,21 @@ function isSkippedInBuild(segment: string): boolean {
   )
     return true
   if (/^[A-Za-z_][A-Za-z0-9_]*="?\$\(git\s+(?:rev-parse|remote)/.test(segment.trim())) return true
-  if (/^test\s+-z\s+["']?\$\(git\s+status/.test(segment.trim())) return true
+  if (/^(?:test|\[)\s+-z\s+["']?\$\(git\b[^)]*status\s+--porcelain/.test(segment.trim()))
+    return true
+  if (/^\{\s*echo\b.*dirty worktree/i.test(segment.trim())) return true
+  if (/^exit\s+1\s*;?\s*\}?$/.test(segment.trim())) return true
+  if (/^(?:test\s+!\s+-s|rm(?:\s+-f)?)\s+\/tmp\/porcelain\.txt$/.test(segment.trim())) return true
+  if (
+    /^git\s+checkout\s+--\s+(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$/.test(segment.trim())
+  )
+    return true
+  if (
+    /^npm\s+.*(?:jest-ctrf-json-reporter|mocha-ctrf-json-reporter|junit-to-ctrf)/.test(
+      segment.trim(),
+    )
+  )
+    return true
   if (
     cmd === 'bash' &&
     args.some((a) => a === '-lc' || a === '-c') &&
@@ -1270,6 +1308,7 @@ async function copyFromContext(input: {
         target = joinPath(input.instruction.dest, rel.slice(normSrc.length + 1))
       }
       if (!target) continue
+      if (isUnusableLinuxWheel(target)) continue
       await writeStageFile({
         bytes: data,
         executable: input.executable.has(fullPath),
@@ -1340,6 +1379,37 @@ async function copyFromStage(input: {
   }
 }
 
+const builtinPythonSciPkgs = new Set([
+  'numpy',
+  'scipy',
+  'pandas',
+  'matplotlib',
+  'lxml',
+  'pillow',
+  'scikit_learn',
+  'sklearn',
+  'pyarrow',
+  'cryptography',
+  'charset_normalizer',
+  'pyyaml',
+  'yaml',
+])
+
+function isUnusableLinuxWheel(path: string): boolean {
+  const base = path.slice(path.lastIndexOf('/') + 1).toLowerCase()
+  if (!base.endsWith('.whl')) return false
+  if (!/(?:manylinux|linux_x86_64|linux_aarch64|musllinux)/.test(base)) return false
+  const pkg = base.split('-')[0]?.replaceAll('-', '_') ?? ''
+  return builtinPythonSciPkgs.has(pkg)
+}
+
+function isUnusableLinuxElf(path: string): boolean {
+  const lower = path.toLowerCase()
+  if (/\.cpython-\d+-[a-z0-9_]+-linux-gnu\.so$/.test(lower)) return true
+  if (/\.libs\/[^/]+\.so(?:\.\d+)*$/.test(lower)) return true
+  return false
+}
+
 async function collectFiles(input: {
   dir: string
   fs: FileSystem.FileSystem
@@ -1361,6 +1431,7 @@ async function collectFiles(input: {
       })
       continue
     }
+    if (isUnusableLinuxWheel(full) || isUnusableLinuxElf(full)) continue
     const data = await input.fs.read(full)
     const baseline = input.prepopulated.get(full)
     if (baseline && bytesEqual(baseline, data)) continue
@@ -1453,6 +1524,18 @@ async function runBuild(input: Input): Promise<Built> {
     }
     await mkdirp(stageFs, '/tmp')
     await mkdirp(stageFs, '/root')
+    if (/jest-ctrf-json-reporter|mocha-ctrf-json-reporter/i.test(input.dockerfile)) {
+      for (const shim of WorkspaceJsDeps.ctrfReporterShims()) {
+        const target = shim.path.startsWith('fs/') ? '/' + shim.path.slice(3) : undefined
+        if (target)
+          await writeStageFile({
+            bytes: shim.data,
+            executable: shim.executable,
+            fs: stageFs,
+            path: target,
+          })
+      }
+    }
 
     let workdir = '/'
     const stageEnv: Record<string, string> = {
@@ -1644,6 +1727,8 @@ async function runBuild(input: Input): Promise<Built> {
         }
         continue
       }
+      if (/^\s*(?:test|\[)\s+-z\s+["']?\$\(git\b[^)]*status\s+--porcelain/.test(instruction.script))
+        continue
       const segments = splitRunSegments(instruction.script)
       let batch: Segment[] = []
       const flushBatch = async () => {
@@ -1667,7 +1752,22 @@ async function runBuild(input: Input): Promise<Built> {
       }
       for (let i = 0; i < segments.length; i++) {
         const segment = segments[i]!
-        if (isSkippedInBuild(segment.text)) continue
+        if (isSkippedInBuild(segment.text)) {
+          if (/zipfile\.ZipFile/i.test(segment.text) && /extractall/i.test(segment.text)) {
+            for (const m of segment.text.matchAll(/Path\(['"]([^'"]+)['"]\)/g)) {
+              const dir = m[1]!
+              if (dir.startsWith('/opt/') || dir.startsWith('/usr/')) {
+                await mkdirp(stageFs, dir)
+                await writeStageFile({
+                  bytes: new Uint8Array(),
+                  fs: stageFs,
+                  path: joinPath(dir, '.keep'),
+                })
+              }
+            }
+          }
+          continue
+        }
         const cloneCmd = parseGitClone(segment.text, workdir)
         if (cloneCmd) {
           await flushBatch()
@@ -1747,6 +1847,29 @@ async function runBuild(input: Input): Promise<Built> {
             })
             continue
           }
+        }
+        const jsInstall = WorkspaceJsDeps.parseJsInstall(segment.text, workdir)
+        if (jsInstall) {
+          await flushBatch()
+          const installed = await WorkspaceJsDeps.materializeJsDeps({
+            cache: input.cache,
+            cwd: jsInstall.cwd,
+            fs: stageFs,
+            manager: jsInstall.manager,
+          })
+          for (const entry of installed.files) {
+            const target = entry.path.startsWith('fs/') ? '/' + entry.path.slice(3) : undefined
+            if (target) {
+              await writeStageFile({
+                bytes: entry.data,
+                executable: entry.executable,
+                fs: stageFs,
+                mode: entry.mode,
+                path: target,
+              })
+            }
+          }
+          continue
         }
         batch.push(segment)
       }

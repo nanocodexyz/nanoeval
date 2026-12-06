@@ -10,6 +10,7 @@ import * as Bytes from '../src/internal/Bytes.ts'
 import * as Tar from '../src/Tar.ts'
 import * as Task from '../src/Task.ts'
 import * as Workspace from '../src/Workspace.ts'
+import * as WorkspaceCompose from '../src/WorkspaceCompose.ts'
 import * as WorkspaceBuild from './WorkspaceBuild.ts'
 import * as WorkspaceDeps from './WorkspaceDeps.ts'
 
@@ -305,6 +306,33 @@ export async function normalize(
     }
   } else if (chosen === 'workspace') {
     const layout = Workspace.dockerfile(dockerfileText)
+    const composeKey = Object.keys(item.files).find((k) =>
+      /^environment\/(?:docker-)?compose\.ya?ml$/i.test(k),
+    )
+    const composePlan =
+      task.compose && composeKey
+        ? WorkspaceCompose.analyze({
+            composeYaml: Bytes.toText(item.files[composeKey]!),
+            files: item.files,
+          })
+        : undefined
+    const composeFiles: WorkspaceDeps.FileEntry[] = []
+    if (composePlan?.ok) {
+      for (const m of composePlan.mounts) {
+        const bytes = item.files[m.from]
+        if (bytes)
+          composeFiles.push({
+            data: bytes,
+            executable: item.executable?.includes(m.from) ?? false,
+            path: 'fs/' + m.to.replace(/^\/+/, ''),
+          })
+      }
+      composeFiles.push({
+        data: Bytes.fromText(WorkspaceCompose.pythonVirtualNetBridge(composePlan)),
+        executable: false,
+        path: 'fs/usr/local/lib/python3.14/site-packages/sitecustomize.py',
+      })
+    }
     const envPyproject =
       item.files['environment/pyproject.toml'] &&
       Bytes.toText(item.files['environment/pyproject.toml'])
@@ -387,17 +415,19 @@ export async function normalize(
       if (testBuild.hasTestsScript) builtTestsArchive = Tar.pack(combinedTests)
       else extraTestFiles = combinedTests
     } else {
-      extraTestFiles = [...testDeps.files, ...testMountFiles]
+      extraTestFiles = [...testDeps.files, ...testMountFiles, ...composeFiles]
     }
     const envArchive = envBuild
-      ? Tar.pack(dedupeEntries([...envDeps.files, ...envBuild.files]))
+      ? Tar.pack(dedupeEntries([...envDeps.files, ...envBuild.files, ...composeFiles]))
       : archive(item, 'environment', {
-          extra: envDeps.files,
+          extra: [...envDeps.files, ...composeFiles],
           skip: ['environment/Dockerfile'],
         })
+    const mergedEnv = { ...(composePlan?.ok ? composePlan.mainEnv : {}), ...layout.env }
     environment = {
+      ...(composePlan?.ok ? { composeSidecars: composePlan.sidecars } : {}),
       ...(layout.dirs.length ? { dirs: layout.dirs } : {}),
-      ...(Object.keys(layout.env).length ? { env: layout.env } : {}),
+      ...(Object.keys(mergedEnv).length ? { env: mergedEnv } : {}),
       files: await upload(envArchive),
       kind: 'workspace',
       ...(layout.links.length ? { links: layout.links } : {}),

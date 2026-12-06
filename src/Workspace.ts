@@ -6,6 +6,7 @@ import {
   MemoryFileSystem,
   Node,
   type Python,
+  VirtualNet,
 } from 'nanocode-ts/bash'
 import type * as Eval from './Eval.ts'
 import * as Bytes from './internal/Bytes.ts'
@@ -13,6 +14,7 @@ import * as Judge from './Judge.ts'
 import * as Tar from './Tar.ts'
 import * as Task from './Task.ts'
 import * as Verdict from './Verdict.ts'
+import * as WorkspaceCompose from './WorkspaceCompose.ts'
 import * as WorkspacePython from './WorkspacePython.ts'
 
 export class InvalidError extends Error {
@@ -21,6 +23,7 @@ export class InvalidError extends Error {
 
 export type Exec = {
   collect?: string
+  composeSidecars?: readonly WorkspaceCompose.SidecarSpec[]
   cwd: string
   env: Record<string, string>
   files: readonly (readonly [path: string, base64: string])[]
@@ -308,12 +311,18 @@ function stripConditionalJsGuards(text: string): string {
 }
 
 export function eligible(input: {
+  composeYaml?: string
   dockerfile?: string
+  files?: Readonly<Record<string, Uint8Array>>
   task: Task.Task
   tests?: string
   verifierDockerfile?: string
 }): Eligibility {
-  if (input.task.compose) return { ok: false, reason: 'uses Compose services' }
+  if (input.task.compose) {
+    if (!input.composeYaml || !input.files) return { ok: false, reason: 'uses Compose services' }
+    const plan = WorkspaceCompose.analyze({ composeYaml: input.composeYaml, files: input.files })
+    if (!plan.ok) return { ok: false, reason: plan.reason }
+  }
   try {
     dockerfile(input.dockerfile)
   } catch (error) {
@@ -324,7 +333,7 @@ export function eligible(input: {
     '\n' +
     stripConditionalJsGuards(stripShellComments(input.dockerfile ?? '')) +
     '\n' +
-    stripShellComments(input.verifierDockerfile ?? '') +
+    stripConditionalJsGuards(stripShellComments(input.verifierDockerfile ?? '')) +
     '\n' +
     stripShellComments(input.tests ?? '')
   for (const [pattern, label] of nativePatterns)
@@ -490,6 +499,7 @@ export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec 
 export function solve(input: { solution: Uint8Array; task: Eval.Task }): Exec {
   const envSpec = environment(input.task)
   return {
+    ...(envSpec.composeSidecars?.length ? { composeSidecars: envSpec.composeSidecars } : {}),
     cwd: envSpec.workdir,
     env: { ...envSpec.env, ...input.task.env, ...input.task.solution?.env },
     files: placed(input.solution, { from: 'solution/', to: solutionRoot }),
@@ -522,6 +532,7 @@ export function verifier(input: {
   ]
   return {
     collect: logs,
+    ...(envSpec.composeSidecars?.length ? { composeSidecars: envSpec.composeSidecars } : {}),
     cwd: envSpec.workdir,
     env: {
       ...envSpec.env,
@@ -677,7 +688,23 @@ export async function run(input: run.Input): Promise<Ran> {
   const activeFetch: typeof fetch = exec.offline
     ? denyFetch
     : (input, init) => globalThis.fetch(input, init)
-  const commands = { ...Node.commands({ fetch: activeFetch }), ...rootCommands }
+  const virtualNet = input.virtualNet ?? VirtualNet.create()
+  if (exec.composeSidecars?.length) {
+    WorkspaceCompose.attach({
+      createPythonHttpHandler: VirtualNet.createPythonHttpHandler,
+      fs: targetFs,
+      plan: {
+        mainEnv: {},
+        mainService: 'main',
+        mounts: [],
+        ok: true,
+        sidecars: [...exec.composeSidecars],
+      },
+      python: input.python,
+      virtualNet,
+    })
+  }
+  const commands = { ...Node.commands({ fetch: activeFetch, virtualNet }), ...rootCommands }
   const python: Python.Options = {
     maxBytes: 1024 ** 3,
     ...input.python,
@@ -697,6 +724,7 @@ export async function run(input: run.Input): Promise<Ran> {
           timeoutMs: exec.timeoutMs,
         },
         python,
+        virtualNet,
       })
       for (const hook of exec.isolate.collect) {
         const collected = await collector.exec(hook.command, {
@@ -727,6 +755,7 @@ export async function run(input: run.Input): Promise<Ran> {
       timeoutMs: exec.timeoutMs,
     },
     python,
+    virtualNet,
   })
   for (const [path, data] of exec.files) {
     const bytes = Bytes.fromBase64(data)
@@ -762,6 +791,7 @@ export declare namespace run {
     fs: FileSystem.FileSystem
     maxMemoryBytes?: number
     python?: Python.Options
+    virtualNet?: VirtualNet.VirtualNet
   }
 }
 

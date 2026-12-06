@@ -201,7 +201,12 @@
       "nginx-request-logging",
       "openssl-selfsigned-cert"
     ],
-    "smoke": ["cancel-async-tasks", "fix-git", "git-leak-recovery", "openssl-selfsigned-cert"],
+    "smoke": [
+      "cancel-async-tasks",
+      "fix-git",
+      "git-leak-recovery",
+      "openssl-selfsigned-cert"
+    ],
     "ten-minute": [
       "configure-git-webserver",
       "fix-code-vulnerability",
@@ -218,7 +223,11 @@
     ]
   },
   "terminal-bench-4.1": {
-    "harness-bisect-cache": ["arcane-timeout", "ontology-kg-querying", "sglang-qwen-burst"],
+    "harness-bisect-cache": [
+      "arcane-timeout",
+      "ontology-kg-querying",
+      "sglang-qwen-burst"
+    ],
     "harness-bisect-claude": [
       "biped-contact-dynamics",
       "ks-solver-cpp",
@@ -226,14 +235,22 @@
       "nextjs-performance",
       "roy-polymorph-cn"
     ],
-    "harness-bisect-refusal": ["formal-crypto", "interleaved-vigenere", "music-harmony"],
-    "harness-bisect-sol": ["embedding-drift-monitor", "html-js-filter"],
+    "harness-bisect-refusal": [
+      "formal-crypto",
+      "interleaved-vigenere",
+      "music-harmony"
+    ],
+    "harness-bisect-sol": [
+      "embedding-drift-monitor",
+      "html-js-filter"
+    ],
     "sandboxless": [
       "bun-sourcemap-leak",
       "cargo-flight-dispatch",
       "embedding-drift-monitor",
       "fin-saccr-rwa",
       "foodstuff-beta-activity",
+      "freight-dispatch-shift",
       "glycan-ms2-elucidation",
       "hof-topology-interpenetration",
       "html-js-filter",
@@ -251,7 +268,11 @@
       "sound-change-cascade",
       "telecom-entity-resolution"
     ],
-    "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"],
+    "sandboxless-canary": [
+      "cargo-flight-dispatch",
+      "session-window-debug",
+      "sound-change-cascade"
+    ],
     "sandboxless-live": [
       "bun-sourcemap-leak",
       "cargo-flight-dispatch",
@@ -277,6 +298,7 @@
       "embedding-drift-monitor",
       "fin-saccr-rwa",
       "foodstuff-beta-activity",
+      "freight-dispatch-shift",
       "glycan-ms2-elucidation",
       "hof-topology-interpenetration",
       "html-js-filter",
@@ -292,7 +314,11 @@
     ]
   },
   "terminal-bench-4.1-workspace": {
-    "harness-bisect-cache": ["arcane-timeout", "ontology-kg-querying", "sglang-qwen-burst"],
+    "harness-bisect-cache": [
+      "arcane-timeout",
+      "ontology-kg-querying",
+      "sglang-qwen-burst"
+    ],
     "harness-bisect-claude": [
       "biped-contact-dynamics",
       "ks-solver-cpp",
@@ -300,8 +326,15 @@
       "nextjs-performance",
       "roy-polymorph-cn"
     ],
-    "harness-bisect-refusal": ["formal-crypto", "interleaved-vigenere", "music-harmony"],
-    "harness-bisect-sol": ["embedding-drift-monitor", "html-js-filter"],
+    "harness-bisect-refusal": [
+      "formal-crypto",
+      "interleaved-vigenere",
+      "music-harmony"
+    ],
+    "harness-bisect-sol": [
+      "embedding-drift-monitor",
+      "html-js-filter"
+    ],
     "sandboxless": [
       "bun-sourcemap-leak",
       "cargo-flight-dispatch",
@@ -325,7 +358,11 @@
       "sound-change-cascade",
       "telecom-entity-resolution"
     ],
-    "sandboxless-canary": ["cargo-flight-dispatch", "session-window-debug", "sound-change-cascade"],
+    "sandboxless-canary": [
+      "cargo-flight-dispatch",
+      "session-window-debug",
+      "sound-change-cascade"
+    ],
     "sandboxless-live": [
       "bun-sourcemap-leak",
       "cargo-flight-dispatch",
