@@ -287,6 +287,7 @@ export class Run extends DurableObject<Env> {
   private readonly driving = new Map<string, Promise<void>>()
   private readonly evidenced = new Map<string, Branch.Evidence | null>()
   private readonly renewalRetries = new Map<number, Opening.RenewalRetry>()
+  private readonly askDeadlines = new Map<string, Turn.Turn['deadline']>()
   private readonly warmed = new Map<
     string,
     { at: number; deadline: NonNullable<Turn.Turn['deadline']> }
@@ -2152,6 +2153,7 @@ export class Run extends DurableObject<Env> {
       }
       const finishedAt = Date.now()
       this.setMeta({ ...this.meta()!, finishedAt })
+      this.askDeadlines.clear()
       this.cursors.clear()
       this.evidenced.clear()
       this.warmed.clear()
@@ -2827,6 +2829,7 @@ export class Run extends DurableObject<Env> {
       this.cursors.delete(name)
       this.evidenced.delete(name)
       this.warmed.delete(name)
+      this.clearAskDeadlines(name)
     }
     if (submitted && row.phase === 'run')
       for (const name of [...branches, ...verifiers]) await this.halt(name, this.sessions(row))
@@ -5050,9 +5053,10 @@ export class Run extends DurableObject<Env> {
     if (!Config.isSession(agent.provider))
       throw new Refusal(409, 'the agent of the attempt is not a session')
     const now = Date.now()
+    const askKey = input.session + '\0' + input.requestId
     const warmed = input.deadlineAt === undefined ? this.warmed.get(input.session) : undefined
-    this.warmed.delete(input.session)
     const deadline =
+      this.askDeadlines.get(askKey) ??
       (warmed && now - warmed.at < 30_000 ? warmed.deadline : undefined) ??
       Turn.deadline(this.config().limits, {
         limitMs:
@@ -5061,6 +5065,7 @@ export class Run extends DurableObject<Env> {
             : input.deadlineAt - now,
         now,
       })
+    this.rememberAskDeadline(askKey, deadline)
     const turn = await this.turnOf(row, {
       ...(input.branch === undefined ? {} : { branch: input.branch }),
       deadline,
@@ -5070,6 +5075,8 @@ export class Run extends DurableObject<Env> {
     this.mine(row)
     try {
       const report = await Harness.submit(this.sessions(row), input.session, turn)
+      this.warmed.delete(input.session)
+      this.askDeadlines.delete(askKey)
       this.keep(
         row,
         Turn.record,
@@ -5080,6 +5087,21 @@ export class Run extends DurableObject<Env> {
     } catch (error) {
       throw await this.unpaid(row, error)
     }
+  }
+
+  private clearAskDeadlines(session: string) {
+    const prefix = session + '\0'
+    for (const key of this.askDeadlines.keys()) {
+      if (key.startsWith(prefix)) this.askDeadlines.delete(key)
+    }
+  }
+
+  private rememberAskDeadline(key: string, deadline: Turn.Turn['deadline']) {
+    if (!this.askDeadlines.has(key) && this.askDeadlines.size >= 2000) {
+      const oldest = this.askDeadlines.keys().next().value
+      if (oldest !== undefined) this.askDeadlines.delete(oldest)
+    }
+    this.askDeadlines.set(key, deadline)
   }
 
   private async turnOf(
@@ -5914,6 +5936,7 @@ export class Run extends DurableObject<Env> {
       this.cursors.delete(name)
       this.evidenced.delete(name)
       this.warmed.delete(name)
+      this.clearAskDeadlines(name)
     }
     for (const [name, body] of kept) this.putArtifact(row.id, name, body)
     if (requested !== undefined)
