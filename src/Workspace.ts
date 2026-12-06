@@ -300,7 +300,7 @@ function stripShellComments(text: string): string {
 
 function stripConditionalJsGuards(text: string): string {
   return text
-    .replace(/\bif\s+\[\s+-f\s+["']?package\.json["']?\s*\]\s*;\s*then\b[^\n;]*?\bfi\b/gi, '')
+    .replace(/\bif\s+\[\s+-f\s+["']?package\.json["']?\s*\]\s*;\s*then\b[^\n]*?\bfi\b/gi, '')
     .replace(
       /\[\s+-f\s+["']?package\.json["']?\s*\]\s*&&\s*(?:npm|pnpm)\s+(?:ci|install)[^\n;&|]*/gi,
       '',
