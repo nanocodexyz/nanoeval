@@ -30,7 +30,7 @@ export type Turn = {
   persistFinish?: true
   prompt: string
   promptVariant?: Config.PromptVariant
-  provider: 'claude' | 'codex'
+  provider: 'claude' | 'codex' | 'pi'
   refusalFallback?: Config.RefusalFallback
   requestId: string
   resultEffort?: Config.Effort

@@ -36,6 +36,7 @@ export const enforced: readonly string[] = [
   'claude-code',
   'codex',
   'nanocode-claude',
+  'nanocode-pi',
   'oracle',
   'stock-claude',
 ]

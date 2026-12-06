@@ -1,3 +1,4 @@
+import * as Config from './Config.ts'
 import type * as Atif from './Atif.ts'
 import * as Installed from './Installed.ts'
 import * as Result from './Result.ts'
@@ -125,8 +126,7 @@ export function trial(attempt: Result.Attempt, options: trial.Options): Record<s
         ? null
         : {
             name: attempt.agent.model,
-            provider:
-              (installed?.provider ?? attempt.agent.provider) === 'claude' ? 'anthropic' : 'openai',
+            provider: Config.wireProvider(attempt.agent) === 'claude' ? 'anthropic' : 'openai',
           },
     },
     agent_result:

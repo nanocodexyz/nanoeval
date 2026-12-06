@@ -6,8 +6,7 @@ import * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import type * as Dataset from '../datasets/Dataset.ts'
-import type * as Config from '../src/Config.ts'
-import * as Installed from '../src/Installed.ts'
+import * as Config from '../src/Config.ts'
 import * as Pins from '../src/Pins.ts'
 import type * as Runs from '../src/Runs.ts'
 
@@ -282,9 +281,7 @@ export function credentials(input: {
   const wanted = new Map<keyof typeof keys, string[]>()
   for (const agent of input.agents) {
     if (agent.provider === 'oracle') continue
-    const provider = Installed.is(agent.provider)
-      ? Installed.provider(agent.provider, agent.api)
-      : agent.provider
+    const provider = Config.wireProvider(agent)
     wanted.set(provider, [...(wanted.get(provider) ?? []), 'the agent ' + agent.id])
   }
   if (input.judge)
