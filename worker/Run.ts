@@ -2271,8 +2271,10 @@ export class Run extends DurableObject<Env> {
         typeof error === 'object' &&
         error !== null &&
         (error as { retryable?: unknown }).retryable === true
-      )
+      ) {
+        this.ctx.waitUntil(this.scheduleTick(250))
         return
+      }
       const current = Ledger.held(this.sql, { claim: row.claim!, id: row.id })
       if (!current) return
       await this.finish(current, {
@@ -2342,6 +2344,7 @@ export class Run extends DurableObject<Env> {
         last = error
         if (!(error instanceof Harness.RequestError) || !error.retryable || attempt === 2)
           throw error
+        if (/Subrequest depth limit exceeded/i.test(error.message)) throw error
         await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)))
       }
     }
@@ -2401,6 +2404,9 @@ export class Run extends DurableObject<Env> {
             if (error instanceof Harness.RequestError && error.retryable) {
               const latest = this.mine(row)
               if (latest.deadline_at !== null && Date.now() > latest.deadline_at) throw error
+              // Break Cloudflare workerd actor borrowed-IoContext subrequest-depth chains by
+              // returning from this drive so the next alarm() re-drives on a fresh depth-0 context.
+              if (/Subrequest depth limit exceeded/i.test(error.message)) throw error
               await new Promise((resolve) => setTimeout(resolve, Math.max(pollMs, 500)))
               continue
             }
@@ -5910,7 +5916,7 @@ export class Run extends DurableObject<Env> {
         for (const [index, name] of sessions.entries()) {
           const events =
             prefetchedEvents?.get(name) ??
-            (await Harness.events(this.sessions(row), name, requestId))
+            (await this.retryHarness(() => Harness.events(this.sessions(row), name, requestId)))
           usages.push(Atif.usage(events))
           if (Cascade.fixing(agent, index)) fixUsage.push(usages.at(-1)!)
           const projected = Object.entries(this.projected(row, { events, session: name }))

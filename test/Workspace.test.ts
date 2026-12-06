@@ -1640,6 +1640,21 @@ test('Workspace.isTransientRuntimeError identifies Cloudflare Worker isolate res
     true,
   )
   assert.equal(Workspace.isTransientRuntimeError(new Error('Network connection lost.')), true)
+  assert.equal(
+    Workspace.isTransientRuntimeError(
+      new Error(
+        'Subrequest depth limit exceeded. This request looped back into the Workers runtime too many times.',
+      ),
+    ),
+    true,
+  )
+  assert.equal(
+    Workspace.isTransientRuntimeError(
+      new Error('RemoteSql.StaleLeaseError: the runner lease of epoch 7 was taken by epoch 8'),
+    ),
+    true,
+  )
+  assert.equal(Workspace.isTransientRuntimeError(new Error('turn requires reopen')), true)
   assert.equal(Workspace.isTransientRuntimeError({ message: 'reset', retryable: true }), true)
   assert.equal(Workspace.isTransientRuntimeError(new Error('invalid JSON payload')), false)
 })

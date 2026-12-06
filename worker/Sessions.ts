@@ -44,12 +44,29 @@ function refuse(message: string): Response {
 type Opened = App.create.Limits &
   Pick<Contracts.AgentConfiguration, 'cell_yield_ms' | 'headless' | 'hedge'>
 
+const attemptAgentCache = new Map<string, Config.Agent>()
+const attemptNetworkCache = new Map<string, boolean>()
+const maxAttemptCacheEntries = 512
+
+function cacheSet<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.size >= maxAttemptCacheEntries) {
+    const first = map.keys().next().value
+    if (first !== undefined) map.delete(first)
+  }
+  map.set(key, value)
+}
+
 async function agentOf(env: Env, session: Proxy.Session): Promise<Config.Agent> {
+  const key = session.run + ':' + session.attempt
+  const cached = attemptAgentCache.get(key)
+  if (cached) return cached
   const answer = await env.RUNS.get(env.RUNS.idFromName(session.run)).fetch(
     'https://run.internal/attempts/' + session.attempt + '/agent',
   )
   if (!answer.ok) throw new Error('the run answered ' + answer.status)
-  return answer.json<Config.Agent>()
+  const agent = await answer.json<Config.Agent>()
+  cacheSet(attemptAgentCache, key, agent)
+  return agent
 }
 
 export function subscriptionWireProvider(
@@ -366,11 +383,18 @@ export const workspaces = App.create<Env>({
     fetch: (authority, env) => async (input, init) => {
       const parsed = authority.session_name ? Proxy.session(authority.session_name) : undefined
       if (parsed) {
-        const response = await env.RUNS.get(env.RUNS.idFromName(parsed.run)).fetch(
-          'https://run.internal/attempts/' + parsed.attempt + '/network',
-        )
-        if (response.ok && !(await response.json<{ allowInternet: boolean }>()).allowInternet)
-          throw new Error('network access is disabled for this task')
+        const key = parsed.run + ':' + parsed.attempt
+        let allowed = attemptNetworkCache.get(key)
+        if (allowed === undefined) {
+          const response = await env.RUNS.get(env.RUNS.idFromName(parsed.run)).fetch(
+            'https://run.internal/attempts/' + parsed.attempt + '/network',
+          )
+          if (response.ok) {
+            allowed = (await response.json<{ allowInternet: boolean }>()).allowInternet
+            cacheSet(attemptNetworkCache, key, allowed)
+          }
+        }
+        if (allowed === false) throw new Error('network access is disabled for this task')
       }
       return fetch(input, init)
     },

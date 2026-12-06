@@ -55,7 +55,7 @@ export type Layout = {
 export type Eligibility = { ok: true } | { ok: false; reason: string }
 
 const transientRuntimePattern =
-  /Worker exceeded memory limit|Workers runtime canceled this request|Network connection lost|exceeded CPU|internal error|temporarily unavailable|reset because its code was updated/i
+  /Worker exceeded memory limit|Workers runtime canceled this request|Subrequest depth limit exceeded|Network connection lost|exceeded CPU|internal error|temporarily unavailable|reset because its code was updated|StaleLeaseError|turn requires reopen/i
 
 export function isTransientRuntimeError(error: unknown): boolean {
   if (typeof error === 'object' && error !== null) {
