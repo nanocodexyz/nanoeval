@@ -473,6 +473,13 @@ export class Run extends DurableObject<Env> {
       return json({ error: 'route not found' }, 404)
     } catch (error) {
       if (error instanceof Refusal) return json({ error: error.message }, error.status)
+      if (error instanceof Harness.RequestError)
+        return json(
+          { error: error.message },
+          error.status !== undefined && error.status >= 400 && error.status < 600
+            ? error.status
+            : 502,
+        )
       if (
         error instanceof Config.InvalidError ||
         error instanceof Config.UnsupportedError ||

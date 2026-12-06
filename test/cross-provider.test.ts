@@ -8,6 +8,7 @@ import * as Blocklist from '../src/Blocklist.ts'
 import * as Cascade from '../src/Cascade.ts'
 import * as Compare from '../src/Compare.ts'
 import * as Config from '../src/Config.ts'
+import * as Proxy from '../src/Proxy.ts'
 import * as Harbor from '../src/Harbor.ts'
 import * as Ledger from '../src/Ledger.ts'
 import type * as Result from '../src/Result.ts'
@@ -539,4 +540,58 @@ test('Run DO routes payer, harness provider, and webBlocklist webSearch by wireP
   assert.deepEqual(Cascade.stage(piAgent, 1), { model: 'claude-opus-5-5', provider: 'codex' })
   assert.equal(Config.wireProvider(Cascade.stage(piAgent, 0)), 'codex')
   assert.equal(Config.wireProvider(Cascade.stage(piAgent, 1)), 'claude')
+})
+
+test('Proxy.generates, Proxy.metered, and Proxy.planBody cover backend-api/codex/responses and v1/responses', () => {
+  assert.equal(Proxy.generates('codex', 'responses'), true)
+  assert.equal(Proxy.generates('codex', 'v1/responses'), true)
+  assert.equal(Proxy.generates('codex', 'backend-api/codex/responses'), true)
+  assert.equal(Proxy.generates('codex', 'backend-api/codex/responses/compact'), true)
+  assert.equal(Proxy.generates('codex', 'v1/chat/completions'), true)
+  assert.equal(Proxy.generates('codex', 'models'), false)
+
+  const usage = Proxy.metered('codex', [
+    {
+      path: 'backend-api/codex/responses',
+      status: 200,
+      usage: {
+        cacheWriteTokens: 0,
+        cachedTokens: 1000,
+        costUsd: 0.01,
+        inputTokens: 5000,
+        outputTokens: 200,
+      },
+    },
+    {
+      path: 'v1/responses',
+      status: 200,
+      usage: {
+        cacheWriteTokens: 0,
+        cachedTokens: 500,
+        costUsd: 0.02,
+        inputTokens: 3000,
+        outputTokens: 150,
+      },
+    },
+  ])
+  assert.equal(usage.modelCalls, 2)
+  assert.equal(usage.inputTokens, 8000)
+  assert.equal(usage.outputTokens, 350)
+  assert.equal(usage.cachedTokens, 1500)
+
+  const body = new TextEncoder().encode(
+    JSON.stringify({
+      instructions: 'system prompt',
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
+      max_output_tokens: 16384,
+      model: 'gpt-6.2-astra',
+    }),
+  ).buffer as ArrayBuffer
+  const normalized = JSON.parse(
+    new TextDecoder().decode(
+      Proxy.planBody({ body, path: 'backend-api/codex/responses', provider: 'codex' }),
+    ),
+  ) as Record<string, unknown>
+  assert.equal(normalized['max_output_tokens'], undefined)
+  assert.equal(normalized['store'], false)
 })

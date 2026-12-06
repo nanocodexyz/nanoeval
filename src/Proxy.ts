@@ -163,8 +163,16 @@ export function route(provider: Provider, path: string): string | undefined {
   return routes[provider].includes(clean) ? clean : undefined
 }
 
+function canonicalPath(provider: Provider, path: string): string {
+  if (provider !== 'codex') return path
+  const clean = path.replace(/^\/+/, '')
+  if (clean.startsWith('backend-api/codex/')) return clean.slice('backend-api/codex/'.length)
+  if (clean.startsWith('v1/')) return clean.slice('v1/'.length)
+  return clean
+}
+
 export function generates(provider: Provider, path: string): boolean {
-  return generations[provider].includes(path)
+  return generations[provider].includes(canonicalPath(provider, path))
 }
 
 export function forward(input: forward.Input): { headers: Headers; url: string } {
@@ -247,7 +255,8 @@ function itemText(content: unknown): string {
 }
 
 export function planBody(input: planBody.Input): ArrayBuffer {
-  const { body, path, provider } = input
+  const { body, provider } = input
+  const path = canonicalPath(provider, input.path)
   if (
     !(provider === 'claude' && path === 'v1/messages') &&
     !(provider === 'codex' && path === 'responses')
