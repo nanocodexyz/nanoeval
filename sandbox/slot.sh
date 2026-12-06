@@ -1417,8 +1417,15 @@ separate() {
         fi
         rm -rf "$dir/io/artifact.$index"
       done 7<"$dir/separate/artifacts"
-      guest_copy "$dir" tests "${options[@]}"
-      vm "$dir" exec "${options[@]}" --user 0 -- chmod +x /tests/test.sh
+      if ! vm "$dir" exec "${options[@]}" --user 0 -- test -f /tests/test.sh; then
+        rm -rf "$dir/io/tests"
+        cp -R "$dir/task/tests" "$dir/io/tests"
+        vm "$dir" copy-in --socket vm.sock tests /tests
+        rm -rf "$dir/io/tests"
+      fi
+      if ! vm "$dir" exec "${options[@]}" -- test -x /tests/test.sh; then
+        vm "$dir" exec "${options[@]}" --user 0 -- chmod +x /tests/test.sh
+      fi
       if [ -f "$dir/verifier.env" ]; then options+=(--env-file "$dir/verifier.env"); fi
       (cd "$dir" && timeout -k 10 "$seconds" "$krun/nanoeval-krun" exec "${options[@]}" -- /tests/test.sh) || code=$?
       rm -rf "$dir/io/verifier"

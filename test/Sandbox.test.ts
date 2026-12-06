@@ -1166,6 +1166,10 @@ test('separate verifier krun mode clears stale directory artifacts while preserv
         '    printf "%s\\n" "$*" >>"$EXEC_LOG"',
         '    if [ "$1" = /tests/test.sh ]; then',
         '      exec "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = test ] && [ "$2" = -f ] && [ "$3" = /tests/test.sh ]; then',
+        '      test -f "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = test ] && [ "$2" = -x ] && [ "$3" = /tests/test.sh ]; then',
+        '      test -x "$VERIFIER_ROOT/tests/test.sh"',
         '    elif [ "$1" = chmod ] && [ "${!#}" = /tests/test.sh ]; then',
         '      chmod +x "$VERIFIER_ROOT/tests/test.sh"',
         '    elif [ "$1" = chmod ] && [ "${!#}" = / ]; then',
@@ -1200,6 +1204,264 @@ test('separate verifier krun mode clears stale directory artifacts while preserv
     const rootLines = logged.split('\n').filter((line) => line.endsWith(' sh /'))
     assert.equal(rootLines.length, 1)
     assert.doesNotMatch(rootLines[0]!, /rm -rf/)
+  } finally {
+    Fs.rmSync(tmp, { force: true, recursive: true })
+  }
+})
+
+test('separate verifier krun mode preserves baked /tests files and permissions when /tests/test.sh exists in the verifier image', async () => {
+  const tmp = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-sep-baked-'))
+  try {
+    const home = Path.join(tmp, 'home')
+    const dir = Path.join(home, 'slots', 'sep')
+    const base = Path.join(tmp, 'verifier-disk')
+    const agentRoot = Path.join(tmp, 'agent-fs')
+    const verifierRoot = Path.join(tmp, 'verifier-fs')
+    const execLog = Path.join(tmp, 'exec.log')
+    const bakedZip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01, 0x02, 0x03])
+    Fs.mkdirSync(Path.join(home, 'rt', 'krun'), { recursive: true })
+    Fs.mkdirSync(Path.join(dir, 'separate'), { recursive: true })
+    Fs.mkdirSync(Path.join(dir, 'task', 'tests'), { recursive: true })
+    Fs.mkdirSync(Path.join(dir, 'io'), { recursive: true })
+    Fs.mkdirSync(Path.join(agentRoot, 'app'), { recursive: true })
+    Fs.mkdirSync(Path.join(verifierRoot, 'tests', 'eval', 'node_modules', 'pkg'), {
+      recursive: true,
+    })
+    Fs.writeFileSync(Path.join(agentRoot, 'app', 'filter.py'), 'print("ok")\n')
+    Fs.writeFileSync(Path.join(verifierRoot, 'tests', 'html-sanitizer-testbed.zip'), bakedZip)
+    Fs.writeFileSync(
+      Path.join(verifierRoot, 'tests', 'eval', 'node_modules', 'pkg', 'index.js'),
+      'module.exports = 1\n',
+    )
+    Fs.writeFileSync(
+      Path.join(verifierRoot, 'tests', 'test.sh'),
+      [
+        '#!/bin/sh',
+        'set -eu',
+        'test -f ' + Sandbox.quote(Path.join(verifierRoot, 'tests', 'html-sanitizer-testbed.zip')),
+        'test "$(wc -c < ' +
+          Sandbox.quote(Path.join(verifierRoot, 'tests', 'html-sanitizer-testbed.zip')) +
+          ')" -eq 8',
+        'test -f ' +
+          Sandbox.quote(
+            Path.join(verifierRoot, 'tests', 'eval', 'node_modules', 'pkg', 'index.js'),
+          ),
+        'test ! -e ' + Sandbox.quote(Path.join(verifierRoot, 'tests', 'task-only.txt')),
+        'test "$(stat -c %a ' + Sandbox.quote(Path.join(verifierRoot, 'tests')) + ')" = 700',
+        'test "$(stat -c %a ' +
+          Sandbox.quote(Path.join(verifierRoot, 'tests', 'test.sh')) +
+          ')" = 700',
+        'printf "1\n" > ' +
+          Sandbox.quote(Path.join(verifierRoot, 'logs', 'verifier', 'reward.txt')),
+        '',
+      ].join('\n'),
+      { mode: 0o700 },
+    )
+    Fs.chmodSync(Path.join(verifierRoot, 'tests'), 0o700)
+    Fs.writeFileSync(Path.join(dir, 'task', 'tests', 'test.sh'), '#!/bin/sh\nexit 99\n', {
+      mode: 0o644,
+    })
+    Fs.writeFileSync(Path.join(dir, 'task', 'tests', 'task-only.txt'), 'not-baked')
+    Fs.writeFileSync(base + '.ext4', '')
+    Fs.writeFileSync(base + '.env', '')
+    Fs.writeFileSync(base + '.user', '0\n')
+    Fs.writeFileSync(base + '.workdir', '/\n')
+    Fs.writeFileSync(Path.join(dir, 'backend'), 'krun\n')
+    Fs.writeFileSync(Path.join(dir, 'workdir'), '/\n')
+    Fs.writeFileSync(Path.join(dir, 'up.args'), 'sep\nkrun\n1\n256\nhost\n')
+    Fs.writeFileSync(Path.join(dir, 'separate', 'up'), '1 256 1 ' + base + '\n')
+    Fs.writeFileSync(Path.join(dir, 'separate', 'hooks'), '')
+    Fs.writeFileSync(
+      Path.join(dir, 'separate', 'artifacts'),
+      ['main', Path.join(verifierRoot, 'app', 'filter.py')].join('\t') + '\n',
+    )
+
+    const fakeKrun = Path.join(home, 'rt', 'krun', 'nanoeval-krun')
+    Fs.writeFileSync(
+      fakeKrun,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'AGENT_ROOT=' + Sandbox.quote(agentRoot),
+        'VERIFIER_ROOT=' + Sandbox.quote(verifierRoot),
+        'EXEC_LOG=' + Sandbox.quote(execLog),
+        'cmd=$1; shift',
+        'case $cmd in',
+        '  vm) sleep 30 ;;',
+        '  ready) exit 0 ;;',
+        '  copy-out)',
+        '    while [ "$1" = --socket ]; do shift 2; done',
+        '    src=$1; dst=$2',
+        '    if [ "$src" = /logs/verifier ]; then',
+        '      cp -a "$VERIFIER_ROOT/logs/verifier" "$PWD/io/$dst"',
+        '    else',
+        '      rel=${src#"$VERIFIER_ROOT"}',
+        '      cp -a "$AGENT_ROOT$rel" "$PWD/io/$dst"',
+        '    fi',
+        '    ;;',
+        '  copy-in)',
+        '    while [ "$1" = --socket ]; do shift 2; done',
+        '    src=$1; dst=$2',
+        '    printf "copy-in %s %s\\n" "$src" "$dst" >>"$EXEC_LOG"',
+        '    if [ "$dst" = /tests ]; then',
+        '      mkdir -p "$VERIFIER_ROOT/tests" && cp -a "$PWD/io/$src/." "$VERIFIER_ROOT/tests/"',
+        '    else',
+        '      mkdir -p "$(dirname "$dst")" && cp -a "$PWD/io/$src" "$dst"',
+        '    fi',
+        '    ;;',
+        '  exec)',
+        '    while [ "$#" -gt 0 ]; do arg=$1; shift; [ "$arg" = -- ] && break; done',
+        '    printf "%s\\n" "$*" >>"$EXEC_LOG"',
+        '    if [ "$1" = /tests/test.sh ]; then',
+        '      exec "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = test ] && [ "$2" = -f ] && [ "$3" = /tests/test.sh ]; then',
+        '      test -f "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = test ] && [ "$2" = -x ] && [ "$3" = /tests/test.sh ]; then',
+        '      test -x "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = chmod ] && [ "${!#}" = /tests/test.sh ]; then',
+        '      chmod +x "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = sh ] && [ "$2" = -c ] && [[ "$3" == *"/logs/verifier"* ]]; then',
+        '      rm -rf "$VERIFIER_ROOT/logs/verifier" && mkdir -p "$VERIFIER_ROOT/logs/verifier"',
+        '    elif [ "$1" = sh ] && [ "$2" = -c ] && [ "${5:-}" = /tests ]; then',
+        '      rm -rf "$VERIFIER_ROOT/tests"',
+        '    elif [ "$1" = sh ] && [ "$2" = -c ] && [[ "${5:-}" == "$VERIFIER_ROOT"* ]]; then',
+        '      exec "$@"',
+        '    elif [ "$1" = chmod ] && [[ "${!#}" == "$VERIFIER_ROOT"* ]]; then',
+        '      exec "$@"',
+        '    fi',
+        '    ;;',
+        'esac',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+
+    const slotScript = Path.join(home, 'slot.sh')
+    Fs.writeFileSync(slotScript, script, { mode: 0o755 })
+    const result = spawnSync('bash', [slotScript, '_verify', 'sep', '30'], {
+      encoding: 'utf8',
+      env: { ...process.env, NANOEVAL_HOME: home },
+    })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.equal(Fs.readFileSync(Path.join(dir, 'verifier', 'reward.txt'), 'utf8').trim(), '1')
+    const logged = Fs.readFileSync(execLog, 'utf8')
+    assert.doesNotMatch(logged, /copy-in tests \/tests/)
+    assert.doesNotMatch(logged, /rm -rf.*\/tests/)
+    assert.doesNotMatch(logged, /chmod \+x \/tests\/test\.sh/)
+    assert.deepEqual(
+      Fs.readFileSync(Path.join(verifierRoot, 'tests', 'html-sanitizer-testbed.zip')),
+      bakedZip,
+    )
+  } finally {
+    Fs.rmSync(tmp, { force: true, recursive: true })
+  }
+})
+
+test('separate verifier krun mode copies task tests without wiping baked /tests files when /tests/test.sh is absent', async () => {
+  const tmp = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-sep-fallback-'))
+  try {
+    const home = Path.join(tmp, 'home')
+    const dir = Path.join(home, 'slots', 'sep')
+    const base = Path.join(tmp, 'verifier-disk')
+    const verifierRoot = Path.join(tmp, 'verifier-fs')
+    const execLog = Path.join(tmp, 'exec.log')
+    const bakedZip = Buffer.from([0x50, 0x4b, 0x05, 0x06, 0x00, 0x00])
+    const taskFixture = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff])
+    Fs.mkdirSync(Path.join(home, 'rt', 'krun'), { recursive: true })
+    Fs.mkdirSync(Path.join(dir, 'separate'), { recursive: true })
+    Fs.mkdirSync(Path.join(dir, 'task', 'tests'), { recursive: true })
+    Fs.mkdirSync(Path.join(dir, 'io'), { recursive: true })
+    Fs.mkdirSync(Path.join(verifierRoot, 'tests'), { recursive: true })
+    Fs.writeFileSync(Path.join(verifierRoot, 'tests', 'baked.zip'), bakedZip)
+    Fs.writeFileSync(Path.join(dir, 'task', 'tests', 'fixture.bin'), taskFixture)
+    Fs.writeFileSync(
+      Path.join(dir, 'task', 'tests', 'test.sh'),
+      [
+        '#!/bin/sh',
+        'set -eu',
+        'test -f ' + Sandbox.quote(Path.join(verifierRoot, 'tests', 'baked.zip')),
+        'test -f ' + Sandbox.quote(Path.join(verifierRoot, 'tests', 'fixture.bin')),
+        'printf "1\n" > ' +
+          Sandbox.quote(Path.join(verifierRoot, 'logs', 'verifier', 'reward.txt')),
+        '',
+      ].join('\n'),
+      { mode: 0o644 },
+    )
+    Fs.writeFileSync(base + '.ext4', '')
+    Fs.writeFileSync(base + '.env', '')
+    Fs.writeFileSync(base + '.user', '0\n')
+    Fs.writeFileSync(base + '.workdir', '/\n')
+    Fs.writeFileSync(Path.join(dir, 'backend'), 'krun\n')
+    Fs.writeFileSync(Path.join(dir, 'workdir'), '/\n')
+    Fs.writeFileSync(Path.join(dir, 'up.args'), 'sep\nkrun\n1\n256\nhost\n')
+    Fs.writeFileSync(Path.join(dir, 'separate', 'up'), '1 256 1 ' + base + '\n')
+    Fs.writeFileSync(Path.join(dir, 'separate', 'hooks'), '')
+    Fs.writeFileSync(Path.join(dir, 'separate', 'artifacts'), '')
+
+    const fakeKrun = Path.join(home, 'rt', 'krun', 'nanoeval-krun')
+    Fs.writeFileSync(
+      fakeKrun,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'VERIFIER_ROOT=' + Sandbox.quote(verifierRoot),
+        'EXEC_LOG=' + Sandbox.quote(execLog),
+        'cmd=$1; shift',
+        'case $cmd in',
+        '  vm) sleep 30 ;;',
+        '  ready) exit 0 ;;',
+        '  copy-out)',
+        '    while [ "$1" = --socket ]; do shift 2; done',
+        '    src=$1; dst=$2',
+        '    if [ "$src" = /logs/verifier ]; then',
+        '      cp -a "$VERIFIER_ROOT/logs/verifier" "$PWD/io/$dst"',
+        '    fi',
+        '    ;;',
+        '  copy-in)',
+        '    while [ "$1" = --socket ]; do shift 2; done',
+        '    src=$1; dst=$2',
+        '    printf "copy-in %s %s\\n" "$src" "$dst" >>"$EXEC_LOG"',
+        '    if [ "$dst" = /tests ]; then',
+        '      mkdir -p "$VERIFIER_ROOT/tests" && cp -a "$PWD/io/$src/." "$VERIFIER_ROOT/tests/"',
+        '    fi',
+        '    ;;',
+        '  exec)',
+        '    while [ "$#" -gt 0 ]; do arg=$1; shift; [ "$arg" = -- ] && break; done',
+        '    printf "%s\\n" "$*" >>"$EXEC_LOG"',
+        '    if [ "$1" = /tests/test.sh ]; then',
+        '      exec "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = test ] && [ "$2" = -f ] && [ "$3" = /tests/test.sh ]; then',
+        '      test -f "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = test ] && [ "$2" = -x ] && [ "$3" = /tests/test.sh ]; then',
+        '      test -x "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = chmod ] && [ "${!#}" = /tests/test.sh ]; then',
+        '      chmod +x "$VERIFIER_ROOT/tests/test.sh"',
+        '    elif [ "$1" = sh ] && [ "$2" = -c ] && [[ "$3" == *"/logs/verifier"* ]]; then',
+        '      rm -rf "$VERIFIER_ROOT/logs/verifier" && mkdir -p "$VERIFIER_ROOT/logs/verifier"',
+        '    elif [ "$1" = sh ] && [ "$2" = -c ] && [ "${5:-}" = /tests ]; then',
+        '      rm -rf "$VERIFIER_ROOT/tests"',
+        '    fi',
+        '    ;;',
+        'esac',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+
+    const slotScript = Path.join(home, 'slot.sh')
+    Fs.writeFileSync(slotScript, script, { mode: 0o755 })
+    const result = spawnSync('bash', [slotScript, '_verify', 'sep', '30'], {
+      encoding: 'utf8',
+      env: { ...process.env, NANOEVAL_HOME: home },
+    })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.equal(Fs.readFileSync(Path.join(dir, 'verifier', 'reward.txt'), 'utf8').trim(), '1')
+    const logged = Fs.readFileSync(execLog, 'utf8')
+    assert.match(logged, /copy-in tests \/tests/)
+    assert.match(logged, /chmod \+x \/tests\/test\.sh/)
+    assert.doesNotMatch(logged, /rm -rf.*\/tests/)
+    assert.deepEqual(Fs.readFileSync(Path.join(verifierRoot, 'tests', 'baked.zip')), bakedZip)
+    assert.deepEqual(Fs.readFileSync(Path.join(verifierRoot, 'tests', 'fixture.bin')), taskFixture)
   } finally {
     Fs.rmSync(tmp, { force: true, recursive: true })
   }
