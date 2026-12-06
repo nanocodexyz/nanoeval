@@ -54,7 +54,6 @@ async function call(
   suffix: string,
   init: RequestInit = {},
 ): Promise<Response> {
-  if (!env.SELF) throw new RequestError('this deployment binds no SELF service binding')
   const headers = new Headers(init.headers)
   headers.set('authorization', 'Bearer ' + env.ACCESS_TOKEN)
   // Always route session turns and reads through the stateless Worker (SELF service binding)
