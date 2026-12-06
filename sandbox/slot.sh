@@ -1284,6 +1284,68 @@ carry() {
   fi
 }
 
+prepare_artifact_dir() {
+  local dir=$1 source=$2
+  shift 2
+  local options=() excludes=() arg trimmed=$source
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    if [ "$arg" = -- ]; then
+      excludes=("$@")
+      break
+    fi
+    options+=("$arg")
+  done
+  while [[ $trimmed == */ ]]; do trimmed=${trimmed%/}; done
+  if [ -z "$trimmed" ]; then
+    vm "$dir" exec "${options[@]}" --user 0 -- sh -c 'mkdir -p -- "$1"' sh "$source"
+  elif [ "${#excludes[@]}" -eq 0 ]; then
+    vm "$dir" exec "${options[@]}" --user 0 -- sh -c 'rm -rf -- "$1" && mkdir -p -- "$1"' sh "$source"
+  else
+    vm "$dir" exec "${options[@]}" --user 0 -- sh -c '
+      src=$1; shift
+      if [ ! -d "$src" ] || [ -L "$src" ]; then
+        rm -rf -- "$src" && mkdir -p -- "$src"
+        exit 0
+      fi
+      kept() {
+        k_rel=$1; k_base=$2; shift 2
+        for k_pat in "$@"; do
+          while :; do
+            case $k_pat in
+              ./*) k_pat=${k_pat#./} ;;
+              /*) k_pat=${k_pat#/} ;;
+              */) k_pat=${k_pat%/} ;;
+              *) break ;;
+            esac
+          done
+          [ -n "$k_pat" ] || continue
+          case $k_rel in $k_pat) return 0 ;; esac
+          case $k_base in $k_pat) return 0 ;; esac
+        done
+        return 1
+      }
+      clean() {
+        c_dir=$1; c_pre=$2; shift 2
+        for c_entry in "$c_dir"/* "$c_dir"/.[!.]* "$c_dir"/..?*; do
+          [ -e "$c_entry" ] || [ -L "$c_entry" ] || continue
+          c_base=${c_entry##*/}
+          c_rel=${c_pre:+$c_pre/}$c_base
+          if kept "$c_rel" "$c_base" "$@"; then continue; fi
+          if [ -d "$c_entry" ] && [ ! -L "$c_entry" ]; then
+            ( clean "$c_entry" "$c_rel" "$@" )
+            rmdir -- "$c_entry" 2>/dev/null || true
+          else
+            rm -f -- "$c_entry"
+          fi
+        done
+      }
+      clean "$src" "" "$@"
+    ' sh "$source" "${excludes[@]}"
+  fi
+}
+
 separate() {
   local slot=$1 seconds=$2
   local dir=$home/slots/$slot code=0 each fields hook hook_options=() index=0 options=() root source workdir
@@ -1345,7 +1407,7 @@ separate() {
         index=$((index + 1))
         source=${fields[1]}
         if [ -d "$dir/io/artifact.$index" ]; then
-          vm "$dir" exec "${options[@]}" --user 0 -- sh -c 'mkdir -p "$1"' sh "$source"
+          prepare_artifact_dir "$dir" "$source" "${options[@]}" -- "${fields[@]:2}"
           vm "$dir" copy-in --socket vm.sock "artifact.$index" "$source"
           vm "$dir" exec "${options[@]}" --user 0 -- chmod -R a+rX "$source"
         elif [ -e "$dir/io/artifact.$index" ]; then

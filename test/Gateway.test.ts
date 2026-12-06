@@ -184,10 +184,62 @@ test('a lease is never longer than the lifetime, and the default template is nam
     timeout: 120,
   })
   await assert.rejects(
-    provider.create({ metadata: {}, template: undefined, timeoutSec: Gateway.maxTimeoutSec + 1 }),
+    provider.create({
+      metadata: {},
+      template: undefined,
+      timeoutSec: Gateway.maxLifetimeSec + 1,
+    }),
+    /1 to 86400 seconds/,
+  )
+  await assert.rejects(
+    provider.create({
+      leaseSec: Gateway.maxTimeoutSec + 1,
+      metadata: {},
+      template: undefined,
+      timeoutSec: 7_200,
+    }),
+    /1 to 3600 seconds/,
+  )
+  await assert.rejects(
+    provider.renew!({ home: Gateway.home, id: 'sbx-2' }, Gateway.maxTimeoutSec + 1),
     /1 to 3600 seconds/,
   )
   assert.equal(seen.length, 2, 'a lifetime the provider does not give is refused before asking')
+})
+
+test('a gateway sandbox accepts lifetimes up to 24 hours while capping each request timeout and lease to an hour', async () => {
+  assert.equal(Gateway.maxLifetimeSec, 86_400)
+  assert.equal(Gateway.maxTimeoutSec, 3_600)
+  const { provider, seen } = gateway(
+    { create: '1000', renew: '1000' },
+    {
+      create: () =>
+        Response.json({ expiresAt: 28_800_000, paidUntil: 900_000, sandboxId: 'sbx-8h' }),
+      renew: () => Response.json({ paidUntil: 4_500_000, sandboxId: 'sbx-8h' }),
+    },
+  )
+  const created = await provider.create({
+    leaseSec: 900,
+    metadata: {},
+    template: 'desktop',
+    timeoutSec: 28_800,
+  })
+  assert.deepEqual(seen[1]!.body, {
+    image: 'desktop',
+    lease: 900,
+    provider: 'e2b',
+    timeout: Gateway.maxTimeoutSec,
+  })
+  await provider.create({ metadata: {}, template: undefined, timeoutSec: 28_800 })
+  assert.deepEqual(seen[3]!.body, {
+    image: Gateway.template,
+    lease: Gateway.leaseSec,
+    provider: 'e2b',
+    timeout: Gateway.maxTimeoutSec,
+  })
+  assert.deepEqual(await provider.renew!(created.handle, Gateway.maxTimeoutSec), {
+    paidUntil: 4_500_000,
+  })
 })
 
 test('a create refused for a cap keeps what the provider took, and says when to ask again', async () => {

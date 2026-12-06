@@ -47,6 +47,8 @@ export const home = '/root/.nanoeval'
 
 export const leaseSec = 300
 
+export const maxLifetimeSec = 86_400
+
 export const maxTimeoutSec = 3_600
 
 export const origin = 'https://gateway.tempo-dev.workers.dev'
@@ -340,16 +342,24 @@ export function create(options: create.Options): Sandbox.Provider {
       if (
         !Number.isSafeInteger(input.timeoutSec) ||
         input.timeoutSec < 1 ||
-        input.timeoutSec > maxTimeoutSec
+        input.timeoutSec > maxLifetimeSec
       )
-        throw new RequestError('a gateway sandbox timeout is 1 to ' + maxTimeoutSec + ' seconds')
-      const lease = Math.min(input.leaseSec ?? leaseSec, input.timeoutSec)
+        throw new RequestError('a gateway sandbox lives 1 to ' + maxLifetimeSec + ' seconds')
+      if (
+        input.leaseSec !== undefined &&
+        (!Number.isSafeInteger(input.leaseSec) ||
+          input.leaseSec < 1 ||
+          input.leaseSec > maxTimeoutSec)
+      )
+        throw new RequestError('a gateway sandbox lease is 1 to ' + maxTimeoutSec + ' seconds')
+      const timeout = Math.min(input.timeoutSec, maxTimeoutSec)
+      const lease = Math.min(input.leaseSec ?? leaseSec, timeout)
       const paid = await pay('create', {
         body: JSON.stringify({
           image: input.template ?? template,
           lease,
           provider: 'e2b',
-          timeout: input.timeoutSec,
+          timeout,
         }),
         headers: { 'content-type': 'application/json' },
       })
@@ -387,6 +397,8 @@ export function create(options: create.Options): Sandbox.Provider {
       }
     },
     async renew(handle, seconds) {
+      if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > maxTimeoutSec)
+        throw new RequestError('a gateway sandbox lease is 1 to ' + maxTimeoutSec + ' seconds')
       const lease = handle['lease'] as Lease | undefined
       const paidUntil = typeof handle['paidUntil'] === 'number' ? handle['paidUntil'] : Date.now()
       const span = Math.max(0, Math.ceil((paidUntil - Date.now()) / 1000)) + seconds

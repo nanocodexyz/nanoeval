@@ -601,7 +601,7 @@ export class Run extends DurableObject<Env> {
       config.sandbox.provider === 'e2b'
         ? E2b.maxLifetimeSec
         : config.sandbox.provider === 'gateway'
-          ? Gateway.maxTimeoutSec
+          ? Gateway.maxLifetimeSec
           : undefined
     if (
       config.sandbox.max > 0 &&
@@ -3159,7 +3159,7 @@ export class Run extends DurableObject<Env> {
         throw new Refusal(400, message(error))
       }
     }
-    const longest = scaled.provider === 'e2b' ? E2b.maxLifetimeSec : Gateway.maxTimeoutSec
+    const longest = scaled.provider === 'e2b' ? E2b.maxLifetimeSec : Gateway.maxLifetimeSec
     if (scaled.timeoutSec !== undefined && scaled.timeoutSec > longest)
       throw new Refusal(
         400,
