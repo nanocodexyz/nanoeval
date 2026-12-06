@@ -174,3 +174,34 @@ test('Claude Code of a blocklisted run writes the hook and reads it with --setti
     codex,
   )
 })
+
+test('codex web search tools are stripped under a web blocklist and forced search tool choices are refused', () => {
+  const body = {
+    model: 'gpt-6-luna',
+    tools: [
+      { name: 'bash', type: 'function' },
+      { type: 'web_search' },
+      { type: 'web_search_preview' },
+      { type: 'web_search_preview_2025_03_11' },
+    ],
+  }
+  assert.equal(Blocklist.codexSearches(body), true)
+  const filtered = Blocklist.codex(body, list)
+  assert.ok('body' in filtered)
+  assert.deepEqual(filtered.body['tools'], [{ name: 'bash', type: 'function' }])
+  assert.equal(filtered.body['model'], 'gpt-6-luna')
+
+  const plain = { model: 'gpt-6-luna', tools: [{ name: 'bash', type: 'function' }] }
+  assert.equal(Blocklist.codexSearches(plain), false)
+  assert.equal((Blocklist.codex(plain, list) as { body: unknown }).body, plain)
+
+  const forced = {
+    model: 'gpt-6-luna',
+    tool_choice: { type: 'web_search' },
+    tools: [{ name: 'bash', type: 'function' }],
+  }
+  assert.equal(Blocklist.codexSearches(forced), true)
+  const refused = Blocklist.codex(forced, list)
+  assert.ok('refusal' in refused)
+  assert.ok(refused.refusal.startsWith(Blocklist.message))
+})

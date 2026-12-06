@@ -2366,7 +2366,12 @@ export function rerunConfig(
   const memoryMb = from('memory-mb', own.sandbox.memoryMb, parent.sandbox.memoryMb)
   const slots = from('slots', own.sandbox.slots, parent.sandbox.slots ?? own.sandbox.slots)
   const template = from('template', own.sandbox.template, parent.sandbox.template)
+  const timeoutSec = from('sandbox-timeout-sec', own.sandbox.timeoutSec, parent.sandbox.timeoutSec)
   const warm = from('warm-sec', own.sandbox.warm, parent.sandbox.warm)
+  const noDeadline =
+    named.has('deadline') || named.has('no-deadline')
+      ? Boolean(own.limits.noDeadline)
+      : Boolean(parent.limits.noDeadline)
   return {
     ...own,
     budget: {
@@ -2378,7 +2383,7 @@ export function rerunConfig(
       attachSec: from('attach-sec', own.limits.attachSec, parent.limits.attachSec),
       claims: from('claims', own.limits.claims, parent.limits.claims),
       leaseSec: from('lease-sec', own.limits.leaseSec, parent.limits.leaseSec),
-      ...(own.limits.noDeadline || parent.limits.noDeadline ? { noDeadline: true as const } : {}),
+      ...(noDeadline ? { noDeadline: true as const } : {}),
       setupSec: from('setup-sec', own.limits.setupSec, parent.limits.setupSec),
       stepRetries: from('step-retries', own.limits.stepRetries, parent.limits.stepRetries),
       ...(verifierMaxSec === undefined ? {} : { verifierMaxSec }),
@@ -2401,7 +2406,7 @@ export function rerunConfig(
       ...(own.sandbox.runtime ? { runtime: own.sandbox.runtime } : {}),
       ...(slots === undefined ? {} : { slots }),
       ...(template === undefined ? {} : { template }),
-      ...(own.sandbox.timeoutSec === undefined ? {} : { timeoutSec: own.sandbox.timeoutSec }),
+      ...(timeoutSec === undefined ? {} : { timeoutSec }),
       ...(own.sandbox.packageArchive || parent.sandbox.packageArchive
         ? { packageArchive: true as const }
         : {}),
@@ -2517,12 +2522,18 @@ export function workerVariables(
     'ANTHROPIC_API_KEY',
     'ANTHROPIC_AUTH_TOKEN',
     'ANTHROPIC_BASE_URL',
+    'CELL_YIELD_MS',
+    'CLAUDE_PLAN_URL',
+    'DISPATCH_FALLBACK',
     'NANOEVAL_REPLY_LIMIT',
     'OPENAI_API_KEY',
     'OPENAI_BASE_URL',
+    'RELAY_SECRET',
+    'RELAY_URL',
     'TEMPO_GATEWAY_URL',
     'TEMPO_KEY',
     'WORKERS_AI_ACCOUNT_ID',
+    'WORKERS_AI_GATEWAY',
     'WORKERS_AI_GATEWAY_URL',
     'WORKERS_AI_TOKEN',
   ])
@@ -4001,7 +4012,7 @@ async function main(
         attachSec: Number(values['attach-sec']),
         claims: Number(values.claims),
         leaseSec: Number(values['lease-sec']),
-        ...(values.deadline ? {} : { noDeadline: true as const }),
+        ...(values.deadline && !values['no-deadline'] ? {} : { noDeadline: true as const }),
         setupSec: Number(values['setup-sec']),
         stepRetries: Number(values['step-retries']),
         ...(values['verifier-max-sec']

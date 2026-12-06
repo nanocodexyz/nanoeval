@@ -1462,3 +1462,32 @@ test('sandboxless Sol and 128 MiB Worker OOM discriminators pass', async () => {
     assert.equal(check.passed, true, check.name + ': ' + check.detail)
   }
 })
+
+test('Workspace.run surfaces non-zero exit code and stderr from isolate.collect hooks', async () => {
+  const fs = MemoryFileSystem.create()
+  await fs.mkdir('/app')
+  const ran = await Workspace.run({
+    exec: {
+      cwd: '/app',
+      env: {},
+      files: [],
+      isolate: {
+        artifacts: [],
+        collect: [
+          { command: 'echo collect-boom >&2; exit 7', timeoutSec: 10 },
+          { command: 'echo collect-warn >&2', timeoutSec: 10 },
+        ],
+      },
+      offline: true,
+      script: 'echo verifier-ok',
+      timeoutMs: 10_000,
+    },
+    fs,
+  })
+  assert.equal(ran.code, 0)
+  assert.equal(ran.stdout, 'verifier-ok\n')
+  assert.match(ran.stderr, /nanoeval-workspace: verifier.collect exited 7/)
+  assert.match(ran.stderr, /collect-boom/)
+  assert.match(ran.stderr, /collect-warn/)
+  assert.match(Workspace.log(ran), /collect-boom/)
+})

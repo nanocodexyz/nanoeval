@@ -60,3 +60,21 @@ test('an event stream is read message by message, and what is cut stays for the 
   assert.equal(second.rest, '')
   assert.deepEqual(Sse.parse('data: one\ndata: two\n\n').messages, [{ data: 'one\ntwo' }])
 })
+
+test('an event stream normalizes CRLF separators including a CR split across chunk boundaries', () => {
+  const whole = Sse.parse('event: live\r\ndata: one\r\ndata: two\r\n\r\n')
+  assert.deepEqual(whole.messages, [{ data: 'one\ntwo', event: 'live' }])
+  assert.equal(whole.rest, '')
+
+  const splitLine = Sse.parse('event: live\r')
+  assert.deepEqual(splitLine.messages, [])
+  const splitLineNext = Sse.parse(splitLine.rest + '\ndata: 1\r\n\r\n')
+  assert.deepEqual(splitLineNext.messages, [{ data: '1', event: 'live' }])
+  assert.equal(splitLineNext.rest, '')
+
+  const splitBlank = Sse.parse('data: a\r\n\r')
+  assert.deepEqual(splitBlank.messages, [])
+  const splitBlankNext = Sse.parse(splitBlank.rest + '\ndata: b\r\n\r\n')
+  assert.deepEqual(splitBlankNext.messages, [{ data: 'a' }, { data: 'b' }])
+  assert.equal(splitBlankNext.rest, '')
+})

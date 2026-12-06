@@ -100,6 +100,7 @@ export type Filtered = { body: Record<string, unknown> } | { refusal: string }
 
 const searchTool = /^web_search_[0-9]+$/
 const fetchTool = /^web_fetch_[0-9]+$/
+const codexSearchTool = /^web_search(?:_|$)/
 
 function typeOf(tool: unknown): string {
   const type =
@@ -115,6 +116,30 @@ export function searches(body: Record<string, unknown>): boolean {
     Array.isArray(tools) &&
     tools.some((tool) => searchTool.test(typeOf(tool)) || fetchTool.test(typeOf(tool)))
   )
+}
+
+export function codexSearches(body: Record<string, unknown>): boolean {
+  const tools = body['tools']
+  const choice = typeOf(body['tool_choice'])
+  return (
+    codexSearchTool.test(choice) ||
+    (Array.isArray(tools) && tools.some((tool) => codexSearchTool.test(typeOf(tool))))
+  )
+}
+
+export function codex(body: Record<string, unknown>, list: List): Filtered {
+  if (!list.length || !codexSearches(body)) return { body }
+  const choice = typeOf(body['tool_choice'])
+  if (codexSearchTool.test(choice))
+    return {
+      refusal:
+        message +
+        'a ' +
+        choice +
+        ' tool choice: the provider does not filter web search by blocklist',
+    }
+  const tools = (body['tools'] as unknown[]).filter((tool) => !codexSearchTool.test(typeOf(tool)))
+  return { body: { ...body, tools } }
 }
 
 export function anthropic(body: Record<string, unknown>, list: List): Filtered {

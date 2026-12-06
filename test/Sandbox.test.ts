@@ -939,3 +939,107 @@ test('deleting a sandbox kills a detached runner process group and its child mut
   }
   Fs.rmSync(base, { force: true, recursive: true })
 })
+
+test('dir backend loads slot env before phase overrides across preflight, agent, solve, and verify', async () => {
+  const provider = Local.create({ token, url: server.url })
+  const created = await provider.create({ metadata: {}, template: undefined, timeoutSec: 60 })
+  const sandbox = provider.connect(created.handle)
+  const slots = Slot.create({ home: created.handle.home })
+  const dir = created.handle.home + '/slots/envcheck'
+  await Sandbox.run(sandbox, 'mkdir -p ' + Sandbox.quote(dir + '/agent'))
+  await sandbox.write(slots.script, script)
+
+  const taskArchive = Tar.pack([
+    {
+      data: Bytes.fromText(
+        '#!/bin/sh\nprintf "solve:%s:%s\n" "$BASE_VAR" "$PHASE_VAR" > solve.out\n',
+      ),
+      executable: true,
+      path: 'solution/solve.sh',
+    },
+    {
+      data: Bytes.fromText(
+        '#!/bin/sh\nprintf "verify:%s:%s\n" "$BASE_VAR" "$PHASE_VAR" > "$NANOEVAL_VERIFIER_LOGS/verify.out"\n',
+      ),
+      executable: true,
+      path: 'tests/test.sh',
+    },
+  ])
+  await sandbox.write(slots.taskFile('envcheck'), taskArchive)
+  await sandbox.write(
+    slots.envFile('envcheck', 'env'),
+    Bytes.fromText(Slot.envFile({ BASE_VAR: 'from-env', PHASE_VAR: 'base' })),
+  )
+  await sandbox.write(
+    slots.envFile('envcheck', 'solution.env'),
+    Bytes.fromText(Slot.envFile({ PHASE_VAR: 'solution-override' })),
+  )
+  await sandbox.write(
+    slots.envFile('envcheck', 'verifier.env'),
+    Bytes.fromText(Slot.envFile({ PHASE_VAR: 'verifier-override' })),
+  )
+  await Sandbox.run(
+    sandbox,
+    slots.up('envcheck', {
+      backend: 'dir',
+      cpus: 1,
+      memoryMb: 256,
+      network: 'host',
+      storageMb: 1024,
+    }),
+  )
+  const status = async () => Slot.parseStatus(await Sandbox.run(sandbox, slots.status()))
+  assert.equal(await wait(async () => (await status()).slots['envcheck']!.up), 'exit:0')
+
+  const preflightOut = await Sandbox.run(
+    sandbox,
+    'printf %s ' +
+      Sandbox.quote('printf %s:%s "$BASE_VAR" "$PHASE_VAR"\n') +
+      ' | ' +
+      slots.preflight('envcheck', 10),
+  )
+  assert.equal(preflightOut, 'from-env:base')
+
+  await sandbox.write(
+    dir + '/agent/run.sh',
+    Bytes.fromText('printf "agent:%s:%s\n" "$BASE_VAR" "$PHASE_VAR"'),
+  )
+  await sandbox.write(dir + '/agent/instruction.md', Bytes.fromText('hi'))
+  await Sandbox.run(
+    sandbox,
+    'printf "tok\n" | ' +
+      slots.agent('envcheck', { timeoutSec: 10, url: 'http://127.0.0.1:8787/model' }),
+  )
+  assert.equal(
+    await wait(async () => {
+      const value = (
+        await Sandbox.run(
+          sandbox,
+          'cat ' + Sandbox.quote(dir + '/agent.status') + ' 2>/dev/null || true',
+        )
+      ).trim()
+      return value ? (value as Slot.Phase) : 'none'
+    }),
+    'exit:0',
+  )
+  assert.equal(
+    await Sandbox.run(sandbox, 'cat ' + Sandbox.quote(dir + '/agent.out')),
+    'agent:from-env:base\n',
+  )
+
+  await Sandbox.run(sandbox, slots.solve('envcheck', 10))
+  assert.equal(await wait(async () => (await status()).slots['envcheck']!.solve), 'exit:0')
+  assert.equal(
+    await Sandbox.run(sandbox, 'cat ' + Sandbox.quote(dir + '/work/solve.out')),
+    'solve:from-env:solution-override\n',
+  )
+
+  await Sandbox.run(sandbox, slots.verify('envcheck', 10))
+  assert.equal(await wait(async () => (await status()).slots['envcheck']!.verify), 'exit:0')
+  assert.equal(
+    await Sandbox.run(sandbox, 'cat ' + Sandbox.quote(dir + '/verifier/verify.out')),
+    'verify:from-env:verifier-override\n',
+  )
+
+  await provider.kill(created.handle)
+})

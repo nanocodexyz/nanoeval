@@ -1,8 +1,10 @@
 export type Message = { data?: string; event?: string; id?: string }
 
 export function parse(text: string): { messages: Message[]; rest: string } {
-  const blocks = text.split('\n\n')
-  const rest = blocks.pop() ?? ''
+  const trailing = text.endsWith('\r') ? '\r' : ''
+  const normalized = (trailing ? text.slice(0, -1) : text).replace(/\r\n?/g, '\n')
+  const blocks = normalized.split('\n\n')
+  const rest = (blocks.pop() ?? '') + trailing
   const messages: Message[] = []
   for (const block of blocks) {
     const message: Message = {}

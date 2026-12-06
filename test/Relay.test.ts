@@ -35,7 +35,11 @@ const login = {
   PLAN_SECRET: planSecret,
 }
 
-async function send(variables: Model.Variables, provider: Proxy.Provider = 'codex') {
+async function send(
+  variables: Model.Variables,
+  provider: Proxy.Provider = 'codex',
+  sessionKey?: string,
+) {
   const outcomes: Meter.Outcome[] = []
   const response = await Model.forward(variables, {
     hooks: { settle: (outcome) => void outcomes.push(outcome) },
@@ -47,6 +51,7 @@ async function send(variables: Model.Variables, provider: Proxy.Provider = 'code
       method: 'POST',
     }),
     search: '',
+    ...(sessionKey === undefined ? {} : { sessionKey }),
   })
   return { outcomes, response, text: await response.text() }
 }
@@ -80,6 +85,26 @@ test('a codex plan request of a Worker that binds the relay container leaves thr
   assert.equal(seen[0]!.headers.get('chatgpt-account-id'), 'login-account')
   assert.equal(seen[0]!.headers.get(Proxy.relaySecretHeader), await Relay.secret(planSecret))
   assert.equal(seen[0]!.body, '{"input":"hello","model":"gpt-6-luna"}')
+})
+
+test('Model.forward pins codex plan requests to one relay container when given a stable sessionKey', async () => {
+  Relay.reset()
+  const { relay, seen } = namespace()
+  const env: Model.Variables = {
+    ...login,
+    CHATGPT_RELAY: relay,
+    CHATGPT_RELAY_INSTANCES: '16',
+  }
+  const expected = Relay.name(env, 'run-1-a00001')
+  for (let i = 0; i < 6; i++) {
+    const sent = await send(env, 'codex', 'run-1-a00001')
+    assert.equal(sent.response.status, 200)
+  }
+  assert.equal(seen.length, 6)
+  assert.deepEqual(
+    seen.map((entry) => entry.name),
+    Array(6).fill(expected),
+  )
 })
 
 test('a relay URL wins over the bound container, and a key credential never reaches the container', async () => {

@@ -757,8 +757,31 @@ export class Run extends DurableObject<Env> {
     return spec
   }
 
-  private webSearch(row: Ledger.Attempt): Pick<Turn.Turn, 'webSearch'> {
-    return Eval.offline(this.task(row.task)).includes('agent') ? { webSearch: false } : {}
+  private webSearch(
+    row: Ledger.Attempt,
+    provider: Config.Agent['provider'] = this.agentOf(row).provider,
+  ): Pick<Turn.Turn, 'webSearch'> {
+    return Eval.offline(this.task(row.task)).includes('agent') ||
+      (Boolean(this.config().webBlocklist) && provider === 'codex')
+      ? { webSearch: false }
+      : {}
+  }
+
+  private initialPrompt(
+    row: Ledger.Attempt,
+    input: { facts?: string; instruction: string },
+  ): string {
+    const task = this.task(row.task)
+    const agent = this.agentOf(row)
+    return Turn.initialPrompt({
+      ...(input.facts === undefined ? {} : { facts: input.facts }),
+      instruction: input.instruction,
+      ...(task.mcpServers?.length ? { mcpServers: task.mcpServers } : {}),
+      ...(agent.preflight ? { preflight: true } : {}),
+      ...(this.isWorkspace(row) && task.environment.kind === 'workspace'
+        ? { workspaceWorkdir: task.environment.workdir }
+        : {}),
+    })
   }
 
   private imported(name: string): Eval.Task {
@@ -2604,8 +2627,16 @@ export class Run extends DurableObject<Env> {
         )
       }
       const webBlocklist = this.config().webBlocklist
-      if (value && webBlocklist && provider === 'claude' && Blocklist.searches(value)) {
-        const filtered = Blocklist.anthropic(value, webBlocklist)
+      if (
+        value &&
+        webBlocklist &&
+        ((provider === 'claude' && Blocklist.searches(value)) ||
+          (provider === 'codex' && Blocklist.codexSearches(value)))
+      ) {
+        const filtered =
+          provider === 'claude'
+            ? Blocklist.anthropic(value, webBlocklist)
+            : Blocklist.codex(value, webBlocklist)
         if ('refusal' in filtered) {
           this.record({
             attempt: row.id,
@@ -2656,6 +2687,7 @@ export class Run extends DurableObject<Env> {
       provider,
       request: forwarded,
       search,
+      sessionKey: row.session ?? this.meta()!.id + '-' + row.id,
     })
   }
 
@@ -4716,7 +4748,7 @@ export class Run extends DurableObject<Env> {
       provider,
       requestId: Picker.requestId,
       ...(thinking ? { thinking } : {}),
-      ...this.webSearch(row),
+      ...this.webSearch(row, provider),
     }
     this.mine(row)
     try {
@@ -4837,28 +4869,10 @@ export class Run extends DurableObject<Env> {
                   }),
                 }
               : {}),
-            prompt: (() => {
-              const workdirNote =
-                this.isWorkspace(row) &&
-                task.environment.kind === 'workspace' &&
-                task.environment.workdir !== Workspace.defaultWorkdir
-                  ? '[Workspace working directory: ' + task.environment.workdir + ']\n\n'
-                  : ''
-              const mcp = task.mcpServers?.length
-                ? '[MCP servers running in this environment: ' +
-                  task.mcpServers
-                    .map((s) => s.name + ' (' + s.transport + '): ' + s.url)
-                    .join('; ') +
-                  ']\n\n'
-                : ''
-              return (
-                workdirNote +
-                mcp +
-                (agent.preflight
-                  ? Preflight.prompt({ facts: body.facts!, instruction: body.instruction! })
-                  : body.instruction!)
-              )
-            })(),
+            prompt: this.initialPrompt(row, {
+              ...(body.facts === undefined ? {} : { facts: body.facts }),
+              instruction: body.instruction!,
+            }),
             requestId,
             session: name,
           })
@@ -5081,7 +5095,7 @@ export class Run extends DurableObject<Env> {
       ...(agent.toolResultTokens === undefined ? {} : { toolResultTokens: agent.toolResultTokens }),
       ...(agent.verificationRequested ? { verificationRequested: true } : {}),
       ...(agent.singleVerification ? { singleVerification: true } : {}),
-      ...this.webSearch(row),
+      ...this.webSearch(row, stage.provider),
       ...(agent.yieldFloorMs === undefined ? {} : { yieldFloorMs: agent.yieldFloorMs }),
       ...(agent.yieldShare === undefined ? {} : { yieldShare: agent.yieldShare }),
     }
@@ -5152,9 +5166,10 @@ export class Run extends DurableObject<Env> {
           for (const name of unasked)
             if (!(await this.listed(current, { session: name, waitMs })))
               return { agent: { state: 'waiting' } }
-          const prompt = agent.preflight
-            ? Preflight.prompt({ facts: body.facts!, instruction: body.instruction })
-            : body.instruction
+          const prompt = this.initialPrompt(current, {
+            ...(body.facts === undefined ? {} : { facts: body.facts }),
+            instruction: body.instruction,
+          })
           for (const [branch, name] of this.branchSessions(current).entries())
             if (unasked.has(name))
               await this.ask(current, {
@@ -6046,7 +6061,7 @@ export class Run extends DurableObject<Env> {
     this.wake(row.id)
     if (this.finished()) this.wake()
     if (row.session && row.phase !== 'unclaimed' && row.phase !== 'claimed' && !kind)
-      for (const name of sessions) await this.remove(name)
+      for (const name of sessions) await this.remove(name, this.sessions(row))
     return true
   }
 }

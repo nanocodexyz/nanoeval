@@ -1,5 +1,8 @@
 import type * as Config from './Config.ts'
 import * as Installed from './Installed.ts'
+import * as Preflight from './Preflight.ts'
+import type * as Task from './Task.ts'
+import * as Workspace from './Workspace.ts'
 
 export type Turn = {
   briefFinal?: true
@@ -124,6 +127,31 @@ export function deadline(
   input: { limitMs: number; now: number },
 ): Turn['deadline'] {
   return limits.noDeadline ? undefined : { atMs: input.now + input.limitMs, limitMs: input.limitMs }
+}
+
+export function initialPrompt(input: {
+  facts?: string
+  instruction: string
+  mcpServers?: readonly Task.McpServer[]
+  preflight?: boolean
+  workspaceWorkdir?: string
+}): string {
+  const workdirNote =
+    input.workspaceWorkdir && input.workspaceWorkdir !== Workspace.defaultWorkdir
+      ? '[Workspace working directory: ' + input.workspaceWorkdir + ']\n\n'
+      : ''
+  const mcp = input.mcpServers?.length
+    ? '[MCP servers running in this environment: ' +
+      input.mcpServers.map((s) => s.name + ' (' + s.transport + '): ' + s.url).join('; ') +
+      ']\n\n'
+    : ''
+  return (
+    workdirNote +
+    mcp +
+    (input.preflight
+      ? Preflight.prompt({ facts: input.facts!, instruction: input.instruction })
+      : input.instruction)
+  )
 }
 
 export function sent(turn: Turn, input: { at: number; session: string }): string {

@@ -1080,8 +1080,6 @@ test('the command of nanocode is the runtime of the slot and reads the endpoint 
     'high',
     '--ephemeral',
     '--no-tempo-tools',
-    '--max-output-tokens',
-    String(Installed.leaderboard.replyLimit),
     "Write it's done.",
   ])
   assert.match(
@@ -1139,10 +1137,23 @@ test('a nanocode codex agent keeps the catalog window of its model and the hedge
   assert.ok(!args.includes('--context-window'), args.join(' '))
   assert.ok(!out.includes('NANOCODE_CONTEXT_WINDOW'), out)
   assert.ok(!args.includes('--hedge-cap-percent'), args.join(' '))
+  assert.ok(!args.includes('--max-output-tokens'), args.join(' '))
+
+  const workersAiOut = run(
+    { kind: 'nanocode-codex', model: '@cf/zai-org/glm-5.3-flash', thinking: 'high' },
+    runtime(false),
+  )
+  const workersAiArgs = workersAiOut
+    .split('\n')
+    .filter((line) => line.startsWith('argument:'))
+    .map((line) => line.slice('argument:'.length))
   assert.equal(
-    args[args.indexOf('--max-output-tokens') + 1],
+    workersAiArgs[workersAiArgs.indexOf('--context-window') + 1],
+    String(Installed.contextWindow('@cf/zai-org/glm-5.3-flash')),
+  )
+  assert.equal(
+    workersAiArgs[workersAiArgs.indexOf('--max-output-tokens') + 1],
     String(Installed.leaderboard.replyLimit),
-    'every arm sends the same explicit output cap',
   )
 })
 
