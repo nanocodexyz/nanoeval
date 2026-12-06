@@ -115,7 +115,8 @@ export function harness(agent: Result.Attempt['agent'], nanocode?: Pins.Pins): s
   if (agent.provider === 'oracle') return 'oracle'
   if (Installed.is(agent.provider))
     return Installed.name(agent) + ' ' + Installed.releases[agent.provider].version
-  return nanocode ? Pins.text(nanocode) : 'nanocode'
+  const base = nanocode ? Pins.text(nanocode) : 'nanocode'
+  return agent.provider === 'nanocode-pi' ? base + ' (pi)' : base
 }
 
 export function model(agent: Result.Attempt['agent']): string {

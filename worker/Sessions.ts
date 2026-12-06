@@ -276,9 +276,12 @@ const options: App.create.Options<Env> = {
         : { hedge: { cap_percent: agent.hedgeCapPercent } }),
     }
   },
-  subscription: async (_account, env, provider) =>
-    provider !== 'antigravity' &&
-    (Logins.held(env, provider) || (provider === 'claude' && (await Plans.ready(env)))),
+  subscription: async (_account, env, provider) => {
+    if (provider === 'antigravity') return false
+    if ((provider as string) === 'pi')
+      return Logins.held(env, 'claude') || Logins.held(env, 'codex') || (await Plans.ready(env))
+    return Logins.held(env, provider) || (provider === 'claude' && (await Plans.ready(env)))
+  },
 }
 
 const unbound = () =>

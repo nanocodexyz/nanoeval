@@ -63,7 +63,7 @@ export type Agent = {
   picker?: Picker.Kind
   preflight?: true
   promptVariant?: PromptVariant
-  provider: 'claude' | 'codex' | 'oracle' | Installed.Kind
+  provider: 'claude' | 'codex' | 'nanocode-pi' | 'oracle' | Installed.Kind
   refusalFallback?: RefusalFallback
   resultEffort?: Effort
   skipFinishCheck?: true
@@ -450,6 +450,21 @@ export function network(sandbox: Pick<Config['sandbox'], 'backend'>): Slot.Netwo
   return sandbox.backend === 'dir' || sandbox.backend === 'workspace' ? 'host' : 'private'
 }
 
+export function isSession(provider: Agent['provider']): provider is 'claude' | 'codex' | 'nanocode-pi' {
+  return provider === 'claude' || provider === 'codex' || provider === 'nanocode-pi'
+}
+
+export function wireProvider(
+  agent: Pick<Agent, 'api' | 'provider'> & { model?: string | undefined },
+): 'claude' | 'codex' {
+  if (Installed.is(agent.provider)) return Installed.provider(agent.provider, agent.api)
+  if (agent.provider === 'nanocode-pi')
+    return !agent.model || /^(claude|opus|sonnet|haiku|fable)/i.test(agent.model)
+      ? 'claude'
+      : 'codex'
+  return agent.provider === 'codex' ? 'codex' : 'claude'
+}
+
 export function harness(agent: Pick<Agent, 'provider'>): Harness {
   if (agent.provider === 'oracle') return 'oracle'
   return Installed.is(agent.provider) ? 'installed' : 'session'
@@ -569,6 +584,7 @@ export function parseAgents(value: unknown): Agent[] {
     const provider = choice(agent.provider, 'provider', [
       'claude',
       'codex',
+      'nanocode-pi',
       'oracle',
       ...Installed.kinds,
     ])
@@ -944,9 +960,7 @@ export function parse(value: unknown): Config {
     payer === 'plan'
       ? [
           ...agents.flatMap((agent) => {
-            const resolved = Installed.is(agent.provider)
-              ? Installed.provider(agent.provider, agent.api)
-              : agent.provider
+            const resolved = agent.provider === 'oracle' ? 'oracle' : wireProvider(agent)
             return [
               {
                 id: agent.id,

@@ -908,18 +908,13 @@ export class Run extends DurableObject<Env> {
     if (!this.env.TEMPO_KEY) return false
     if (config.sandbox.provider === 'gateway' && config.sandbox.max > 0) return true
     if (config.payer === 'plan') return false
-    const users: readonly Pick<Config.Agent, 'api' | 'provider'>[] = [
+    const users: readonly Pick<Config.Agent, 'api' | 'model' | 'provider'>[] = [
       ...config.agents,
       ...(config.judge ? [config.judge] : []),
     ]
     return users.some((agent) => {
       if (agent.provider === 'oracle') return false
-      const held = Model.credential(
-        this.env,
-        Installed.is(agent.provider)
-          ? Installed.provider(agent.provider, agent.api)
-          : agent.provider,
-      )
+      const held = Model.credential(this.env, Config.wireProvider(agent))
       return held?.kind === 'key' && held.key === this.env.TEMPO_KEY
     })
   }
@@ -2487,9 +2482,7 @@ export class Run extends DurableObject<Env> {
     const agent = this.agentOf(row)
     if (agent.provider === 'oracle' || !['judge', 'run', 'verify'].includes(row.phase))
       return undefined
-    const provider = Installed.is(agent.provider)
-      ? Installed.provider(agent.provider, agent.api)
-      : agent.provider
+    const provider = Config.wireProvider(agent)
     return {
       ...Model.paid(this.env, {
         plan:
@@ -4832,7 +4825,7 @@ export class Run extends DurableObject<Env> {
           )
         this.keep(row, Preflight.artifact, body.facts)
       }
-      if (agent.provider === 'claude' || agent.provider === 'codex')
+      if (Config.isSession(agent.provider))
         for (const [branch, name] of this.branchSessions(row).entries())
           await this.ask(row, {
             branch,
@@ -4988,7 +4981,7 @@ export class Run extends DurableObject<Env> {
     },
   ): Promise<Harness.Report> {
     const agent = this.agentOf(row)
-    if (agent.provider !== 'claude' && agent.provider !== 'codex')
+    if (!Config.isSession(agent.provider))
       throw new Refusal(409, 'the agent of the attempt is not a session')
     const now = Date.now()
     const warmed = input.deadlineAt === undefined ? this.warmed.get(input.session) : undefined
@@ -5061,11 +5054,18 @@ export class Run extends DurableObject<Env> {
       ...(agent.minWaitMs === undefined ? {} : { minWaitMs: agent.minWaitMs }),
       model: stage.model,
       ...(agent.orchestration ? { orchestration: agent.orchestration } : {}),
-      payer: await this.payer(stage.provider),
+      payer: await this.payer(
+        agent.provider === 'nanocode-pi' && !Cascade.fixing(agent, input.branch ?? 0)
+          ? Config.wireProvider(agent)
+          : stage.provider,
+      ),
       ...(agent.persistFinish ? { persistFinish: true } : {}),
       prompt: input.prompt,
       ...(agent.promptVariant ? { promptVariant: agent.promptVariant } : {}),
-      provider: stage.provider,
+      provider:
+        agent.provider === 'nanocode-pi' && !Cascade.fixing(agent, input.branch ?? 0)
+          ? 'pi'
+          : stage.provider,
       ...(agent.refusalFallback ? { refusalFallback: agent.refusalFallback } : {}),
       requestId: input.requestId,
       ...(agent.resultEffort ? { resultEffort: agent.resultEffort } : {}),

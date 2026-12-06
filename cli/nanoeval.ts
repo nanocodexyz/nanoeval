@@ -1280,6 +1280,7 @@ export function parseAgent(text: string): Config.Agent {
         'codex-jobs',
         'codex-native',
         'codex',
+        'nanocode-pi',
         ...Installed.harnesses,
       ].join('|') +
       ')(\\+preflight)?:([^:]+)(?::([a-z]+))?' +
@@ -1535,6 +1536,7 @@ async function baselines(
 }
 
 function harnessText(agent: Config.Agent): string {
+  if (agent.provider === 'nanocode-pi') return 'nanocode-pi'
   if (agent.provider === 'claude' && agent.orchestration === 'direct') return 'claude-direct'
   if (agent.provider !== 'codex') return Installed.name(agent)
   return agent.orchestration ? 'codex-' + agent.orchestration : 'codex'
@@ -4076,9 +4078,7 @@ async function main(
             : [
                 {
                   name: 'the agent ' + agent.id,
-                  provider: Installed.is(agent.provider)
-                    ? Installed.provider(agent.provider, agent.api)
-                    : agent.provider,
+                  provider: Config.wireProvider(agent),
                 },
                 ...(agent.fixProvider
                   ? [{ name: 'the fix of ' + agent.id, provider: agent.fixProvider }]
@@ -4099,9 +4099,7 @@ async function main(
         routes: (agent) => {
           const paid = Route.planned(deployment, {
             plan: config.payer === 'plan',
-            provider: Installed.is(agent.provider)
-              ? Installed.provider(agent.provider, agent.api)
-              : agent.provider,
+            provider: Config.wireProvider(agent),
           })
           return paid ? [paid] : []
         },
