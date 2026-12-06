@@ -55,11 +55,11 @@ test('a rerun takes the budgets, the limits and the sandbox settings of its run 
   const inherited = rerunConfig(own, { named: new Set(['rerun', 'errored', 'name']), parent })
   assert.deepEqual(inherited.budget, parent.budget)
   assert.deepEqual(inherited.limits, parent.limits)
-  const { runtime: _runtime, timeoutSec: _timeoutSec, ...sandbox } = parent.sandbox
+  const { runtime: _runtime, ...sandbox } = parent.sandbox
   assert.deepEqual(
     inherited.sandbox,
     sandbox,
-    'the lifetime that was computed for the rows of the first run and its runtime archive are not taken over',
+    'the runtime archive is not taken over, while sandbox settings including timeoutSec are inherited',
   )
   assert.deepEqual(
     [inherited.name, inherited.rerun, inherited.attempts],
@@ -267,6 +267,17 @@ test('a rerun of a run that sent no deadline sends none, and so does one whose c
   const named = new Set(['rerun', 'errored', 'name'])
   assert.equal(rerunConfig(own, { named, parent: silent }).limits.noDeadline, true)
   assert.equal('noDeadline' in rerunConfig(own, { named, parent }).limits, false)
+  assert.equal(
+    'noDeadline' in
+      rerunConfig({ ...own, limits: { ...own.limits, noDeadline: true } }, { named, parent })
+        .limits,
+    false,
+  )
+  assert.equal(
+    'noDeadline' in
+      rerunConfig(own, { named: new Set([...named, 'deadline']), parent: silent }).limits,
+    false,
+  )
   assert.equal(
     rerunConfig(
       { ...own, limits: { ...own.limits, noDeadline: true } },

@@ -177,7 +177,7 @@ export async function forward(env: Variables, input: forward.Input): Promise<Res
     })
     const relayed =
       credential.kind === 'plan' && provider === 'codex'
-        ? Relay.fetcher(env, crypto.randomUUID())
+        ? Relay.fetcher(env, input.sessionKey ?? crypto.randomUUID())
         : undefined
     return Meter.relay({
       body,
@@ -223,5 +223,6 @@ export declare namespace forward {
     provider: Proxy.Provider
     request: Request
     search: string
+    sessionKey?: string
   }
 }

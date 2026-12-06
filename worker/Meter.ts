@@ -26,7 +26,7 @@ export type Refused = {
   tries: number
 }
 
-export type Admission = { flight?: number; pauseMs?: number; refused?: string }
+export type Admission = { error?: string; flight?: number; pauseMs?: number; refused?: string }
 
 export type Hooks = {
   admit?(waitedMs: number): Promise<Admission>
@@ -72,7 +72,22 @@ export async function relay(input: relay.Input): Promise<Response> {
   const asked = Date.now()
   let flight: number | undefined
   while (hooks.admit) {
-    const admission = await hooks.admit(Date.now() - asked)
+    let admission: Admission
+    try {
+      admission = await hooks.admit(Date.now() - asked)
+    } catch (error) {
+      admission = {
+        error:
+          'model admission failed: ' + (error instanceof Error ? error.message : String(error)),
+      }
+    }
+    if (admission.error !== undefined) {
+      await hooks.settle({ at: asked, ms: Date.now() - asked, status: 503 })
+      return Response.json(
+        { error: { message: admission.error, type: 'admission_error' }, type: 'error' },
+        { status: 503 },
+      )
+    }
     if (admission.refused !== undefined) {
       await hooks.settle({ at: asked, ms: Date.now() - asked, refusal: 'budget', status: 402 })
       return Response.json(
@@ -183,20 +198,38 @@ async function forwarded(
         ...waited,
       })
     }
-    const transformer: Transformer<Uint8Array, Uint8Array> & { cancel(): Promise<void> } = {
-      cancel: settle,
-      flush: settle,
-      transform(chunk, controller) {
-        if (streamed) firstByteMs ??= Date.now() - at
-        meter.push(decoder.decode(chunk, { stream: true }))
-        if (firstDeltaMs === undefined && meter.delivered()) firstDeltaMs = Date.now() - at
-        controller.enqueue(chunk)
+    const reader = upstream.body.getReader()
+    const body = new ReadableStream<Uint8Array>({
+      async cancel(reason) {
+        try {
+          await reader.cancel(reason)
+        } finally {
+          await settle()
+        }
       },
-    }
-    return new Response(upstream.body.pipeThrough(new TransformStream(transformer)), {
-      headers,
-      status: upstream.status,
+      async pull(controller) {
+        try {
+          const next = await reader.read()
+          if (next.done) {
+            meter.push(decoder.decode())
+            await settle()
+            controller.close()
+            return
+          }
+          if (streamed) firstByteMs ??= Date.now() - at
+          meter.push(decoder.decode(next.value, { stream: true }))
+          if (firstDeltaMs === undefined && meter.delivered()) firstDeltaMs = Date.now() - at
+          controller.enqueue(next.value)
+        } catch (error) {
+          try {
+            await settle()
+          } finally {
+            controller.error(error)
+          }
+        }
+      },
     })
+    return new Response(body, { headers, status: upstream.status })
   }
 }
 

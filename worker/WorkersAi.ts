@@ -84,7 +84,8 @@ function last(model: string): TransformStream<string, string> {
         held = [line]
         continue
       }
-      const { usage: _usage, ...kept } = value
+      const { usage, ...kept } = value
+      if (usage) held = ['data: ' + JSON.stringify({ choices: [], model, usage }), '']
       out.push('data: ' + JSON.stringify(kept))
     }
     return out
@@ -98,7 +99,9 @@ function last(model: string): TransformStream<string, string> {
           ? out.join('\n')
           : held === whole
             ? [...held, ...out].join('\n') + (out.length ? '' : '\n')
-            : [...out, ...held].join('\n')
+            : out.length && out[out.length - 1] !== ''
+              ? [...out, '', ...held].join('\n') + '\n'
+              : [...out, ...held].join('\n')
       if (text) controller.enqueue(text)
     },
     transform(text, controller) {

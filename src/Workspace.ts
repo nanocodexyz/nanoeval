@@ -669,6 +669,7 @@ export async function run(input: run.Input): Promise<Ran> {
     ...input.python,
     packages: [Browser.pythonPackage, ...(input.python?.packages ?? [])],
   }
+  const collectNotes: string[] = []
   if (exec.isolate) {
     if (exec.isolate.collect.length) {
       const collector = await Bash.create({
@@ -679,12 +680,20 @@ export async function run(input: run.Input): Promise<Ran> {
         limits: { maxMemoryBytes: 64 * 1024 * 1024, timeoutMs: exec.timeoutMs },
         python,
       })
-      for (const hook of exec.isolate.collect)
-        await collector.exec(hook.command, {
+      for (const hook of exec.isolate.collect) {
+        const collected = await collector.exec(hook.command, {
           cwd: exec.cwd,
           env: { OPENPYXL_LXML: 'False', ...exec.env },
           timeoutMs: hook.timeoutSec * 1000,
         })
+        if (collected.exitCode !== 0 || collected.stderr.trim()) {
+          const parts: string[] = []
+          if (collected.exitCode !== 0)
+            parts.push('nanoeval-workspace: verifier.collect exited ' + collected.exitCode)
+          if (collected.stderr.trim()) parts.push(collected.stderr.trimEnd())
+          collectNotes.push(parts.join('\n'))
+        }
+      }
     }
     targetFs = MemoryFileSystem.create({ maxFileBytes: 1024 ** 3 })
     await mkdirp(targetFs, exec.cwd)
@@ -716,10 +725,11 @@ export async function run(input: run.Input): Promise<Ran> {
     env: { OPENPYXL_LXML: 'False', ...exec.env },
     timeoutMs: exec.timeoutMs,
   })
+  const diagnostics = collectNotes.length ? collectNotes.join('\n') + '\n' : ''
   return {
     code: ran.exitCode,
     collected: exec.collect === undefined ? [] : await gather(targetFs, exec.collect),
-    stderr: ran.stderr,
+    stderr: diagnostics + ran.stderr,
     stdout: ran.stdout,
   }
 }

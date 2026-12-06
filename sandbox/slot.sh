@@ -102,6 +102,16 @@ guest_options() {
   if [ -f "$dir/env" ]; then printf '%s\n' --env-file "$dir/env"; fi
 }
 
+env_options() {
+  local file line
+  for file; do
+    [ -f "$file" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [ -n "$line" ]; then printf '%s\n' "$line"; fi
+    done <"$file"
+  done
+}
+
 guest_copy() {
   local dir=$1 name=$2
   shift 2
@@ -1110,7 +1120,7 @@ cmd_hand() {
 
 cmd__hand() {
   local slot=$1 url=$2 name=$3
-  local dir=$home/slots/$slot workdir session
+  local dir=$home/slots/$slot workdir session options=()
   workdir=$(cat "$dir/workdir")
   session=$(session "$dir" "$url")
   if [ -n "$session" ]; then printf '%s\n' "$session" >>"$dir/allow"; fi
@@ -1119,9 +1129,10 @@ cmd__hand() {
       mkdir -p "$dir/nanocode"
       if [ -f "$dir/mcp.json" ]; then cp "$dir/mcp.json" "$dir/nanocode/mcp.json"; fi
       mapfile -t run < <(launcher "$rt")
+      mapfile -t options < <(env_options "$dir/env")
       cd "$workdir"
       printf '%s\n' "$$" >"$dir/hand.pid"
-      NANOCODE_HOME=$dir/nanocode exec "${run[@]}" hand "$url" --name "$name" -C "$workdir" --own-processes
+      exec env "${options[@]}" NANOCODE_HOME="$dir/nanocode" "${run[@]}" hand "$url" --name "$name" -C "$workdir" --own-processes
       ;;
     krun | ns)
       mapfile -t run < <(launcher /opt/nanoeval)
@@ -1159,16 +1170,17 @@ cmd_agent() {
 
 cmd__agent() {
   local slot=$1 seconds=$2 url=$3
-  local dir=$home/slots/$slot workdir address run
+  local dir=$home/slots/$slot workdir address run options=()
   workdir=$(cat "$dir/workdir")
   address=$(endpoint "$dir" "$url")
   if [ -n "$address" ]; then printf '%s\n' "$address" >>"$dir/allow"; fi
   run=$(cat "$dir/agent/run.sh")
   case $(cat "$dir/backend") in
     dir)
+      mapfile -t options < <(env_options "$dir/env")
       cd "$workdir"
       printf '%s\n' "$$" >"$dir/agent.pid"
-      NANOEVAL_AGENT_HOME=$dir/agent/home NANOEVAL_AGENT_RT=$rt exec timeout -k 10 "$seconds" sh -c "$run" sh <"$dir/agent/instruction.md" >"$dir/agent.out" 2>"$dir/agent.err"
+      exec env "${options[@]}" NANOEVAL_AGENT_HOME="$dir/agent/home" NANOEVAL_AGENT_RT="$rt" timeout -k 10 "$seconds" sh -c "$run" sh <"$dir/agent/instruction.md" >"$dir/agent.out" 2>"$dir/agent.err"
       ;;
     krun | ns)
       mapfile -t options < <(guest_options "$dir")
@@ -1188,12 +1200,13 @@ cmd__agent() {
 cmd_preflight() {
   local slot=$1 seconds=$2
   valid "$slot"
-  local dir=$home/slots/$slot
+  local dir=$home/slots/$slot options=()
   [ "$(state "$dir/up.status")" = exit:0 ] || die "slot $slot is not up"
   case $(cat "$dir/backend") in
     dir)
+      mapfile -t options < <(env_options "$dir/env")
       cd "$(cat "$dir/workdir")"
-      timeout -k 10 "$seconds" sh
+      env "${options[@]}" timeout -k 10 "$seconds" sh
       ;;
     krun | ns)
       mapfile -t options < <(guest_options "$dir")
@@ -1238,15 +1251,13 @@ cmd_solve() {
 
 cmd__solve() {
   local slot=$1 seconds=$2
-  local dir=$home/slots/$slot workdir line
+  local dir=$home/slots/$slot workdir
   workdir=$(cat "$dir/workdir")
   local run='if command -v bash >/dev/null 2>&1; then exec bash "$1"; else exec sh "$1"; fi'
   local options=()
   case $(cat "$dir/backend") in
     dir)
-      if [ -f "$dir/solution.env" ]; then
-        while IFS= read -r line; do options+=("$line"); done <"$dir/solution.env"
-      fi
+      mapfile -t options < <(env_options "$dir/env" "$dir/solution.env")
       cd "$workdir"
       exec env "${options[@]}" timeout -k 10 "$seconds" sh -c "$run" sh "$dir/task/solution/solve.sh"
       ;;
@@ -1275,23 +1286,22 @@ carry() {
 
 separate() {
   local slot=$1 seconds=$2
-  local dir=$home/slots/$slot code=0 each fields hook index=0 line options=() root source workdir
+  local dir=$home/slots/$slot code=0 each fields hook hook_options=() index=0 options=() root source workdir
   workdir=$(cat "$dir/workdir")
   case $(cat "$dir/backend") in
     dir)
       root=$dir/separate.root
       rm -rf "$root"
       mkdir -p "$root"
+      mapfile -t hook_options < <(env_options "$dir/env")
       while read -r -u 7 each hook _; do
-        (cd "$workdir" && timeout -k 10 "$each" bash -c "$(cat "$dir/separate/$hook")") || true
+        (cd "$workdir" && env "${hook_options[@]}" timeout -k 10 "$each" bash -c "$(cat "$dir/separate/$hook")") || true
       done 7<"$dir/separate/hooks"
       while IFS=$'\t' read -r -u 7 -a fields; do
         carry "$workdir${fields[1]}" "$root${fields[1]}" "${fields[@]:2}"
       done 7<"$dir/separate/artifacts"
       chmod +x "$dir/task/tests/test.sh"
-      if [ -f "$dir/verifier.env" ]; then
-        while IFS= read -r line; do options+=("$line"); done <"$dir/verifier.env"
-      fi
+      mapfile -t options < <(env_options "$dir/verifier.env")
       (cd "$root" && env "${options[@]}" NANOEVAL_VERIFIER_LOGS="$dir/verifier" timeout -k 10 "$seconds" "$dir/task/tests/test.sh") || code=$?
       ;;
     krun | ns)
@@ -1376,7 +1386,7 @@ cmd_verify() {
 
 cmd__verify() {
   local slot=$1 seconds=$2
-  local dir=$home/slots/$slot workdir code=0 line
+  local dir=$home/slots/$slot workdir code=0
   workdir=$(cat "$dir/workdir")
   local run='if command -v bash >/dev/null 2>&1; then exec bash "$1"; else exec sh "$1"; fi'
   local options=()
@@ -1388,9 +1398,7 @@ cmd__verify() {
   fi
   case $(cat "$dir/backend") in
     dir)
-      if [ -f "$dir/verifier.env" ]; then
-        while IFS= read -r line; do options+=("$line"); done <"$dir/verifier.env"
-      fi
+      mapfile -t options < <(env_options "$dir/env" "$dir/verifier.env")
       (cd "$workdir" && env "${options[@]}" NANOEVAL_VERIFIER_LOGS="$dir/verifier" timeout -k 10 "$seconds" sh -c "$run" sh "$dir/task/tests/test.sh") || code=$?
       ;;
     krun | ns)

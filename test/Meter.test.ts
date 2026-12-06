@@ -466,3 +466,88 @@ test('an upgraded answer is passed through a metered socket pair and other answe
   assert.equal(settled[0]!.usage?.outputTokens, 5)
   assert.equal(typeof settled[0]!.firstDeltaMs, 'number')
 })
+
+test('Meter.relay fails closed with 503 when admit rejects or returns an error, without hitting upstream', async () => {
+  let fetched = 0
+  const settled: Meter.Outcome[] = []
+  const failFetch: NonNullable<Meter.relay.Input['fetch']> = async () => {
+    fetched++
+    return new Response('should not run', { status: 200 })
+  }
+  const thrown = await Meter.relay({
+    body: new TextEncoder().encode('{}').buffer as ArrayBuffer,
+    fetch: failFetch,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    hooks: {
+      admit: async () => {
+        throw new Error('run unavailable')
+      },
+      settle: (outcome) => void settled.push(outcome),
+    },
+    method: 'POST',
+    provider: 'codex',
+    url: 'https://api.openai.com/v1/responses',
+  })
+  assert.equal(thrown.status, 503)
+  assert.equal(fetched, 0)
+  assert.equal(settled.length, 1)
+  assert.equal(settled[0]!.status, 503)
+  assert.equal(settled[0]!.refusal, undefined)
+  const body = (await thrown.json()) as { error: { message: string; type: string } }
+  assert.equal(body.error.type, 'admission_error')
+  assert.match(body.error.message, /run unavailable/)
+
+  const errored = await Meter.relay({
+    body: new TextEncoder().encode('{}').buffer as ArrayBuffer,
+    fetch: failFetch,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    hooks: {
+      admit: async () => ({ error: 'the run answered 500' }),
+      settle: (outcome) => void settled.push(outcome),
+    },
+    method: 'POST',
+    provider: 'codex',
+    url: 'https://api.openai.com/v1/responses',
+  })
+  assert.equal(errored.status, 503)
+  assert.equal(fetched, 0)
+  assert.equal(settled.length, 2)
+  assert.equal(settled[1]!.status, 503)
+})
+
+test('Meter.relay still settles its flight reservation when the upstream stream errors mid-body', async () => {
+  const settled: Meter.Outcome[] = []
+  let pulls = 0
+  const broken = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls++
+      if (pulls === 1) {
+        controller.enqueue(
+          new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"hi"}\n\n'),
+        )
+        return
+      }
+      controller.error(new Error('upstream reset'))
+    },
+  })
+  const response = await Meter.relay({
+    body: new TextEncoder().encode('{}').buffer as ArrayBuffer,
+    fetch: async () =>
+      new Response(broken, {
+        headers: { 'content-type': 'text/event-stream' },
+        status: 200,
+      }),
+    headers: new Headers({ 'content-type': 'application/json' }),
+    hooks: {
+      admit: async () => ({ flight: 42 }),
+      settle: (outcome) => void settled.push(outcome),
+    },
+    method: 'POST',
+    provider: 'codex',
+    url: 'https://api.openai.com/v1/responses',
+  })
+  await assert.rejects(() => response.text(), /upstream reset/)
+  assert.equal(settled.length, 1)
+  assert.equal(settled[0]!.flight, 42)
+  assert.equal(settled[0]!.status, 200)
+})

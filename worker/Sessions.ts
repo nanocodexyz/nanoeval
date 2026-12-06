@@ -124,7 +124,12 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
       const hooks: Meter.Hooks = {
         ...(session
           ? {
-              admit: (waitedMs: number) => tell({ admit: { waitedMs } }).catch(() => ({})),
+              admit: (waitedMs: number) =>
+                tell({ admit: { waitedMs } }).catch((error) => ({
+                  error:
+                    'model admission failed: ' +
+                    (error instanceof Error ? error.message : String(error)),
+                })),
               pace: () =>
                 tell({ pace: true, path }).then(
                   (answer) => answer.pauseMs,
@@ -201,19 +206,25 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
         }
       }
       let body = await request.arrayBuffer()
-      if (name === 'claude' && session && session.judge === undefined) {
+      if ((name === 'claude' || name === 'codex') && session && session.judge === undefined) {
         let value: Record<string, unknown> | undefined
         try {
           const parsed = JSON.parse(new TextDecoder().decode(body)) as unknown
           if (typeof parsed === 'object' && parsed !== null)
             value = parsed as Record<string, unknown>
         } catch {}
-        if (value && Blocklist.searches(value)) {
+        if (
+          value &&
+          (name === 'claude' ? Blocklist.searches(value) : Blocklist.codexSearches(value))
+        ) {
           const held = (await agentOf(env, session)) as Config.Agent & {
             webBlocklist?: Blocklist.List
           }
           if (held.webBlocklist) {
-            const filtered = Blocklist.anthropic(value, held.webBlocklist)
+            const filtered =
+              name === 'claude'
+                ? Blocklist.anthropic(value, held.webBlocklist)
+                : Blocklist.codex(value, held.webBlocklist)
             if ('refusal' in filtered)
               return Response.json(
                 {
@@ -341,7 +352,7 @@ export const workspaces = App.create<Env>({
     pythonModule: unbound,
     pythonSci: (env) => python(env).sci,
     ...({
-      commands: { ...Node.commands({ fetch }), ...Workspace.rootCommands },
+      commands: { ...Node.commands(), ...Workspace.rootCommands },
       env: { OPENPYXL_LXML: 'False' },
       resolve: ({ fs }: { fs: Parameters<typeof Workspace.readMeta>[0] }) => Workspace.readMeta(fs),
     } as Record<string, unknown>),
