@@ -43,7 +43,15 @@ export const dims: readonly Dim[] = [
 
 export const thinkings: readonly string[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
 
-const fixed = ['api', 'id', 'model', 'orchestration', 'provider', 'thinking'] as const
+const fixed = [
+  'api',
+  'id',
+  'model',
+  'orchestration',
+  'provider',
+  'thinking',
+  'cyberAccessProgram',
+] as const
 
 export const leverKeys: readonly (keyof Config.Agent)[] = Config.agentKeys.filter(
   (key) => !(fixed as readonly string[]).includes(key),

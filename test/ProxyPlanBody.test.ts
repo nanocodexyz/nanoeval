@@ -17,7 +17,9 @@ test('planBody preserves x-anthropic-billing-header at index 0 when injecting cl
     ],
     messages: [{ role: 'user', content: 'hi' }],
   }
-  const out = decode(Proxy.planBody({ body: encode(input), path: 'v1/messages', provider: 'claude' }))
+  const out = decode(
+    Proxy.planBody({ body: encode(input), path: 'v1/messages', provider: 'claude' }),
+  )
   const system = out['system'] as Array<{ text: string }>
   assert.equal(system.length, 3)
   assert.ok(system[0]!.text.startsWith('x-anthropic-billing-header:'))

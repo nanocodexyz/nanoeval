@@ -298,7 +298,10 @@ function apply(thread: Thread, entry: { at: number; event: AgentEvent }): void {
       thread.latest = step
       step.message = thread.held.get(payload['call_index']) ?? ''
       thread.held.delete(payload['call_index'])
-      step.model_name = (typeof payload['model'] === 'string' && payload['model'].length > 0 ? payload['model'] : thread.model) || undefined
+      step.model_name =
+        (typeof payload['model'] === 'string' && payload['model'].length > 0
+          ? payload['model']
+          : thread.model) || undefined
       step.metrics = {
         prompt_tokens: count(used['input_tokens']),
         completion_tokens: count(used['output_tokens']),

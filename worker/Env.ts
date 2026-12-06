@@ -24,6 +24,7 @@ export type Env = App.Env & {
   CLAUDE_LOGIN_URL?: string
   COMMIT?: string
   EVALS: DurableObjectNamespace
+  EVENT_PAGE_SIZE: string
   HAND_LIST_MS: string
   HOLD_MS: string
   LOCAL_SANDBOX_TOKEN?: string
@@ -38,6 +39,7 @@ export type Env = App.Env & {
   POOL: DurableObjectNamespace
   PUBLIC_URL?: string
   PYTHON?: Fetcher & Partial<PythonSci.Service>
+  REMOTE_TIMEOUT_MS: string
   RUN_LOCATION_HINT?: string
   RUNS: DurableObjectNamespace
   SELF: Fetcher

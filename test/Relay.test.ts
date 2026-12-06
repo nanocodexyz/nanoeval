@@ -84,7 +84,7 @@ test('a codex plan request of a Worker that binds the relay container leaves thr
   assert.equal(seen[0]!.headers.get('authorization'), 'Bearer login-access')
   assert.equal(seen[0]!.headers.get('chatgpt-account-id'), 'login-account')
   assert.equal(seen[0]!.headers.get(Proxy.relaySecretHeader), await Relay.secret(planSecret))
-  assert.equal(seen[0]!.body, '{"input":"hello","model":"gpt-6-luna"}')
+  assert.equal(seen[0]!.body, '{"input":"hello","model":"gpt-6-luna","store":false}')
 })
 
 test('Model.forward pins codex plan requests to one relay container when given a stable sessionKey', async () => {

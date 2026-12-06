@@ -63,7 +63,7 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
       const headers = new Headers(request.headers)
       const source = new URL(request.url)
       const name: Proxy.Provider =
-        (requested as string) === 'pi'
+        requested === 'pi'
           ? source.hostname === 'api.anthropic.com' || source.pathname.includes('/v1/messages')
             ? 'claude'
             : 'codex'
@@ -307,7 +307,7 @@ const options: App.create.Options<Env> = {
   },
   subscription: async (_account, env, provider, model?: string) => {
     if (provider === 'antigravity') return false
-    if ((provider as string) === 'pi') {
+    if (provider === 'pi') {
       if (model) {
         const wire = /^(claude|opus|sonnet|haiku|fable)/i.test(model) ? 'claude' : 'codex'
         return wire === 'claude'
