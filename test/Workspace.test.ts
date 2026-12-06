@@ -1,3 +1,4 @@
+import { runSandboxlessDiscriminators } from '../scripts/micro-sandboxless.ts'
 import assert from 'node:assert/strict'
 import * as Fs from 'node:fs'
 import * as Os from 'node:os'
@@ -1452,4 +1453,12 @@ test('WorkspaceDeps parses Poetry deps, filters non-test groups, and provides ps
     .map((r) => r.name)
     .sort()
   assert.deepEqual(all, ['click', 'freezegun', 'hypothesis', 'mypy'])
+})
+
+test('sandboxless Sol and 128 MiB Worker OOM discriminators pass', async () => {
+  const checks = await runSandboxlessDiscriminators()
+  assert.ok(checks.length >= 4)
+  for (const check of checks) {
+    assert.equal(check.passed, true, check.name + ': ' + check.detail)
+  }
 })

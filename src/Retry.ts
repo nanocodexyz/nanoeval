@@ -146,7 +146,11 @@ export function modelRefused(failure: Pick<Result.Failure, 'kind' | 'message'>):
 }
 
 export function safetyRefusal(message: string): boolean {
-  return /\bstop_reason=refusal\b/i.test(message) || /provider refused the request/i.test(message)
+  return (
+    /\bstop_reason=refusal\b/i.test(message) ||
+    /provider refused the request/i.test(message) ||
+    /\b(?:misalignment_policy_violation|cyber_policy|bio_policy|content_filter)\b/i.test(message)
+  )
 }
 
 const disconnectedHandPatterns: readonly RegExp[] = [

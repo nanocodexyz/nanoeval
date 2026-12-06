@@ -63,6 +63,10 @@ const denyFetch: typeof fetch = () =>
   Promise.reject(new Error('network access is disabled in this workspace'))
 
 export const rootCommands: Record<string, Command.Handler> = {
+  'apt-get': (ctx) => {
+    ctx.stderr.write('apt-get: package installation is disabled in this workspace\n')
+    return Promise.resolve(1)
+  },
   id: (ctx) => {
     const args = new Set(ctx.args)
     if (
@@ -672,7 +676,7 @@ export async function run(input: run.Input): Promise<Ran> {
         cwd: exec.cwd,
         fetch: activeFetch,
         fs: input.fs,
-        limits: { maxMemoryBytes: Math.floor(3.75 * 1024 ** 3), timeoutMs: exec.timeoutMs },
+        limits: { maxMemoryBytes: 64 * 1024 * 1024, timeoutMs: exec.timeoutMs },
         python,
       })
       for (const hook of exec.isolate.collect)
@@ -690,7 +694,7 @@ export async function run(input: run.Input): Promise<Ran> {
     cwd: exec.cwd,
     fetch: activeFetch,
     fs: targetFs,
-    limits: { maxMemoryBytes: Math.floor(3.75 * 1024 ** 3), timeoutMs: exec.timeoutMs },
+    limits: { maxMemoryBytes: 64 * 1024 * 1024, timeoutMs: exec.timeoutMs },
     python,
   })
   for (const [path, data] of exec.files) {

@@ -333,7 +333,7 @@ export const workspaces = App.create<Env>({
   workspace: {
     cwd: Workspace.defaultWorkdir,
     files: WorkspacePython.rawFiles(),
-    limits: { maxMemoryBytes: 128 * 1024 * 1024 },
+    limits: { maxMemoryBytes: 64 * 1024 * 1024 },
     pythonCpuMs: 120_000,
     pythonModule: unbound,
     pythonSci: (env) => python(env).sci,
