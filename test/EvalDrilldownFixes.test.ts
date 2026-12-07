@@ -281,6 +281,83 @@ test('Harness.events adaptively halves page size on Worker exceeded memory limit
   )
 })
 
+test('reconcileTurnRead reconciles stale running status against persisted Session DO turn_report', async () => {
+  const { worker } = await Runtime.loadWorker()
+  const reconcileTurnRead = (
+    worker as unknown as {
+      reconcileTurnRead: (
+        request: Request,
+        target: { env: unknown; pending: Promise<Response> },
+      ) => Promise<Response>
+    }
+  ).reconcileTurnRead
+  const readOpenCalls: Array<{ request_id?: string; scope: string }> = []
+  let persistedReport: string | undefined = JSON.stringify({
+    ok: { message: 'done' },
+    request_id: 'attempt',
+    status: 'completed',
+  })
+  let shouldThrow = false
+
+  const env = {
+    SESSIONS: {
+      idFromName: (name: string) => name,
+      get: () => ({
+        async readOpen(request: { request_id?: string; scope: string }) {
+          readOpenCalls.push(request)
+          if (shouldThrow) throw new Error('transient do error')
+          return persistedReport === undefined ? {} : { turn_report: persistedReport }
+        },
+      }),
+    },
+  }
+
+  const req = new Request('https://nanoeval.internal/sessions/sess-zombie/turns/attempt')
+  const reconciled = (await (
+    await reconcileTurnRead(req, {
+      env,
+      pending: Promise.resolve(Response.json({ request_id: 'attempt', status: 'running' })),
+    })
+  ).json()) as { ok?: { message?: string }; status: string }
+  assert.equal(reconciled.status, 'completed')
+  assert.equal(reconciled.ok?.message, 'done')
+  assert.deepEqual(readOpenCalls, [{ request_id: 'attempt', scope: 'owner' }])
+
+  persistedReport = undefined
+  const stillRunning = (await (
+    await reconcileTurnRead(req, {
+      env,
+      pending: Promise.resolve(Response.json({ request_id: 'attempt', status: 'running' })),
+    })
+  ).json()) as { status: string }
+  assert.equal(stillRunning.status, 'running')
+
+  shouldThrow = true
+  const fallbackRunning = (await (
+    await reconcileTurnRead(req, {
+      env,
+      pending: Promise.resolve(Response.json({ request_id: 'attempt', status: 'running' })),
+    })
+  ).json()) as { status: string }
+  assert.equal(fallbackRunning.status, 'running')
+
+  const callsBeforeSkipped = readOpenCalls.length
+  const directCompleted = (await (
+    await reconcileTurnRead(req, {
+      env,
+      pending: Promise.resolve(Response.json({ request_id: 'attempt', status: 'completed' })),
+    })
+  ).json()) as { status: string }
+  assert.equal(directCompleted.status, 'completed')
+
+  const unauthorized = await reconcileTurnRead(req, {
+    env,
+    pending: Promise.resolve(Response.json({ error: 'unauthorized' }, { status: 401 })),
+  })
+  assert.equal(unauthorized.status, 401)
+  assert.equal(readOpenCalls.length, callsBeforeSkipped)
+})
+
 test('Config.verifyBudgetSec and Config.rowSec include separate.collect hook timeouts', () => {
   const verifier = {
     env: {},
