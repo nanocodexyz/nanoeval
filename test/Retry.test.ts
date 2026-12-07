@@ -665,4 +665,19 @@ test('Retry.disconnectedHand classifies exact prod not-dispatched shape, empty s
   const fromPayloadError = Retry.disconnectedHand({ at: 2000, events: payloadErrorEvents })
   assert.ok(fromPayloadError)
   assert.equal(fromPayloadError.kind, 'environment')
+
+  // Turn-level preflight rejection when a pinned hand is disconnected or exposes zero callable tools
+  for (const error of [
+    'hand `sandbox` selected for this session is not connected; nothing was dispatched',
+    'hand selected for this session exposes no callable tools; nothing was dispatched',
+  ]) {
+    const classifiedTurn = Retry.disconnectedHand({
+      at: 2000,
+      events: [],
+      failure: { at: 2000, kind: 'agent', message: error },
+    })
+    assert.ok(classifiedTurn, error)
+    assert.equal(classifiedTurn.kind, 'environment')
+    assert.equal(Result.outcome(null, classifiedTurn), 'errored')
+  }
 })

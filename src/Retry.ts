@@ -169,6 +169,7 @@ export function safetyRefusal(message: string): boolean {
 const disconnectedHandPatterns: readonly RegExp[] = [
   /\bhand\s+[`'"]?[^`'"\s]+[`'"]?\s+(?:selected for this session\s+)?is not connected\b/i,
   /\bhand is not connected(?:\s*;\s*(?:the operation was not executed|the operation was not dispatched|nothing was dispatched))?\b/i,
+  /\bhand(?:\s+[`'"]?[^`'"\s]+[`'"]?)?\s+selected for this session exposes no callable tools\b/i,
   /\bthis session's hands are gone\b/i,
   /\bhand\s+[`'"]?[^`'"\s]+[`'"]?\s+is not attached\b/i,
   /\bno hand is selected to run this session's scripts\b/i,

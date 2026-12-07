@@ -4926,11 +4926,7 @@ export class Run extends DurableObject<Env> {
     const row = Ledger.get(this.sql, claimed.id)!
     const session = row.session!
     if (row.phase === 'attach') {
-      if (
-        !this.isWorkspace(row) &&
-        harness !== 'installed' &&
-        (harness !== 'session' || this.branchSessions(row).length > 1)
-      )
+      if (!this.isWorkspace(row) && harness !== 'installed')
         for (const name of this.branchSessions(row))
           if (!(await this.listed(row, { session: name, waitMs }))) return { state: 'waiting' }
       if (harness !== 'oracle') {

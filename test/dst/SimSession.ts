@@ -14,6 +14,7 @@ export type SessionFaults = {
   forgottenProbability?: number
   handsAsObjects?: boolean
   midStreamResetProbability?: number
+  onSubmitWithoutHand?: (sessionName: string, hand: string) => void
   slowHandAttachMs?: number
   turnDurationMs?: [min: number, max: number]
   useSqlFileSystem?: boolean
@@ -458,8 +459,12 @@ export function createSelfHandler(options: {
 
     if (resource === 'turns' && !item && request.method === 'POST') {
       const body = (await request.json()) as Record<string, unknown> & {
+        hand?: string
         model?: string
         request_id: string
+      }
+      if (typeof body.hand === 'string' && !state.hands.includes(body.hand)) {
+        faults.onSubmitWithoutHand?.(sessionName, body.hand)
       }
       onTurn?.(body)
       const existing = state.turns[body.request_id]

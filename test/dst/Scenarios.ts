@@ -2616,6 +2616,7 @@ export async function runComposeMcpScheduling(seed: number): Promise<ScenarioMet
     }
     const env: Record<string, unknown> = world.createEnv({
       EVALS: world.namespace('EVALS', worker.Evals),
+      OPENAI_API_KEY: 'test-openai-key',
       PLANS: world.namespace('PLANS', worker.PlanVault),
       POOL: world.namespace('POOL', worker.Pool),
       RUNS: world.namespace('RUNS', worker.Run),
@@ -3187,6 +3188,8 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
   try {
     const claimCounts = new Map<string, number>()
     const attemptTask = new Map<string, string>()
+    const submittedWithoutHand: string[] = []
+    let waitingPolls = 0
     const sessionFaults: SimSession.SessionFaults = {
       disconnectedHandMode: (sessionName) => {
         const bare = sessionName.includes(':')
@@ -3201,6 +3204,10 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
         if (taskName === 'task-003') return 'recovered'
         return 'none'
       },
+      onSubmitWithoutHand: (sessionName, hand) => {
+        submittedWithoutHand.push(sessionName + ':' + hand)
+      },
+      slowHandAttachMs: 200,
       turnDurationMs: [40, 80],
     }
     const env: Record<string, unknown> = world.createEnv({
@@ -3237,7 +3244,7 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
     assert.equal(uploaded.status, 201)
 
     const config: Config.Config = {
-      agents: [{ id: 'agent-slot', model: 'claude-haiku-4-5', provider: 'claude' }],
+      agents: [{ id: 'agent-slot', model: 'gpt-6.2-sol', provider: 'nanocode-pi' }],
       attempts: 1,
       budget: { modelUsd: 50, sandboxUsd: 0 },
       eval: { name: 'dst-disconnected-hand', version: uploaded.data.version.digest },
@@ -3349,13 +3356,16 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
           if (opened.status === 200) item.phase = 'agent'
         } else if (item.phase === 'agent') {
           const polled = await apiJson<Protocol.Agent>(world, {
-            body: { claim: item.claim, instruction: instructionText, waitMs: 250 },
+            body: { claim: item.claim, instruction: instructionText, waitMs: 0 },
             env,
             headers: runnerHeaders,
             method: 'POST',
             path: '/v1/runs/' + runId + '/runner/rows/' + id + '/agent',
             worker: worker.default,
           })
+          if (polled.status === 200 && polled.data.state === 'waiting') {
+            waitingPolls++
+          }
           if (polled.status === 200 && polled.data.state === 'completed') {
             item.phase = 'verify'
           }
@@ -3422,6 +3432,15 @@ export async function runDisconnectedHandRecovery(seed: number): Promise<Scenari
     )
     assert.equal(t3.reward, 0)
     assert.equal(t3.claims, undefined, 'recovered attempt must not retry')
+    assert.deepEqual(
+      submittedWithoutHand,
+      [],
+      'single-branch session must wait for its hand to attach before submitting a turn',
+    )
+    assert.ok(
+      waitingPolls > 0,
+      'single-branch pi session must observe waiting state until slow hand attaches',
+    )
     assert.equal(Config.cellYield({ orchestration: 'direct' }, '30000'), undefined)
     assert.equal(Config.cellYield(undefined, '0'), undefined)
     assert.equal(Config.cellYield(undefined, '45000'), 45000)
