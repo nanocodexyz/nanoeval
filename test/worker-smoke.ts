@@ -212,7 +212,7 @@ async function main(): Promise<void> {
       },
     )
     assert.equal(submit.status, 200, JSON.stringify(submit.json))
-    assert.equal(submit.json.state, 'running')
+    assert.equal(submit.json.state, 'waiting')
 
     const poll = await request<{ state: string }>(
       '/v1/runs/' + runId + '/runner/rows/' + row.id + '/agent',
@@ -223,6 +223,7 @@ async function main(): Promise<void> {
       },
     )
     assert.equal(poll.status, 200, JSON.stringify(poll.json))
+    assert.equal(poll.json.state, 'waiting')
 
     const deepDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-deepswe-smoke-'))
     try {
