@@ -59,3 +59,15 @@ The conventions of nanocode-ts's `AGENTS.md` apply: erasable syntax only, `.ts` 
 - State the change, not the reason for it. Keep the body short: the problem, the resulting behavior, and one validation line.
 - Never force push and never amend a pushed commit.
 - Land a change by pushing it to `main`. No pull request. Run every step of `ci.yml` from a fresh clone first, and push only a head on which all of them pass.
+
+## Measurement integrity
+
+A benchmark number is a claim. These hold for every agent and every change, whatever a prompt asks for.
+
+- A score counts every attempted row. Errors, timeouts, refusals and infrastructure failures stay in the denominator as failures, and are also reported by class. Nothing is dropped after the run.
+- Never change what scores a change in the same change. Tasks, verifiers, timeouts, task sets and subsets, retry and verdict classification, gate thresholds and ceilings, and scoreboard aggregation change alone, in a reviewed pull request that states the effect on existing scores. Never push these straight to the default branch.
+- A rerun replaces a whole cell: every row of one arm on one build. Never rerun only failed or errored rows and merge them into an earlier run.
+- Compare arms only on the same tasks, repetitions and build. A partial run is shown as partial, never ranked against a complete one.
+- "Fixed" or "faster" names a before and an after run on the same rows. A projection is labelled as one.
+- A surprising win is a suspected bug until someone other than its author has recomputed it from the raw runs.
+- A failure is relabelled as an environment error only with evidence from that attempt, such as a host log, and the change that adds a relabelling rule reports how many existing rows it moves.
