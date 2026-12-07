@@ -3708,3 +3708,547 @@ export async function runCrossProviderMatrix(seed: number): Promise<ScenarioMetr
     uninstallClock()
   }
 }
+
+export async function runCrossBackendHandRace(seed: number): Promise<ScenarioMetrics> {
+  const { worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed ^ 0x4a1d7ace)
+  const clock = Clock.create(1_760_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallDeterminism = world.installDeterminism()
+  const uninstallFetch = world.installFetch(async (request) => {
+    throw new Error('unexpected external fetch in crossBackendHandRace: ' + request.url)
+  })
+  const origError = console.error
+  console.error = () => {}
+
+  try {
+    const claimCounts = new Map<string, number>()
+    const attemptTask = new Map<string, string>()
+    const submittedWithoutHand: string[] = []
+    let waitingPolls = 0
+    const sessionFaults: SimSession.SessionFaults = {
+      disconnectedHandMode: (sessionName) => {
+        const bare = sessionName.includes(':')
+          ? sessionName.slice(sessionName.indexOf(':') + 1)
+          : sessionName
+        const attemptId = Proxy.session(bare)?.attempt
+        if (!attemptId) return 'none'
+        const taskName = attemptTask.get(attemptId)
+        const claims = claimCounts.get(attemptId) ?? 1
+        if (taskName === 'task-001') return claims === 1 ? 'disconnected' : 'none'
+        if (taskName === 'task-002') return 'disconnected'
+        if (taskName === 'task-003') return 'recovered'
+        return 'none'
+      },
+      onSubmitWithoutHand: (sessionName, hand) => {
+        submittedWithoutHand.push(sessionName + ':' + hand)
+      },
+      recordToolCalls: true,
+      slowHandAttachMs: 200,
+      turnDurationMs: [50, 100],
+    }
+    const env: Record<string, unknown> = world.createEnv({
+      EVALS: world.namespace('EVALS', worker.Evals),
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService(
+        SimSession.createSelfHandler({
+          env: () => env,
+          faults: sessionFaults,
+          world,
+        }),
+      ),
+      SESSIONS: world.namespace(
+        'SESSIONS',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+      ),
+      TICK_MS: '150',
+      WORKSPACES: world.namespace(
+        'WORKSPACES',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+      ),
+    })
+
+    const { instructionText, tasks } = await buildTasks(world, { count: 3, kind: 'disk' })
+    const uploaded = await apiJson<{ version: { digest: string } }>(world, {
+      body: { dataset: 'dst-cross-backend-hand-race', source: {}, tasks },
+      env,
+      method: 'POST',
+      path: '/v1/evals/dst-cross-backend-hand-race',
+      worker: worker.default,
+    })
+    assert.equal(uploaded.status, 201)
+
+    const config: Config.Config = {
+      agents: [
+        { id: 'claude-hand', model: 'claude-sonnet-5-5', provider: 'claude' },
+        { id: 'codex-hand', model: 'gpt-6.2-sol', provider: 'codex' },
+        { id: 'pi-hand', model: 'gpt-6.2-sol', provider: 'nanocode-pi' },
+      ],
+      attempts: 1,
+      budget: { modelUsd: 100, sandboxUsd: 0 },
+      eval: { name: 'dst-cross-backend-hand-race', version: uploaded.data.version.digest },
+      limits: { attachSec: 30, claims: 3, leaseSec: 20, setupSec: 120, stepRetries: 3 },
+      name: 'dst-cross-backend-hand-race',
+      sandbox: {
+        backend: 'krun',
+        disks: 'keep',
+        max: 0,
+        network: 'host',
+        pollMs: 50,
+        provider: 'local',
+        slots: 9,
+      },
+    }
+
+    const created = await apiJson<{ attempts: number; id: string }>(world, {
+      body: config,
+      env,
+      method: 'POST',
+      path: '/v1/runs',
+      worker: worker.default,
+    })
+    assert.equal(created.status, 201)
+    const runId = created.data.id
+
+    const joined = await apiJson<Config.Runner>(world, {
+      body: { name: 'runner-1' },
+      env,
+      method: 'POST',
+      path: '/v1/runs/' + runId + '/runners',
+      worker: worker.default,
+    })
+    assert.equal(joined.status, 201)
+    const runnerHeaders = {
+      authorization: 'Bearer ' + joined.data.token,
+      'content-type': 'application/json',
+    }
+    const hello = await apiJson<Config.Runner>(world, {
+      body: {
+        capabilities: {
+          backend: 'krun',
+          cpus: 8,
+          diskMb: 100_000,
+          fork: false,
+          krun: true,
+          memoryMb: 16_384,
+          network: 'host',
+          slots: 9,
+        },
+        runner: joined.data.runner,
+      },
+      env,
+      headers: runnerHeaders,
+      method: 'POST',
+      path: '/v1/runs/' + runId + '/runner/hello',
+      worker: worker.default,
+    })
+    assert.equal(hello.status, 200)
+
+    const held = new Map<
+      string,
+      {
+        attempt: string
+        claim: string
+        phase: 'agent' | 'finish' | 'session' | 'verify'
+        task: string
+      }
+    >()
+    let evictedRunOnce = false
+    let evictedSessionsOnce = false
+    let finished = false
+    let results: { attempts: Result.Attempt[]; state: string } = { attempts: [], state: 'running' }
+
+    for (let round = 0; round < 180 && !finished; round++) {
+      if (held.size < 9) {
+        const claimed = await apiJson<Protocol.ClaimResponse>(world, {
+          body: {
+            offer: { capacityMb: 32_768, memoryMb: 16_384, slots: 9 - held.size },
+            report: { freeDiskMb: 80_000, memoryMb: 256, running: held.size },
+            runner: joined.data.runner,
+            waitMs: 0,
+          },
+          env,
+          headers: runnerHeaders,
+          method: 'POST',
+          path: '/v1/runs/' + runId + '/runner/claims',
+          worker: worker.default,
+        })
+        for (const row of claimed.data.rows ?? []) {
+          attemptTask.set(row.id, row.task.name)
+          claimCounts.set(row.id, (claimCounts.get(row.id) ?? 0) + 1)
+          held.set(row.id, {
+            attempt: row.id,
+            claim: row.claim,
+            phase: 'session',
+            task: row.task.name,
+          })
+        }
+      }
+
+      if (!evictedRunOnce && held.size >= 3 && round >= 2) {
+        evictedRunOnce = world.evict('RUNS', runId)
+      }
+      if (!evictedSessionsOnce && round >= 4) {
+        evictedSessionsOnce = world.evictAll('SESSIONS') > 0
+      }
+
+      for (const [id, item] of held.entries()) {
+        if (item.phase === 'session') {
+          const opened = await apiJson<Protocol.Session>(world, {
+            body: { claim: item.claim },
+            env,
+            headers: runnerHeaders,
+            method: 'POST',
+            path: '/v1/runs/' + runId + '/runner/rows/' + id + '/session',
+            worker: worker.default,
+          })
+          if (opened.status === 200) item.phase = 'agent'
+        } else if (item.phase === 'agent') {
+          const polled = await apiJson<Protocol.Agent>(world, {
+            body: { claim: item.claim, instruction: instructionText, waitMs: 0 },
+            env,
+            headers: runnerHeaders,
+            method: 'POST',
+            path: '/v1/runs/' + runId + '/runner/rows/' + id + '/agent',
+            worker: worker.default,
+          })
+          if (polled.status === 200 && polled.data.state === 'waiting') waitingPolls++
+          if (polled.status === 200 && polled.data.state === 'completed') item.phase = 'verify'
+        } else if (item.phase === 'verify') {
+          const verified = await apiJson<{ ok?: boolean }>(world, {
+            body: { claim: item.claim },
+            env,
+            headers: runnerHeaders,
+            method: 'POST',
+            path: '/v1/runs/' + runId + '/runner/rows/' + id + '/verify',
+            worker: worker.default,
+          })
+          if (verified.status === 200) item.phase = 'finish'
+        } else if (item.phase === 'finish') {
+          const claims = claimCounts.get(id) ?? 1
+          const reward = item.task === 'task-001' && claims >= 2 ? 1 : 0
+          const done = await apiJson<Protocol.Finished>(world, {
+            body: {
+              claim: item.claim,
+              verifier: { code: reward === 1 ? 0 : 1, files: ['reward.txt'], reward },
+            },
+            env,
+            headers: runnerHeaders,
+            method: 'POST',
+            path: '/v1/runs/' + runId + '/runner/rows/' + id + '/finish',
+            worker: worker.default,
+          })
+          if (done.status === 200) held.delete(id)
+        }
+      }
+
+      const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+        env,
+        path: '/v1/runs/' + runId + '/results',
+        worker: worker.default,
+      })
+      if (polled.data.state === 'finished') {
+        results = polled.data
+        finished = true
+      }
+      if (!finished) await clock.advance(100)
+    }
+
+    assert.equal(finished, true, 'crossBackendHandRace froze instead of converging')
+    assert.equal(evictedRunOnce, true, 'must exercise Run DO eviction mid-turn')
+    assert.ok(waitingPolls > 0, 'slow remote hand must cause explicit waiting before submit')
+    assert.deepEqual(
+      submittedWithoutHand,
+      [],
+      'zero-tool hand-race regression: turn submitted before hand attached',
+    )
+    const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
+      allowErrored: true,
+      expectedCount: 9,
+      results,
+      runId,
+    })
+    assert.ok(doEvictions >= 1)
+
+    for (const agentId of ['claude-hand', 'codex-hand', 'pi-hand'] as const) {
+      const agentAttempts = results.attempts.filter((a) => a.agent.id === agentId)
+      assert.equal(agentAttempts.length, 3)
+      const byTask = new Map(agentAttempts.map((a) => [a.task.name, a]))
+      const t1 = byTask.get('task-001')!
+      assert.equal(t1.outcome, 'passed', agentId + ' task-001 must retry and pass')
+      assert.equal(t1.claims, 2)
+      const t2 = byTask.get('task-002')!
+      assert.equal(t2.outcome, 'errored', agentId + ' task-002 must never silently mis-score')
+      assert.equal(t2.reward, null)
+      assert.equal(t2.failure?.kind, 'environment')
+      assert.ok(t2.failure?.message.startsWith(Retry.disconnectedHandPrefix))
+      const t3 = byTask.get('task-003')!
+      assert.equal(t3.outcome, 'failed', agentId + ' task-003 recovered mid-turn must keep score')
+      assert.equal(t3.reward, 0)
+      assert.equal(t3.claims, undefined)
+    }
+
+    let zeroToolCompletedTurns = 0
+    for (const stat of world.getStats('SESSIONS')) {
+      const db = world.getDoDatabase('SESSIONS', stat.id)
+      if (!db) continue
+      const row = db.prepare('SELECT value FROM sim_session WHERE key = ?').get('state') as
+        | { value: string }
+        | undefined
+      if (!row) continue
+      const state = JSON.parse(row.value) as SimSession.SessionState
+      const toolResults = state.events.filter(
+        (e) =>
+          (e.event['event'] as Record<string, unknown> | undefined)?.['type'] === 'tool.result',
+      )
+      const completed = Object.values(state.turns).filter((t) => t.status === 'completed')
+      if (completed.length > 0 && toolResults.length === 0) zeroToolCompletedTurns++
+    }
+    assert.equal(zeroToolCompletedTurns, 0, 'completed hand turns must never have zero tool calls')
+
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: results.attempts.length,
+      doEvictions,
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'cross-backend-hand-race',
+      staleClaimsFenced: 0,
+      traceHash: sha256Short({
+        outcomes: results.attempts
+          .map((a) => [a.agent.id, a.task.name, a.outcome, a.claims ?? 1, a.failure?.kind])
+          .sort(),
+      }),
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallDeterminism()
+    uninstallClock()
+  }
+}
+
+export async function runOversizedArchiveMemoryCeiling(seed: number): Promise<ScenarioMetrics> {
+  const { worker } = await Runtime.loadWorker()
+  const prng = Prng.create(seed ^ 0x1301c49a)
+  const clock = Clock.create(1_765_000_000_000 + (seed % 10_000) * 1000)
+  const uninstallClock = clock.install()
+  const world = Runtime.createWorld({ clock, prng })
+  const uninstallDeterminism = world.installDeterminism()
+  const uninstallFetch = world.installFetch(async (request) => {
+    throw new Error('unexpected external fetch in oversizedArchiveMemoryCeiling: ' + request.url)
+  })
+  const origError = console.error
+  console.error = () => {}
+
+  try {
+    const oversizedBytes = 100 * 1024 * 1024
+    const oversizedDigest = Crypto.createHash('sha256')
+      .update('dst-100mib-tests-archive-' + seed)
+      .digest('hex')
+    let oversizedBlobGets = 0
+    const baseR2 = world.r2() as {
+      get(key: string, options?: unknown): Promise<unknown>
+      head(key: string): Promise<unknown>
+      put(key: string, value: unknown): Promise<unknown>
+    }
+    const trackedR2 = {
+      async get(key: string, options?: unknown) {
+        if (key === oversizedDigest) {
+          oversizedBlobGets++
+          world.recordViolation('Run DO materialized oversized 100 MiB tests blob via BLOBS.get')
+          const tiny = new Uint8Array(64)
+          return {
+            arrayBuffer: async () => tiny.buffer,
+            body: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(tiny)
+                controller.close()
+              },
+            }),
+            key,
+            size: oversizedBytes,
+          }
+        }
+        return baseR2.get(key, options)
+      },
+      async head(key: string) {
+        if (key === oversizedDigest) return { key, size: oversizedBytes }
+        return baseR2.head(key)
+      },
+      put: (key: string, value: unknown) => baseR2.put(key, value),
+    }
+
+    const verifierCallsBySession = new Map<string, number>()
+    const attemptTaskById = new Map<string, string>()
+    const sessionFaults: SimSession.SessionFaults = {
+      turnDurationMs: [30, 60],
+      workspaceVerifierErrorMode: (sessionName, callIndex) => {
+        verifierCallsBySession.set(sessionName, callIndex)
+        let taskName: string | undefined
+        for (const [id, task] of attemptTaskById) {
+          if (sessionName.includes(id)) {
+            taskName = task
+            break
+          }
+        }
+        if (taskName === 'task-001') return 503
+        if (taskName === 'task-002' && callIndex <= 2) return 503
+        return undefined
+      },
+    }
+    const env: Record<string, unknown> = world.createEnv({
+      BLOBS: trackedR2,
+      EVALS: world.namespace('EVALS', worker.Evals),
+      PLANS: world.namespace('PLANS', worker.PlanVault),
+      POOL: world.namespace('POOL', worker.Pool),
+      RUNS: world.namespace('RUNS', worker.Run),
+      SELF: world.selfService(
+        SimSession.createSelfHandler({
+          env: () => env,
+          faults: sessionFaults,
+          world,
+        }),
+      ),
+      SESSIONS: world.namespace(
+        'SESSIONS',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'SESSIONS', world }),
+      ),
+      TICK_MS: '150',
+      WORKSPACES: world.namespace(
+        'WORKSPACES',
+        SimSession.createSessionClass({ faults: sessionFaults, namespace: 'WORKSPACES', world }),
+      ),
+    })
+
+    const { tasks } = await buildTasks(world, { count: 2, kind: 'workspace' })
+    const oversizedTasks: Eval.Task[] = tasks.map((task) => ({
+      ...task,
+      tests: { bytes: oversizedBytes, digest: oversizedDigest },
+    }))
+    const uploaded = await apiJson<{ version: { digest: string } }>(world, {
+      body: { dataset: 'dst-oversized-archive', source: {}, tasks: oversizedTasks },
+      env,
+      method: 'POST',
+      path: '/v1/evals/dst-oversized-archive',
+      worker: worker.default,
+    })
+    assert.equal(uploaded.status, 201)
+
+    const config: Config.Config = {
+      agents: [{ id: 'ws-agent', model: 'claude-haiku-4-5', provider: 'claude' }],
+      attempts: 1,
+      budget: { modelUsd: 50, sandboxUsd: 0 },
+      eval: { name: 'dst-oversized-archive', version: uploaded.data.version.digest },
+      limits: { attachSec: 30, claims: 1, leaseSec: 60, setupSec: 120, stepRetries: 2 },
+      name: 'dst-oversized-archive',
+      sandbox: {
+        backend: 'workspace',
+        disks: 'keep',
+        max: 0,
+        network: 'host',
+        pollMs: 50,
+        provider: 'local',
+        slots: 2,
+      },
+    }
+    const created = await apiJson<{ attempts: number; id: string }>(world, {
+      body: config,
+      env,
+      method: 'POST',
+      path: '/v1/runs',
+      worker: worker.default,
+    })
+    assert.equal(created.status, 201, 'create failed: ' + JSON.stringify(created.data))
+    const runId = created.data.id
+
+    const db = world.getDoDatabase('RUNS', runId)
+    assert.ok(db)
+    const attemptRows = db.prepare('SELECT id, task FROM attempts').all() as {
+      id: string
+      task: string
+    }[]
+    for (const row of attemptRows) attemptTaskById.set(row.id, row.task)
+
+    let finished = false
+    let results: { attempts: Result.Attempt[]; state: string } = { attempts: [], state: 'running' }
+    for (let step = 0; step < 300 && !finished; step++) {
+      const polled = await apiJson<{ attempts: Result.Attempt[]; state: string }>(world, {
+        env,
+        path: '/v1/runs/' + runId + '/results',
+        worker: worker.default,
+      })
+      if (polled.data.state === 'finished') {
+        results = polled.data
+        finished = true
+      }
+      if (!finished) await clock.advance(2_000)
+    }
+
+    assert.equal(finished, true, 'oversizedArchiveMemoryCeiling did not terminate within retry cap')
+    assert.equal(oversizedBlobGets, 0, 'Run DO must stream/delegate 100 MiB tests blob by ref')
+    const { doEvictions, maxRunMemoryBytes } = assertRunInvariants(world, {
+      allowErrored: true,
+      expectedCount: 2,
+      results,
+      runId,
+    })
+    assert.ok(
+      maxRunMemoryBytes < 16 * 1024 * 1024,
+      'Run DO peak memory must stay under 16 MiB, got ' + maxRunMemoryBytes,
+    )
+
+    const byTask = new Map(results.attempts.map((a) => [a.task.name, a]))
+    const t1 = byTask.get('task-001')!
+    assert.equal(t1.outcome, 'errored')
+    assert.equal(t1.failure?.kind, 'environment')
+    assert.ok(
+      t1.failure?.message.includes('failed after 12 retries'),
+      'expected bounded 12-retry termination, got: ' + t1.failure?.message,
+    )
+    const t2 = byTask.get('task-002')!
+    assert.equal(t2.outcome, 'passed')
+    assert.equal(t2.reward, 1)
+
+    const maxVerifierCalls = Math.max(0, ...verifierCallsBySession.values())
+    assert.ok(
+      maxVerifierCalls <= 40,
+      'verifier retry loop must stay bounded, saw ' + maxVerifierCalls + ' calls',
+    )
+
+    const badResponse = await world.fetchWorker(worker.default, {
+      env,
+      request: new Request('https://nanoeval.dst/v1/runs/does-not-exist/results', {
+        headers: authHeaders,
+      }),
+    })
+    assert.ok(badResponse.status >= 400 && badResponse.status < 500)
+    assert.ok((badResponse.headers.get('content-type') ?? '').includes('application/json'))
+    const badJson = (await badResponse.json()) as Record<string, unknown>
+    assert.equal(typeof badJson['error'], 'string')
+
+    return {
+      apiKeyLeaks: 0,
+      attemptsCompleted: results.attempts.length,
+      doEvictions,
+      maxDepth: world.maxDepth(),
+      maxRunMemoryBytes,
+      maxSubrequests: world.maxSubrequests(),
+      name: 'oversized-archive-memory-ceiling',
+      staleClaimsFenced: 0,
+      traceHash: sha256Short({
+        maxVerifierCalls,
+        outcomes: results.attempts.map((a) => [a.task.name, a.outcome, a.failure?.kind]),
+      }),
+    }
+  } finally {
+    console.error = origError
+    uninstallFetch()
+    uninstallDeterminism()
+    uninstallClock()
+  }
+}

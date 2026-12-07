@@ -137,18 +137,26 @@ export async function hands(env: Env, name: string): Promise<readonly string[]> 
 }
 
 export async function submit(env: Env, name: string, turn: Turn.Turn): Promise<Report> {
-  return json<Report>(
-    await call(env, name, '/turns', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(Turn.body(turn)),
-    }),
-    'submitting the turn',
+  const body = JSON.stringify(Turn.body(turn))
+  return retryable(
+    async () =>
+      json<Report>(
+        await call(env, name, '/turns', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body,
+        }),
+        'submitting the turn',
+      ),
+    (error) => error.status === 503,
   )
 }
 
 export async function turn(env: Env, name: string, requestId: string): Promise<Report> {
-  const response = await call(env, name, '/turns/' + encodeURIComponent(requestId))
+  const response = await retryable(
+    () => call(env, name, '/turns/' + encodeURIComponent(requestId)),
+    (error) => error.status === 503,
+  )
   if (response.status === 404)
     throw new LostError(
       'the session ' +

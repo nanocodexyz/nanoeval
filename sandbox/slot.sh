@@ -566,14 +566,29 @@ cmd_up() {
   spawn "$dir/up.status" "$dir/up.log" bash "$self" _up "$@"
 }
 
+disk_referenced() {
+  local hash=${1##*/} dir file
+  [[ $hash =~ ^[0-9a-f]{64}$ ]] || return 1
+  for dir in "$home"/slots/*/; do
+    [ -d "$dir" ] || continue
+    for file in "$dir/disk" "$dir/up.args" "$dir/separate/up" "$dir"/compose/*.disk; do
+      [ -f "$file" ] || continue
+      if grep -Fq -- "$hash" "$file" 2>/dev/null; then return 0; fi
+    done
+  done
+  return 1
+}
+
 drop_disk() {
   local base=$1
   [ -f "$base.ext4" ] || return 0
+  if disk_referenced "$base"; then return 1; fi
   flock -xn "$base.use" bash "$self" _drop "$base"
 }
 
 cmd__drop() {
   local base=$1
+  if disk_referenced "$base"; then exit 1; fi
   if [ -d "$base.mnt" ]; then
     if mountpoint -q "$base.mnt"; then umount "$base.mnt"; fi
     rmdir "$base.mnt"
@@ -1564,7 +1579,7 @@ cmd_prune() {
     [ -f "$base" ] || continue
     base=${base%.ext4}
     if [ "$mode" = dry-run ]; then
-      if flock -xn "$base.use" true; then printf 'unused disk %s\n' "$base.ext4"; else printf 'used disk %s\n' "$base.ext4"; fi
+      if disk_referenced "$base" || ! flock -xn "$base.use" true; then printf 'used disk %s\n' "$base.ext4"; else printf 'unused disk %s\n' "$base.ext4"; fi
     elif drop_disk "$base"; then
       rm -f "$base.use" "$base.lock"
       printf 'removed disk %s\n' "$base.ext4"
