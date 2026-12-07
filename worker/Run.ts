@@ -277,6 +277,10 @@ function room(runner: RunnerRow): boolean {
 }
 
 const maxDrivesPerTick = 20
+/**
+ * Caps consecutive retryable Harness errors on non-run phases (setup/verify/judge) so a
+ * persistently failing workspace settles as outcome=errored instead of looping indefinitely.
+ */
 const maxNonRunDriveRetries = 12
 
 export class Run extends DurableObject<Env> {
