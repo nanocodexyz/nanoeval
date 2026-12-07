@@ -288,6 +288,7 @@ export class Run extends DurableObject<Env> {
   private readonly creating = new Set<number>()
   private readonly cursors = new Map<string, number>()
   private readonly driving = new Map<string, Promise<void>>()
+  private readonly pollNextAt = new Map<string, number>()
   private readonly driveRetries = new Map<string, Workspace.DriveRetryState>()
   private readonly seeded = new Set<string>()
   private readonly evidenced = new Map<string, Branch.Evidence | null>()
@@ -2188,6 +2189,7 @@ export class Run extends DurableObject<Env> {
       this.sql.run('DELETE FROM ask_deadlines')
       this.cursors.clear()
       this.driveRetries.clear()
+      this.pollNextAt.clear()
       this.seeded.clear()
       this.evidenced.clear()
       this.warmed.clear()
@@ -2295,6 +2297,14 @@ export class Run extends DurableObject<Env> {
             nextRetryAt === undefined ? retry.nextAt : Math.min(nextRetryAt, retry.nextAt)
           continue
         }
+        const nextPollAt = this.pollNextAt.get(row.id)
+        if (nextPollAt !== undefined) {
+          if (nextPollAt > now) {
+            nextRetryAt = nextRetryAt === undefined ? nextPollAt : Math.min(nextRetryAt, nextPollAt)
+            continue
+          }
+          this.pollNextAt.delete(row.id)
+        }
         if (launched >= maxDrivesPerTick) {
           this.soon = true
           break
@@ -2397,19 +2407,10 @@ export class Run extends DurableObject<Env> {
     }
   }
 
-  private async waitJudge(row: Ledger.Attempt): Promise<Protocol.Judgement> {
-    const waitMs = Math.min(Number(this.env.HOLD_MS), 5_000)
-    for (;;) {
-      const current = this.mine(row)
-      const judgement = await this.judge(current, {})
-      if (judgement.state !== 'waiting') return judgement
-      const key = 'row:' + current.id + ':judge'
-      try {
-        await this.holds.wait(key, waitMs)
-      } finally {
-        this.holds.release((held) => held === key)
-      }
-    }
+  private workspacePollMs(): number {
+    const pollMs = Math.max(50, this.config().sandbox.pollMs)
+    const holdMs = Number(this.env.HOLD_MS)
+    return Math.max(pollMs, Math.min(Number.isFinite(holdMs) && holdMs > 0 ? holdMs : 5_000, 5_000))
   }
 
   private async retryHarness<T>(run: () => Promise<T>): Promise<T> {
@@ -2473,34 +2474,23 @@ export class Run extends DurableObject<Env> {
         )
         this.verify(this.mine(row), { solve: { code: solved.code } })
       } else {
-        const hold = Number(this.env.HOLD_MS)
-        const pollMs = Math.max(50, this.config().sandbox.pollMs)
-        for (;;) {
-          const before = Date.now()
-          let state: Protocol.Agent
-          try {
-            state = await this.agent(this.mine(row), { waitMs: hold })
-          } catch (error) {
-            if (error instanceof Harness.RequestError && error.retryable) {
-              const latest = this.mine(row)
-              if (latest.deadline_at !== null && Date.now() > latest.deadline_at) throw error
-              // Break Cloudflare workerd actor borrowed-IoContext subrequest-depth chains by
-              // returning from this drive so the next alarm() re-drives on a fresh depth-0 context.
-              if (/Subrequest depth limit exceeded/i.test(error.message)) throw error
-              await new Promise((resolve) => setTimeout(resolve, Math.max(pollMs, 500)))
-              continue
-            }
-            throw error
-          }
-          if (state.state === 'completed') said = state.message
-          if (state.state === 'completed' || state.state === 'timeout') break
-          if (state.state === 'failed') {
-            await this.finish(this.mine(row), { failure: { kind: 'agent', message: state.error } })
-            return
-          }
-          const spent = Date.now() - before
-          if (spent < pollMs) await new Promise((resolve) => setTimeout(resolve, pollMs - spent))
+        // Single-step poll per alarm() tick so workspace rows never hold a long-lived
+        // waitUntil() IoContext across minutes/hours (avoids workerd waitUntil cancellation
+        // and per-invocation subrequest limits leaving zombie entries in this.driving).
+        const state = await this.agent(this.mine(row), { waitMs: 0 })
+        if (state.state === 'completed') {
+          said = state.message
+        } else if (state.state === 'failed') {
+          this.pollNextAt.delete(row.id)
+          await this.finish(this.mine(row), { failure: { kind: 'agent', message: state.error } })
+          return
+        } else if (state.state !== 'timeout') {
+          const delayMs = this.workspacePollMs()
+          this.pollNextAt.set(row.id, Date.now() + delayMs)
+          if (delayMs < Number(this.env.TICK_MS)) this.ctx.waitUntil(this.scheduleTick(delayMs))
+          return
         }
+        this.pollNextAt.delete(row.id)
         this.verify(this.mine(row), {})
       }
     } else if (oracle && task.solution) {
@@ -2541,7 +2531,14 @@ export class Run extends DurableObject<Env> {
       }
     }
     if (this.mine(row).phase === 'judge') {
-      const judgement = await this.waitJudge(row)
+      const judgement = await this.judge(this.mine(row), {})
+      if (judgement.state === 'waiting') {
+        const delayMs = this.workspacePollMs()
+        this.pollNextAt.set(row.id, Date.now() + delayMs)
+        if (delayMs < Number(this.env.TICK_MS)) this.ctx.waitUntil(this.scheduleTick(delayMs))
+        return
+      }
+      this.pollNextAt.delete(row.id)
       if (judgement.state === 'answered') answered = judgement.response
       else if (judgement.state === 'timeout') {
         await this.finish(this.mine(row), {
@@ -2611,6 +2608,8 @@ export class Run extends DurableObject<Env> {
   }
 
   private wake(row?: string): void {
+    if (row === undefined) this.pollNextAt.clear()
+    else this.pollNextAt.delete(row)
     this.holds.release((key) =>
       row === undefined ? key.startsWith('claim:') : key.startsWith('row:' + row + ':'),
     )

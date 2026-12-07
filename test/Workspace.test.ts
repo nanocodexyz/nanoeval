@@ -2473,3 +2473,151 @@ test('Harness.watch never hangs when fetch ignores AbortSignal and unwraps neste
   assert.equal(seenNested.cursor, 99)
   assert.equal(seenNested.type, 'run.completed')
 })
+
+test('Run.advance polls workspace rows single-step per alarm tick without holding driving across minutes', async () => {
+  assert.equal(Workspace.isTransientRuntimeError(new Error('Too many subrequests.')), true)
+  const { worker } = await Runtime.loadWorker()
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  const waits: Promise<unknown>[] = []
+  const fakeCtx = {
+    storage: {
+      getAlarm: async () => null,
+      setAlarm: async () => {},
+      transactionSync: <T>(fn: () => T) => fn(),
+      sql: {
+        exec(query: string, ...bindings: unknown[]) {
+          const stmt = db.prepare(query)
+          const rows = /^\s*(SELECT|PRAGMA)\b/i.test(query)
+            ? (stmt.all(...(bindings as never[])) as Record<string, unknown>[])
+            : (stmt.run(...(bindings as never[])), [])
+          return { toArray: () => rows }
+        },
+      },
+    },
+    waitUntil(promise: Promise<unknown>) {
+      waits.push(promise)
+    },
+  }
+  const run = new worker.Run(
+    fakeCtx as never,
+    { HOLD_MS: '50000', TICK_MS: '2000', WORKSPACES: {} } as never,
+  ) as unknown as {
+    agent: (row: unknown, body: unknown) => Promise<unknown>
+    dispatch: () => Promise<void>
+    driving: Map<string, Promise<void>>
+    isWorkspace: () => boolean
+    pollNextAt: Map<string, number>
+    scheduleTick: (delayMs?: number) => Promise<void>
+    sql: {
+      all: (q: string, ...b: unknown[]) => Record<string, unknown>[]
+      run: (q: string, ...b: unknown[]) => void
+    }
+    task: () => unknown
+    verify: (row: unknown, body: unknown) => { ok: true }
+  }
+  const now = Date.now()
+  run.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'run',
+    JSON.stringify({
+      cancelled: false,
+      createdAt: now - 10_000,
+      eval: { name: 'tb', version: 'v1' },
+      finishedAt: null,
+      id: 'run-single-step-poll',
+      runnerToken: 'r-tok',
+    }),
+  )
+  run.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'config',
+    JSON.stringify({
+      agents: [{ id: 'sol', model: 'gpt-6.2', name: 'sol', provider: 'codex' }],
+      budget: {},
+      limits: { leaseSec: 60, setupSec: 60 },
+      name: 'single-step-poll',
+      sandbox: { backend: 'workspace', max: 0, pollMs: 250, slots: 2 },
+    }),
+  )
+  run.sql.run(
+    'INSERT INTO attempts (id, task, agent, n, phase, claim, claims, runner, lease_until, session, deadline_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'a00001',
+    'cargo-flight-dispatch',
+    'sol',
+    1,
+    'run',
+    'claim-1',
+    1,
+    Workspace.runner,
+    now + 60_000,
+    's-1',
+    now + 600_000,
+  )
+  run.sql.run(
+    'INSERT INTO claims (attempt, n, token, runner, claimed_at, session) VALUES (?, ?, ?, ?, ?, ?)',
+    'a00001',
+    1,
+    'claim-1',
+    Workspace.runner,
+    now - 10_000,
+    's-1',
+  )
+  run.isWorkspace = () => true
+  run.task = () => ({
+    agent: { timeoutSec: 600 },
+    environment: { files: { bytes: 0, digest: 'empty' }, kind: 'workspace', workdir: '/app' },
+    name: 'cargo-flight-dispatch',
+    setupTimeoutSec: 60,
+    tests: { bytes: 0, digest: 'empty' },
+    verifier: { timeoutSec: 60 },
+  })
+  run.scheduleTick = async () => {}
+
+  const agentCalls: unknown[] = []
+  let completed = false
+  run.agent = async (_row, body) => {
+    agentCalls.push(body)
+    return completed
+      ? { message: 'done', state: 'completed' }
+      : { detached: false, state: 'running' }
+  }
+  ;(run as unknown as { finish: (r: unknown, x: unknown) => Promise<void> }).finish = async (
+    _r,
+    x,
+  ) => {
+    throw new Error('unexpected finish: ' + JSON.stringify(x))
+  }
+  let verified = 0
+  run.verify = (row) => {
+    verified++
+    run.sql.run('UPDATE attempts SET phase = ? WHERE id = ?', 'done', (row as { id: string }).id)
+    return { ok: true }
+  }
+
+  // First dispatch: polls once with waitMs: 0, returns immediately, clears driving, sets pollNextAt
+  await run.dispatch()
+  await Promise.all(waits)
+  waits.length = 0
+  assert.equal(agentCalls.length, 1)
+  assert.deepEqual(agentCalls[0], { waitMs: 0 })
+  assert.equal(run.driving.size, 0, 'driving must clear immediately after a single running poll')
+  assert.ok((run.pollNextAt.get('a00001') ?? 0) > Date.now(), 'pollNextAt must schedule next poll')
+  assert.equal(verified, 0)
+
+  // Immediate re-dispatch before pollNextAt elapses must not re-poll
+  await run.dispatch()
+  await Promise.all(waits)
+  waits.length = 0
+  assert.equal(agentCalls.length, 1, 'dispatch must wait until pollNextAt elapses')
+
+  // Once pollNextAt elapses and agent reports completed, dispatch transitions to verify
+  completed = true
+  run.pollNextAt.set('a00001', Date.now() - 1)
+  await run.dispatch()
+  await Promise.all(waits)
+  assert.equal(agentCalls.length, 2)
+  assert.equal(verified, 1)
+  assert.equal(run.pollNextAt.has('a00001'), false)
+  db.close()
+})

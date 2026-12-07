@@ -64,7 +64,7 @@ export type Layout = {
 export type Eligibility = { ok: true } | { ok: false; reason: string }
 
 const transientRuntimePattern =
-  /Worker exceeded memory limit|Workers runtime canceled this request|Subrequest depth limit exceeded|Network connection lost|exceeded CPU|internal error|temporarily unavailable|reset because its code was updated|Durable Object storage operation exceeded timeout|which caused object to be reset|Durable Object (?:is )?(?:overloaded|reset)|StaleLeaseError|turn requires reopen/i
+  /Worker exceeded memory limit|Workers runtime canceled this request|Subrequest depth limit exceeded|Too many subrequests|Network connection lost|exceeded CPU|internal error|temporarily unavailable|reset because its code was updated|Durable Object storage operation exceeded timeout|which caused object to be reset|Durable Object (?:is )?(?:overloaded|reset)|StaleLeaseError|turn requires reopen/i
 
 const capacityBackpressurePattern = /worker isolate at memory capacity|at memory capacity;\s*retry/i
 
