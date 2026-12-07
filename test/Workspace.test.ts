@@ -2415,3 +2415,61 @@ test('Run.dispatch respects per-attempt nextAt backoff and suppresses scheduleTi
   )
   db.close()
 })
+
+test('Harness.watch never hangs when fetch ignores AbortSignal and unwraps nested agent run.completed events', async () => {
+  const { harness } = await Runtime.loadWorker()
+  const ignoredAbortEnv = {
+    ACCESS_TOKEN: 'tok',
+    EVENT_PAGE_SIZE: '64',
+    SELF: {
+      fetch() {
+        return new Promise<Response>(() => {})
+      },
+    },
+  } as unknown as Parameters<typeof harness.watch>[0]
+
+  const started = Date.now()
+  const timedOut = await harness.watch(ignoredAbortEnv, 'sess-ignored-abort', {
+    after: 11,
+    requestId: 'attempt',
+    types: ['result', 'run.completed'],
+    waitMs: 30,
+  })
+  assert.equal(timedOut.cursor, 11)
+  assert.ok(Date.now() - started < 1000)
+
+  const nestedEnv = {
+    ACCESS_TOKEN: 'tok',
+    EVENT_PAGE_SIZE: '64',
+    SELF: {
+      async fetch() {
+        const eol = String.fromCharCode(10, 10)
+        const payload =
+          'data: ' +
+          JSON.stringify({
+            created_at: 123456,
+            event: { event: { type: 'run.completed' }, source: 'agent' },
+            request_id: 'attempt',
+            seq: 99,
+          }) +
+          eol
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(payload))
+            controller.close()
+          },
+        })
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' }, status: 200 })
+      },
+    },
+  } as unknown as Parameters<typeof harness.watch>[0]
+
+  const seenNested = await harness.watch(nestedEnv, 'sess-nested', {
+    after: 0,
+    requestId: 'attempt',
+    types: ['result', 'run.completed'],
+    waitMs: 500,
+  })
+  assert.equal(seenNested.cursor, 99)
+  assert.equal(seenNested.type, 'run.completed')
+})

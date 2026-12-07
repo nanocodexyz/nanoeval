@@ -2399,38 +2399,13 @@ export class Run extends DurableObject<Env> {
 
   private async waitJudge(row: Ledger.Attempt): Promise<Protocol.Judgement> {
     const waitMs = Math.min(Number(this.env.HOLD_MS), 5_000)
-    const done = new Set<string>()
     for (;;) {
       const current = this.mine(row)
       const judgement = await this.judge(current, {})
       if (judgement.state !== 'waiting') return judgement
-      const sessions = this.judgeSessions(current).filter((name) => !done.has(name))
-      if (!sessions.length) {
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        continue
-      }
       const key = 'row:' + current.id + ':judge'
-      const released = this.holds.wait(key, waitMs).then(() => undefined)
       try {
-        await Promise.any(
-          sessions.map(async (name) => {
-            const seen = await Harness.watch(this.env, name, {
-              after: this.cursors.get(name) ?? 0,
-              released,
-              requestId: judgeRequestId,
-              types: ['result'],
-              waitMs,
-            })
-            this.cursors.set(name, seen.cursor)
-            if (seen.type) done.add(name)
-          }),
-        )
-      } catch (error) {
-        if (error instanceof AggregateError) {
-          const fatal = error.errors.find((one) => !(one instanceof Harness.RequestError))
-          if (fatal) throw fatal
-        } else if (!(error instanceof Harness.RequestError)) throw error
-        await new Promise((resolve) => setTimeout(resolve, 100))
+        await this.holds.wait(key, waitMs)
       } finally {
         this.holds.release((held) => held === key)
       }
@@ -5120,26 +5095,29 @@ export class Run extends DurableObject<Env> {
       }
       return { detached: report.kind === 'detached', state: 'running' }
     }
-    const state = await read()
+    let state = await read()
     if (state.state !== 'running' || state.detached || !waitMs) return state
     const key = 'row:' + row.id + ':agent'
-    const released = this.holds.wait(key, waitMs).then(() => undefined)
+    const budgetMs = Math.max(1, Math.min(waitMs, row.deadline_at! - Date.now() + 1))
+    const until = Date.now() + budgetMs
+    const pollStepMs = 5_000
     try {
-      const seen = await Harness.watch(this.sessions(row), session, {
-        after: this.cursors.get(session) ?? 0,
-        released,
-        requestId,
-        types: ['result'],
-        waitMs: Math.max(1, Math.min(waitMs, row.deadline_at! - Date.now() + 1)),
-      })
-      this.cursors.set(session, seen.cursor)
-    } catch (error) {
-      if (!(error instanceof Harness.RequestError)) throw error
-      return state
+      while (Date.now() < until) {
+        const remaining = until - Date.now()
+        if (remaining <= 0) break
+        const outcome = await this.holds.wait(key, Math.min(pollStepMs, remaining))
+        try {
+          state = await read()
+        } catch (error) {
+          if (!(error instanceof Harness.RequestError)) throw error
+          return state
+        }
+        if (state.state !== 'running' || state.detached || outcome !== 'timeout') return state
+      }
     } finally {
       this.holds.release((held) => held === key)
     }
-    return read()
+    return state
   }
 
   private async ask(
@@ -5654,38 +5632,46 @@ export class Run extends DurableObject<Env> {
       this.keep(row, Branch.record, JSON.stringify(record, null, 2) + '\n')
       return { agent: decided(record) }
     }
-    const first = await read(input.body)
-    if (first.agent.state !== 'running' || first.agent.detached || !waitMs || !first.waiting)
-      return first.agent
+    let latest = await read(input.body)
+    if (latest.agent.state !== 'running' || latest.agent.detached || !waitMs || !latest.waiting)
+      return latest.agent
     const key = 'row:' + row.id + ':agent'
-    const released = this.holds.wait(key, waitMs).then(() => undefined)
-    const session = first.waiting.session
-    try {
-      const seen = await Harness.watch(this.sessions(row), session, {
-        after: this.cursors.get(session) ?? 0,
-        released,
-        requestId: first.waiting.requestId,
-        types: ['result'],
-        waitMs: Math.max(
+    const budgetMs = Math.max(
+      1,
+      Math.min(
+        waitMs,
+        row.deadline_at! +
+          (latest.waiting.requestId === Picker.requestId ? Picker.graceSec * 1000 : 0) -
+          Date.now() +
           1,
-          Math.min(
-            waitMs,
-            row.deadline_at! +
-              (first.waiting.requestId === Picker.requestId ? Picker.graceSec * 1000 : 0) -
-              Date.now() +
-              1,
-            (first.wakeAt ?? Number.POSITIVE_INFINITY) - Date.now() + 1,
-          ),
-        ),
-      })
-      this.cursors.set(session, seen.cursor)
-    } catch (error) {
-      if (!(error instanceof Harness.RequestError)) throw error
-      return first.agent
+        (latest.wakeAt ?? Number.POSITIVE_INFINITY) - Date.now() + 1,
+      ),
+    )
+    const until = Date.now() + budgetMs
+    const pollStepMs = 5_000
+    try {
+      while (Date.now() < until) {
+        const remaining = until - Date.now()
+        if (remaining <= 0) break
+        const outcome = await this.holds.wait(key, Math.min(pollStepMs, remaining))
+        try {
+          latest = await read({})
+        } catch (error) {
+          if (!(error instanceof Harness.RequestError)) throw error
+          return latest.agent
+        }
+        if (
+          latest.agent.state !== 'running' ||
+          latest.agent.detached ||
+          !latest.waiting ||
+          outcome !== 'timeout'
+        )
+          return latest.agent
+      }
     } finally {
       this.holds.release((held) => held === key)
     }
-    return (await read({})).agent
+    return latest.agent
   }
 
   private verify(row: Ledger.Attempt, body: { solve?: { code: number } }): { ok: true } {

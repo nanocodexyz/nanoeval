@@ -276,14 +276,24 @@ export async function watch(env: Env, name: string, input: watch.Input): Promise
   void input.released?.then(() => {
     controller.abort()
   })
-  let response: Response
+  let response: Response | undefined
   try {
-    response = await call(
+    const pending = call(
       env,
       name,
       '/events?after=' + input.after + '&limit=' + env.EVENT_PAGE_SIZE + '&live=1',
       { headers: { accept: 'text/event-stream' }, signal: controller.signal },
     )
+    pending.catch(() => {})
+    response = await Promise.race(
+      input.released ? [pending, input.released, expired] : [pending, expired],
+    )
+    if (!response) {
+      stop()
+      controller.abort()
+      void pending.then((late) => late.body?.cancel().catch(() => {})).catch(() => {})
+      return { cursor }
+    }
   } catch (error) {
     stop()
     if (controller.signal.aborted) return { cursor }
@@ -304,7 +314,9 @@ export async function watch(env: Env, name: string, input: watch.Input): Promise
     for (;;) {
       let chunk: ReadableStreamReadResult<Uint8Array> | undefined
       try {
-        chunk = await Promise.race([reader.read(), input.released, expired])
+        chunk = await Promise.race(
+          input.released ? [reader.read(), input.released, expired] : [reader.read(), expired],
+        )
       } catch {
         return { cursor }
       }
@@ -320,7 +332,8 @@ export async function watch(env: Env, name: string, input: watch.Input): Promise
           continue
         }
         cursor = Math.max(cursor, event.seq)
-        const type = event.event.type
+        const raw = event.event as { event?: { type?: string }; type?: string }
+        const type = raw.type ?? raw.event?.type
         if (
           event.request_id === input.requestId &&
           type !== undefined &&
@@ -332,7 +345,10 @@ export async function watch(env: Env, name: string, input: watch.Input): Promise
   } finally {
     stop()
     controller.abort()
-    void reader.cancel().catch(() => {})
+    await Promise.race([
+      reader.cancel().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 100)),
+    ])
   }
 }
 

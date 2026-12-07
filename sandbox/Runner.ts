@@ -705,10 +705,12 @@ async function attend(
     for (let wait = 100; ; wait = Math.min(wait * 2, 2000)) {
       let response: Response
       try {
+        const requestTimeoutMs = Math.max(config.leaseSec * 1000, 90_000)
         response = await fetch(base + path, {
           body: JSON.stringify(body),
           headers: { ...authorization, 'content-type': 'application/json' },
           method: 'POST',
+          signal: AbortSignal.timeout(requestTimeoutMs),
         })
       } catch (error) {
         if (Date.now() > deadline)
