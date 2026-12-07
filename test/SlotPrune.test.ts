@@ -87,7 +87,6 @@ test('slot.sh prune keeps unlocked disks referenced by active slots (separate/up
   }
 })
 
-
 test('slot.sh prune, drop, and down guard sibling runner homes sharing a cache and release unreferenced separate verifier disks', async () => {
   const root = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'nanoeval-slot-sibling-'))
   const homes = Path.join(root, 'homes')
