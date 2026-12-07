@@ -86,3 +86,49 @@ test('slot.sh prune keeps unlocked disks referenced by active slots (separate/up
     await Fs.rm(root, { force: true, recursive: true })
   }
 })
+
+
+test('slot.sh prune, drop, and down guard sibling runner homes sharing a cache and release unreferenced separate verifier disks', async () => {
+  const root = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'nanoeval-slot-sibling-'))
+  const homes = Path.join(root, 'homes')
+  const homeA = Path.join(homes, 'runner-a')
+  const homeB = Path.join(homes, 'runner-b')
+  const cache = Path.join(root, 'cache')
+  const disks = Path.join(cache, 'disks')
+  const slotA = Path.join(homeA, 'slots', 's0')
+  const slotB = Path.join(homeB, 'slots', 's0')
+  await Fs.mkdir(Path.join(slotA, 'separate'), { recursive: true })
+  await Fs.mkdir(Path.join(slotB, 'separate'), { recursive: true })
+  await Fs.mkdir(disks, { recursive: true })
+
+  const sharedAgent = await createCachedDisk(disks, '1'.repeat(64))
+  const sharedVerifier = await createCachedDisk(disks, '2'.repeat(64))
+  const uniqueVerifier = await createCachedDisk(disks, '3'.repeat(64))
+
+  await Fs.writeFile(Path.join(slotA, 'disk'), sharedAgent + '\n')
+  await Fs.writeFile(Path.join(slotA, 'separate', 'up'), '2 1024 4096 ' + uniqueVerifier + '\n')
+  await Fs.writeFile(Path.join(slotB, 'disk'), sharedAgent + '\n')
+  await Fs.writeFile(Path.join(slotB, 'separate', 'up'), '2 1024 4096 ' + sharedVerifier + '\n')
+
+  try {
+    const envA = { ...process.env, NANOEVAL_CACHE: cache, NANOEVAL_HOME: homeA }
+    const envB = { ...process.env, NANOEVAL_CACHE: cache, NANOEVAL_HOME: homeB }
+
+    const pruned = execFileSync('bash', [slotScript, 'prune'], { encoding: 'utf8', env: envA })
+    assert.ok(pruned.includes('kept disk ' + sharedVerifier + '.ext4'), pruned)
+    assert.equal(await exists(sharedVerifier + '.ext4'), true)
+
+    execFileSync('bash', [slotScript, 'drop', sharedVerifier], { encoding: 'utf8', env: envA })
+    assert.equal(await exists(sharedVerifier + '.ext4'), true)
+
+    execFileSync('bash', [slotScript, 'down', 's0', 'remove'], { encoding: 'utf8', env: envA })
+    assert.equal(await exists(sharedAgent + '.ext4'), true)
+    assert.equal(await exists(uniqueVerifier + '.ext4'), false)
+
+    execFileSync('bash', [slotScript, 'down', 's0', 'remove'], { encoding: 'utf8', env: envB })
+    assert.equal(await exists(sharedAgent + '.ext4'), false)
+    assert.equal(await exists(sharedVerifier + '.ext4'), false)
+  } finally {
+    await Fs.rm(root, { force: true, recursive: true })
+  }
+})

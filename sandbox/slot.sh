@@ -567,13 +567,17 @@ cmd_up() {
 }
 
 disk_referenced() {
-  local hash=${1##*/} dir file
+  local hash=${1##*/} parent root dir file
   [[ $hash =~ ^[0-9a-f]{64}$ ]] || return 1
-  for dir in "$home"/slots/*/; do
-    [ -d "$dir" ] || continue
-    for file in "$dir/disk" "$dir/up.args" "$dir/separate/up" "$dir"/compose/*.disk; do
-      [ -f "$file" ] || continue
-      if grep -Fq -- "$hash" "$file" 2>/dev/null; then return 0; fi
+  parent=$(dirname "$home")
+  for root in "$home" "$parent"/*; do
+    [ -d "$root/slots" ] || continue
+    for dir in "$root"/slots/*/; do
+      [ -d "$dir" ] || continue
+      for file in "$dir/disk" "$dir/up.args" "$dir/separate/up" "$dir"/compose/*.disk; do
+        [ -f "$file" ] || continue
+        if grep -Fq -- "$hash" "$file" 2>/dev/null; then return 0; fi
+      done
     done
   done
   return 1
@@ -1551,12 +1555,13 @@ cmd__verify() {
 cmd_down() {
   local slot=$1 release=${2:-keep}
   valid "$slot"
-  local dir=$home/slots/$slot disk='' cgroup=''
+  local dir=$home/slots/$slot disk='' sep_disk='' cgroup=''
   case $release in
     keep | remove) ;;
     *) die "down keeps or removes the environment disk: $release" ;;
   esac
   if [ -f "$dir/disk" ]; then disk=$(cat "$dir/disk"); fi
+  if [ -f "$dir/separate/up" ]; then read -r _ _ _ sep_disk <"$dir/separate/up" || true; fi
   stop_hand "$slot"
   reap "$dir"
   compose_down "$dir"
@@ -1566,7 +1571,10 @@ cmd_down() {
   if [ -s "$dir/cgroup" ]; then cgroup=$(cat "$dir/cgroup"); fi
   if [ -n "$cgroup" ]; then empty "$cgroup"; fi
   rm -rf "$dir"
-  if [ "$release" = remove ] && [ -n "$disk" ]; then drop_disk "$disk" || true; fi
+  if [ "$release" = remove ]; then
+    if [ -n "$disk" ]; then drop_disk "$disk" || true; fi
+    if [ -n "$sep_disk" ] && [ "$sep_disk" != "$disk" ]; then drop_disk "$sep_disk" || true; fi
+  fi
 }
 
 cmd_prune() {
