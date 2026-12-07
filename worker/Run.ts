@@ -288,7 +288,8 @@ export class Run extends DurableObject<Env> {
   private readonly creating = new Set<number>()
   private readonly cursors = new Map<string, number>()
   private readonly driving = new Map<string, Promise<void>>()
-  private readonly driveRetries = new Map<string, { count: number; phase: Ledger.Phase }>()
+  private readonly driveRetries = new Map<string, Workspace.DriveRetryState>()
+  private readonly seeded = new Set<string>()
   private readonly evidenced = new Map<string, Branch.Evidence | null>()
   private readonly renewalRetries = new Map<number, Opening.RenewalRetry>()
   private readonly askDeadlines = new Map<string, Turn.Turn['deadline']>()
@@ -2186,6 +2187,8 @@ export class Run extends DurableObject<Env> {
       this.askDeadlines.clear()
       this.sql.run('DELETE FROM ask_deadlines')
       this.cursors.clear()
+      this.driveRetries.clear()
+      this.seeded.clear()
       this.evidenced.clear()
       this.warmed.clear()
       this.alarmAt = undefined
@@ -2279,12 +2282,19 @@ export class Run extends DurableObject<Env> {
         this.soon = true
     }
     let launched = 0
+    let nextRetryAt: number | undefined
     for (const row of this.rows())
       if (
         this.isWorkspace(row) &&
         ['attach', 'claimed', 'judge', 'run', 'verify'].includes(row.phase) &&
         !this.driving.has(row.id)
       ) {
+        const retry = this.driveRetries.get(row.id)
+        if (retry && retry.phase === row.phase && retry.nextAt > now) {
+          nextRetryAt =
+            nextRetryAt === undefined ? retry.nextAt : Math.min(nextRetryAt, retry.nextAt)
+          continue
+        }
         if (launched >= maxDrivesPerTick) {
           this.soon = true
           break
@@ -2295,17 +2305,33 @@ export class Run extends DurableObject<Env> {
         this.driving.set(row.id, flight)
         this.ctx.waitUntil(flight)
       }
+    if (nextRetryAt !== undefined && !this.soon) {
+      const waitMs = Math.max(0, nextRetryAt - now)
+      if (waitMs < Number(this.env.TICK_MS)) await this.scheduleTick(waitMs)
+    }
+  }
+
+  private capacityBudgetMs(row: Ledger.Attempt): number {
+    const config = this.config()
+    try {
+      return Config.rowSec(config.limits, this.task(row.task)) * 1000
+    } catch {
+      return Math.max(config.limits.leaseSec, 1800) * 1000
+    }
   }
 
   private async drive(row: Ledger.Attempt): Promise<void> {
+    const seedKey = row.id + ':' + (row.claim ?? '')
     try {
       await this.advance(row)
       this.driveRetries.delete(row.id)
+      this.seeded.delete(seedKey)
     } catch (error) {
       if (error instanceof Refusal && error.status === 410) return
       const current = Ledger.held(this.sql, { claim: row.claim!, id: row.id })
       if (!current) {
         this.driveRetries.delete(row.id)
+        this.seeded.delete(seedKey)
         return
       }
       if (
@@ -2313,26 +2339,32 @@ export class Run extends DurableObject<Env> {
         error !== null &&
         (error as { retryable?: unknown }).retryable === true
       ) {
-        const prev = this.driveRetries.get(row.id)
-        const count = prev && prev.phase === current.phase ? prev.count + 1 : 1
-        this.driveRetries.set(row.id, { count, phase: current.phase })
-        const pastRunDeadline =
-          current.phase === 'run' &&
-          current.deadline_at !== null &&
-          Date.now() > current.deadline_at
-        const exhausted =
-          pastRunDeadline || (current.phase !== 'run' && count >= maxNonRunDriveRetries)
-        if (!exhausted) {
-          const delayMs = Math.min(15_000, 500 * 2 ** Math.min(count - 1, 5))
-          this.ctx.waitUntil(this.scheduleTick(delayMs))
+        const capacity = Workspace.isCapacityBackpressureError(error)
+        const decision = Workspace.nextDriveRetry({
+          capacityBudgetMs: capacity ? this.capacityBudgetMs(current) : 0,
+          deadlineAt: current.deadline_at,
+          error,
+          jitterMs: capacity ? Math.floor(Math.random() * 1000) : 0,
+          maxNonRunRetries: maxNonRunDriveRetries,
+          now: Date.now(),
+          phase: current.phase,
+          prev: this.driveRetries.get(row.id),
+        })
+        if (!decision.exhausted) {
+          this.driveRetries.set(row.id, decision.next)
+          this.ctx.waitUntil(this.scheduleTick(decision.delayMs))
           return
         }
         this.driveRetries.delete(row.id)
+        this.seeded.delete(seedKey)
         await this.finish(current, {
           failure: {
             kind: 'environment',
             message:
-              'the workspace of the attempt failed after ' + count + ' retries: ' + message(error),
+              'the workspace of the attempt failed after ' +
+              decision.count +
+              ' retries: ' +
+              message(error),
           },
         }).catch((failed: unknown) => {
           if (!(failed instanceof Refusal)) throw failed
@@ -2340,6 +2372,7 @@ export class Run extends DurableObject<Env> {
         return
       }
       this.driveRetries.delete(row.id)
+      this.seeded.delete(seedKey)
       await this.finish(current, {
         failure: {
           kind: 'environment',
@@ -2350,11 +2383,17 @@ export class Run extends DurableObject<Env> {
       })
     } finally {
       this.driving.delete(row.id)
-      if (
-        (this.driving.size === 0 && this.rows().every((entry) => entry.phase === 'done')) ||
-        this.rows().some((entry) => entry.phase === 'unclaimed' && this.isWorkspace(entry))
+      const rows = this.rows()
+      const allDone = this.driving.size === 0 && rows.every((entry) => entry.phase === 'done')
+      const hasUnclaimed = rows.some(
+        (entry) => entry.phase === 'unclaimed' && this.isWorkspace(entry),
       )
-        this.ctx.waitUntil(this.scheduleTick(0))
+      const slots = this.config().sandbox.slots
+      const canClaim =
+        hasUnclaimed &&
+        (slots === undefined ||
+          rows.filter((entry) => Ledger.active(entry) && this.isWorkspace(entry)).length < slots)
+      if (allDone || canClaim) this.ctx.waitUntil(this.scheduleTick(0))
     }
   }
 
@@ -2422,7 +2461,8 @@ export class Run extends DurableObject<Env> {
     if (task.environment.kind !== 'workspace')
       throw new Refusal(409, task.name + ' has a ' + task.environment.kind + ' environment')
     const environmentBlob = task.environment.files
-    if (claimed.phase === 'claimed') {
+    const seedKey = claimed.id + ':' + (claimed.claim ?? '')
+    if (claimed.phase === 'claimed' && !this.seeded.has(seedKey)) {
       const seeded = Workspace.seed({ environment: environmentBlob, task })
       if (
         environmentBlob.bytes > 0 ||
@@ -2432,6 +2472,7 @@ export class Run extends DurableObject<Env> {
         Object.keys(seeded.env).length > 0
       )
         await this.retryHarness(() => Harness.exec(env, { exec: seeded, name }))
+      this.seeded.add(seedKey)
     }
     let row = this.mine(claimed)
     if (row.phase === 'claimed' || row.phase === 'attach') {

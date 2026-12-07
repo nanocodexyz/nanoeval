@@ -66,12 +66,65 @@ export type Eligibility = { ok: true } | { ok: false; reason: string }
 const transientRuntimePattern =
   /Worker exceeded memory limit|Workers runtime canceled this request|Subrequest depth limit exceeded|Network connection lost|exceeded CPU|internal error|temporarily unavailable|reset because its code was updated|Durable Object storage operation exceeded timeout|which caused object to be reset|Durable Object (?:is )?(?:overloaded|reset)|StaleLeaseError|turn requires reopen/i
 
+const capacityBackpressurePattern = /worker isolate at memory capacity|at memory capacity;\s*retry/i
+
 export function isTransientRuntimeError(error: unknown): boolean {
   if (typeof error === 'object' && error !== null) {
     if ((error as { retryable?: unknown }).retryable === true) return true
   }
   const text = error instanceof Error ? error.message : String(error)
   return transientRuntimePattern.test(text)
+}
+
+export type DriveRetryState = {
+  count: number
+  nextAt: number
+  phase: string
+  since: number
+}
+
+export type DriveRetryDecision =
+  | { delayMs: number; exhausted: false; next: DriveRetryState }
+  | { count: number; exhausted: true }
+
+export function isCapacityBackpressureError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  if ((error as { status?: unknown }).status !== 503) return false
+  const text = error instanceof Error ? error.message : String(error)
+  return capacityBackpressurePattern.test(text)
+}
+
+export function nextDriveRetry(input: {
+  capacityBudgetMs: number
+  deadlineAt: number | null
+  error: unknown
+  jitterMs?: number
+  maxNonRunRetries: number
+  now: number
+  phase: string
+  prev: DriveRetryState | undefined
+}): DriveRetryDecision {
+  const samePhase = input.prev !== undefined && input.prev.phase === input.phase
+  const count = samePhase ? input.prev!.count + 1 : 1
+  const since = samePhase ? input.prev!.since : input.now
+  const pastRunDeadline =
+    input.phase === 'run' && input.deadlineAt !== null && input.now > input.deadlineAt
+  const capacity = isCapacityBackpressureError(input.error)
+  const pastCapacityBudget = capacity && input.now - since > input.capacityBudgetMs
+  const exhausted =
+    pastRunDeadline ||
+    pastCapacityBudget ||
+    (!capacity && input.phase !== 'run' && count >= input.maxNonRunRetries)
+  if (exhausted) return { count, exhausted: true }
+  const baseDelayMs = capacity
+    ? Math.min(30_000, 2_000 * 2 ** Math.min(count - 1, 4))
+    : Math.min(15_000, 500 * 2 ** Math.min(count - 1, 5))
+  const delayMs = baseDelayMs + Math.max(0, input.jitterMs ?? 0)
+  return {
+    delayMs,
+    exhausted: false,
+    next: { count, nextAt: input.now + delayMs, phase: input.phase, since },
+  }
 }
 
 export const defaultWorkdir = '/app'

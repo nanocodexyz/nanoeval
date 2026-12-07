@@ -2160,3 +2160,258 @@ test('Run.drive caps consecutive retryable failures in verify phase with exponen
   assert.match(finishedFailure?.message ?? '', /failed after 12 retries/)
   db.close()
 })
+
+test('Workspace.nextDriveRetry queues HTTP 503 isolate capacity backpressure past 12 retries until budget', () => {
+  const capacityErr = Object.assign(
+    new Error(
+      'submitting the turn answered 503: {"error":"worker isolate at memory capacity; retry"}',
+    ),
+    { retryable: true, status: 503 },
+  )
+  assert.equal(Workspace.isCapacityBackpressureError(capacityErr), true)
+  assert.equal(
+    Workspace.isCapacityBackpressureError(
+      Object.assign(new Error('Worker exceeded memory limit'), { retryable: true, status: 503 }),
+    ),
+    false,
+  )
+
+  let prev: Workspace.DriveRetryState | undefined
+  let now = 1_000_000
+  const delays: number[] = []
+  for (let i = 0; i < 15; i++) {
+    const decision = Workspace.nextDriveRetry({
+      capacityBudgetMs: 600_000,
+      deadlineAt: null,
+      error: capacityErr,
+      jitterMs: 0,
+      maxNonRunRetries: 12,
+      now,
+      phase: 'claimed',
+      prev,
+    })
+    assert.equal(decision.exhausted, false, 'capacity 503 must not exhaust at retry ' + (i + 1))
+    delays.push(decision.delayMs)
+    prev = decision.next
+    now = decision.next.nextAt
+  }
+  assert.deepEqual(delays.slice(0, 6), [2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
+
+  const expired = Workspace.nextDriveRetry({
+    capacityBudgetMs: 600_000,
+    deadlineAt: null,
+    error: capacityErr,
+    jitterMs: 0,
+    maxNonRunRetries: 12,
+    now: prev!.since + 600_001,
+    phase: 'claimed',
+    prev,
+  })
+  assert.equal(expired.exhausted, true)
+  assert.equal(expired.count, 16)
+})
+
+test('Run.dispatch respects per-attempt nextAt backoff and suppresses scheduleTick(0) when workspace slots are full', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { worker } = await Runtime.loadWorker()
+  const db = new DatabaseSync(':memory:')
+  const waits: Promise<unknown>[] = []
+  const delays: number[] = []
+  const fakeCtx = {
+    storage: {
+      deleteAlarm: async () => {},
+      getAlarm: async () => null,
+      setAlarm: async () => {},
+      sql: {
+        exec: (query: string, ...bindings: unknown[]) => {
+          const stmt = db.prepare(query)
+          if (/^\s*(SELECT|PRAGMA|WITH)/i.test(query)) {
+            const rows = stmt.all(...(bindings as never[]))
+            return { toArray: () => rows }
+          }
+          stmt.run(...(bindings as never[]))
+          return { toArray: () => [] }
+        },
+      },
+      transactionSync: <T>(fn: () => T): T => fn(),
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waits.push(p)
+    },
+  }
+  const run = new worker.Run(
+    fakeCtx as never,
+    {
+      HOLD_MS: '5000',
+      TICK_MS: '2000',
+    } as never,
+  ) as unknown as {
+    advance: (row: unknown) => Promise<void>
+    dispatch: () => Promise<void>
+    drive: (row: unknown) => Promise<void>
+    driveRetries: Map<string, Workspace.DriveRetryState>
+    finish: (row: unknown, result: unknown) => Promise<void>
+    isWorkspace: () => boolean
+    scheduleTick: (delayMs?: number) => Promise<void>
+    task: () => unknown
+    sql: {
+      all: (q: string, ...b: unknown[]) => Record<string, unknown>[]
+      run: (q: string, ...b: unknown[]) => void
+    }
+  }
+  const now = Date.now()
+  run.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'run',
+    JSON.stringify({
+      cancelled: false,
+      createdAt: now - 10_000,
+      eval: { name: 'tb', version: 'v1' },
+      finishedAt: null,
+      id: 'run-capacity-503',
+      runnerToken: 'r-tok',
+    }),
+  )
+  run.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'config',
+    JSON.stringify({
+      agents: [{ id: 'sol', model: 'gpt-6.2' }],
+      budget: {},
+      limits: { leaseSec: 60, setupSec: 60 },
+      name: 'capacity-503',
+      sandbox: { backend: 'workspace', max: 0, slots: 2 },
+    }),
+  )
+  run.sql.run(
+    'INSERT INTO attempts (id, task, agent, n, phase, claim, claims, runner, lease_until, session, deadline_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'a00001',
+    'music-harmony',
+    'sol',
+    1,
+    'claimed',
+    'claim-1',
+    1,
+    Workspace.runner,
+    now + 60_000,
+    's-1',
+    null,
+  )
+  run.sql.run(
+    'INSERT INTO attempts (id, task, agent, n, phase, claim, claims, runner, lease_until, session, deadline_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'a00002',
+    'music-harmony',
+    'sol',
+    2,
+    'claimed',
+    'claim-2',
+    1,
+    Workspace.runner,
+    now + 60_000,
+    's-2',
+    null,
+  )
+  run.sql.run(
+    'INSERT INTO attempts (id, task, agent, n, phase, claim, claims, runner, lease_until, session, deadline_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'a00003',
+    'music-harmony',
+    'sol',
+    3,
+    'unclaimed',
+    null,
+    0,
+    null,
+    null,
+    null,
+    null,
+  )
+  run.sql.run(
+    'INSERT INTO claims (attempt, n, token, runner, claimed_at, session) VALUES (?, ?, ?, ?, ?, ?)',
+    'a00001',
+    1,
+    'claim-1',
+    Workspace.runner,
+    now - 10_000,
+    's-1',
+  )
+  run.sql.run(
+    'INSERT INTO claims (attempt, n, token, runner, claimed_at, session) VALUES (?, ?, ?, ?, ?, ?)',
+    'a00002',
+    1,
+    'claim-2',
+    Workspace.runner,
+    now - 10_000,
+    's-2',
+  )
+  run.isWorkspace = () => true
+  run.task = () => ({
+    agent: { timeoutSec: 600 },
+    environment: { kind: 'workspace' },
+    setupTimeoutSec: 60,
+    verifier: { timeoutSec: 60 },
+  })
+  run.scheduleTick = async (delayMs = 0) => {
+    delays.push(delayMs)
+  }
+  let finishedCalls = 0
+  run.finish = async () => {
+    finishedCalls++
+  }
+  let advanceCalls = 0
+  let failCapacity = true
+  run.advance = async (target) => {
+    advanceCalls++
+    if (failCapacity) {
+      throw Object.assign(
+        new Error(
+          'submitting the turn answered 503: {"error":"worker isolate at memory capacity; retry"}',
+        ),
+        { retryable: true, status: 503 },
+      )
+    }
+    run.sql.run('UPDATE attempts SET phase = ? WHERE id = ?', 'done', (target as { id: string }).id)
+  }
+
+  const row1 = run.sql.all('SELECT * FROM attempts WHERE id = ?', 'a00001')[0]!
+  for (let i = 0; i < 15; i++) {
+    await run.drive(row1)
+  }
+  await Promise.all(waits)
+  assert.equal(finishedCalls, 0, '15 capacity 503s must not permanently fail a claimed attempt')
+  assert.equal(
+    delays.length,
+    15,
+    'finally must not emit scheduleTick(0) while all 2 slots are held',
+  )
+  assert.ok(
+    delays.every((d) => d >= 2_000),
+    'every scheduled tick must respect capacity backoff',
+  )
+
+  const row2 = run.sql.all('SELECT * FROM attempts WHERE id = ?', 'a00002')[0]!
+  await run.drive(row2)
+  await Promise.all(waits)
+  const beforeDispatch = advanceCalls
+  await run.dispatch()
+  await Promise.all(waits)
+  assert.equal(
+    advanceCalls,
+    beforeDispatch,
+    'dispatch() must not re-drive attempts whose nextAt backoff has not elapsed',
+  )
+
+  failCapacity = false
+  run.driveRetries.set('a00001', {
+    ...run.driveRetries.get('a00001')!,
+    nextAt: Date.now() - 1,
+  })
+  delays.length = 0
+  await run.dispatch()
+  await Promise.all(waits)
+  assert.equal(advanceCalls, beforeDispatch + 1, 'dispatch() drives a00001 once nextAt elapses')
+  assert.ok(
+    delays.includes(0),
+    'completing a00001 frees a slot (< 2) so finally triggers scheduleTick(0) to claim a00003',
+  )
+  db.close()
+})
