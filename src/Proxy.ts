@@ -54,6 +54,8 @@ export type Session = {
 }
 
 export const claudePlanIdentity = "You are Claude Code, Anthropic's official CLI for Claude."
+export const claudeAgentSdkIdentity =
+  "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 export const oauthBeta = 'oauth-2025-04-20'
 export const relaySecretHeader = 'x-nanocode-relay-secret'
 
@@ -288,16 +290,18 @@ export function planBody(input: planBody.Input): ArrayBuffer {
   }
   if (provider === 'claude') {
     const system = parsed['system']
-    if (typeof system === 'string' && system.startsWith(claudePlanIdentity)) return body
+    const hasClaudeIdentity = (text: unknown): boolean =>
+      typeof text === 'string' &&
+      (text.startsWith(claudePlanIdentity) || text.startsWith(claudeAgentSdkIdentity))
+    if (hasClaudeIdentity(system)) return body
     if (Array.isArray(system)) {
       const first = (system[0] as { text?: unknown } | undefined)?.text
       const second = (system[1] as { text?: unknown } | undefined)?.text
       if (
-        (typeof first === 'string' && first.startsWith(claudePlanIdentity)) ||
+        hasClaudeIdentity(first) ||
         (typeof first === 'string' &&
           first.startsWith('x-anthropic-billing-header:') &&
-          typeof second === 'string' &&
-          second.startsWith(claudePlanIdentity))
+          hasClaudeIdentity(second))
       )
         return body
     }

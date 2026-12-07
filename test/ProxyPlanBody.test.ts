@@ -27,6 +27,38 @@ test('planBody preserves x-anthropic-billing-header at index 0 when injecting cl
   assert.equal(system[2]!.text, 'Custom instructions')
 })
 
+test('planBody passes through Claude 2.1.337 Agent SDK identity byte-for-byte without breaking cch checksum', () => {
+  const input = {
+    model: 'claude-opus-5-5',
+    system: [
+      {
+        type: 'text',
+        text: 'x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli; cch=deadbeef;',
+      },
+      { type: 'text', text: Proxy.claudeAgentSdkIdentity, cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'System prompt body', cache_control: { type: 'ephemeral' } },
+    ],
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const raw = encode(input)
+  const out = Proxy.planBody({ body: raw, path: 'v1/messages', provider: 'claude' })
+  assert.strictEqual(out, raw)
+})
+
+test('planBody passes through top-level Claude Agent SDK identity block without injecting legacy identity', () => {
+  const input = {
+    model: 'claude-sonnet-5-5',
+    system: [
+      { type: 'text', text: Proxy.claudeAgentSdkIdentity, cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'System prompt body' },
+    ],
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const raw = encode(input)
+  const out = Proxy.planBody({ body: raw, path: 'v1/messages', provider: 'claude' })
+  assert.strictEqual(out, raw)
+})
+
 test('planBody strips max_output_tokens and sets store=false even when codex instructions are already present', () => {
   const input = {
     model: 'gpt-6.2-astra',
