@@ -185,8 +185,9 @@ export function createSessionClass(options: {
               }
             }
           }
-          if (exec.files) {
-            for (const [filePath, data] of exec.files) {
+          const allExecFiles = [...(exec.files ?? []), ...(exec.afterFiles ?? [])]
+          if (allExecFiles.length > 0) {
+            for (const [filePath, data] of allExecFiles) {
               const raw = Bytes.fromBase64(data)
               const norm = filePath.startsWith('/') ? filePath : '/' + filePath
               const parts = norm.split('/').filter(Boolean)
@@ -222,8 +223,9 @@ export function createSessionClass(options: {
           }
           this.save(state)
         } else {
-          if (exec.files) {
-            for (const [filePath, data] of exec.files) state.files[filePath] = data
+          const allExecFiles = [...(exec.files ?? []), ...(exec.afterFiles ?? [])]
+          if (allExecFiles.length > 0) {
+            for (const [filePath, data] of allExecFiles) state.files[filePath] = data
             this.save(state)
           }
           if (exec.collect !== undefined) {

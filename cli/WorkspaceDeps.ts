@@ -7,6 +7,7 @@ import * as Toml from 'smol-toml'
 import * as Zip from '../datasets/Zip.ts'
 import * as Bytes from '../src/internal/Bytes.ts'
 import * as Tar from '../src/Tar.ts'
+import { isPrunedSitePackagePath } from '../src/Workspace.ts'
 
 export class FetchError extends Error {
   override name = 'WorkspaceDeps.FetchError'
@@ -815,8 +816,7 @@ function unpackWheel(wheelBytes: Uint8Array): { deps: Requirement[]; files: File
   let deps: Requirement[] = []
   for (const entry of raw) {
     const parts = entry.path.split('/')
-    if (parts.some((p) => p === '__pycache__') || entry.path.endsWith('.pyc')) continue
-    if (entry.path.startsWith('music21/corpus/') && !entry.path.endsWith('.py')) continue
+    if (isPrunedSitePackagePath(entry.path)) continue
     let rel = entry.path
     const dataIdx = parts.findIndex((p) => p.endsWith('.data'))
     if (dataIdx === 0 && parts.length >= 3 && (parts[1] === 'purelib' || parts[1] === 'platlib')) {

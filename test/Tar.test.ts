@@ -102,3 +102,52 @@ test('unpack refuses an entry that leaves the archive, a link and a truncated ar
   assert.throws(() => Tar.unpack(link), Tar.PathError)
   assert.throws(() => Tar.unpack(archive.subarray(0, 512)), Tar.PathError)
 })
+
+test('unpackStream matches unpack across misaligned chunks and filters skipped entries', async () => {
+  const long = 'tests/fixtures/' + 'nested-segment/'.repeat(9) + 'payload.bin'
+  const entries = [
+    {
+      data: Bytes.fromText('FROM alpine:3.21\n'),
+      executable: false,
+      path: 'environment/Dockerfile',
+    },
+    {
+      data: new Uint8Array(4096).fill(0xab),
+      executable: false,
+      path: 'site-packages/music21/corpus/bach/bwv1.mxl',
+    },
+    { data: Bytes.fromText('#!/bin/sh\necho ok\n'), executable: true, path: 'tests/test.sh' },
+    { data: new Uint8Array(1337).fill(7), executable: false, path: long },
+  ]
+  const archive = Tar.pack(entries)
+  const chunked = (bytes: Uint8Array, size: number) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let offset = 0; offset < bytes.length; offset += size) {
+          controller.enqueue(bytes.subarray(offset, Math.min(offset + size, bytes.length)))
+        }
+        controller.close()
+      },
+    })
+
+  const all: Tar.Entry[] = []
+  await Tar.unpackStream(chunked(archive, 7), (entry) => {
+    all.push(entry)
+  })
+  assert.deepEqual(all, Tar.unpack(archive))
+
+  const kept: string[] = []
+  await Tar.unpackStream(
+    chunked(archive, 13),
+    (entry) => {
+      kept.push(entry.path)
+    },
+    { filter: (path) => !path.startsWith('site-packages/music21/corpus/') },
+  )
+  assert.deepEqual(kept, ['environment/Dockerfile', long, 'tests/test.sh'])
+
+  await assert.rejects(
+    () => Tar.unpackStream(chunked(archive.subarray(0, 512), 11), () => {}),
+    Tar.PathError,
+  )
+})

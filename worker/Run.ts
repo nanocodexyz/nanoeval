@@ -277,6 +277,7 @@ function room(runner: RunnerRow): boolean {
 }
 
 const maxDrivesPerTick = 20
+const maxNonRunDriveRetries = 12
 
 export class Run extends DurableObject<Env> {
   private alarmAt: number | undefined
@@ -287,6 +288,7 @@ export class Run extends DurableObject<Env> {
   private readonly creating = new Set<number>()
   private readonly cursors = new Map<string, number>()
   private readonly driving = new Map<string, Promise<void>>()
+  private readonly driveRetries = new Map<string, { count: number; phase: Ledger.Phase }>()
   private readonly evidenced = new Map<string, Branch.Evidence | null>()
   private readonly renewalRetries = new Map<number, Opening.RenewalRetry>()
   private readonly askDeadlines = new Map<string, Turn.Turn['deadline']>()
@@ -2298,18 +2300,46 @@ export class Run extends DurableObject<Env> {
   private async drive(row: Ledger.Attempt): Promise<void> {
     try {
       await this.advance(row)
+      this.driveRetries.delete(row.id)
     } catch (error) {
       if (error instanceof Refusal && error.status === 410) return
+      const current = Ledger.held(this.sql, { claim: row.claim!, id: row.id })
+      if (!current) {
+        this.driveRetries.delete(row.id)
+        return
+      }
       if (
         typeof error === 'object' &&
         error !== null &&
         (error as { retryable?: unknown }).retryable === true
       ) {
-        this.ctx.waitUntil(this.scheduleTick(250))
+        const prev = this.driveRetries.get(row.id)
+        const count = prev && prev.phase === current.phase ? prev.count + 1 : 1
+        this.driveRetries.set(row.id, { count, phase: current.phase })
+        const pastRunDeadline =
+          current.phase === 'run' &&
+          current.deadline_at !== null &&
+          Date.now() > current.deadline_at
+        const exhausted =
+          pastRunDeadline || (current.phase !== 'run' && count >= maxNonRunDriveRetries)
+        if (!exhausted) {
+          const delayMs = Math.min(15_000, 500 * 2 ** Math.min(count - 1, 5))
+          this.ctx.waitUntil(this.scheduleTick(delayMs))
+          return
+        }
+        this.driveRetries.delete(row.id)
+        await this.finish(current, {
+          failure: {
+            kind: 'environment',
+            message:
+              'the workspace of the attempt failed after ' + count + ' retries: ' + message(error),
+          },
+        }).catch((failed: unknown) => {
+          if (!(failed instanceof Refusal)) throw failed
+        })
         return
       }
-      const current = Ledger.held(this.sql, { claim: row.claim!, id: row.id })
-      if (!current) return
+      this.driveRetries.delete(row.id)
       await this.finish(current, {
         failure: {
           kind: 'environment',
@@ -2391,10 +2421,11 @@ export class Run extends DurableObject<Env> {
     const oracle = Config.harness(this.agentOf(claimed)) === 'oracle'
     if (task.environment.kind !== 'workspace')
       throw new Refusal(409, task.name + ' has a ' + task.environment.kind + ' environment')
+    const environmentBlob = task.environment.files
     if (claimed.phase === 'claimed') {
-      const environment = await this.blob(task.environment.files)
-      const seeded = Workspace.seed({ environment, task })
+      const seeded = Workspace.seed({ environment: environmentBlob, task })
       if (
+        environmentBlob.bytes > 0 ||
         seeded.files.length > 0 ||
         task.environment.workdir !== Workspace.defaultWorkdir ||
         (task.environment.dirs?.length ?? 0) > 0 ||
@@ -2466,10 +2497,6 @@ export class Run extends DurableObject<Env> {
       const report = await Harness.turn(env, name, requestId).catch(() => undefined)
       said = report?.ok?.message ?? ''
     }
-    const tests = await this.blob(task.tests)
-    const verifierEnvironment = task.verifier.separate
-      ? await this.blob(task.environment.files)
-      : undefined
     const config = this.config()
     let answered = this.textArtifact(row.id, judgeResponse)
     let ran: Workspace.Ran | undefined
@@ -2477,10 +2504,10 @@ export class Run extends DurableObject<Env> {
       ran = await this.retryHarness(() =>
         Harness.exec(env, {
           exec: Workspace.verifier({
-            ...(verifierEnvironment ? { environment: verifierEnvironment } : {}),
+            ...(task.verifier.separate ? { environment: environmentBlob } : {}),
             message: said,
             task,
-            tests,
+            tests: task.tests,
           }),
           name,
         }),
@@ -2519,11 +2546,11 @@ export class Run extends DurableObject<Env> {
       ran = await this.retryHarness(() =>
         Harness.exec(env, {
           exec: Workspace.verifier({
-            ...(verifierEnvironment ? { environment: verifierEnvironment } : {}),
+            ...(task.verifier.separate ? { environment: environmentBlob } : {}),
             ...(answered === undefined ? {} : { judgeResponse: answered }),
             message: said,
             task,
-            tests,
+            tests: task.tests,
           }),
           name,
         }),

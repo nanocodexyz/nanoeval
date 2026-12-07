@@ -21,7 +21,16 @@ export class InvalidError extends Error {
   override name = 'Workspace.InvalidError'
 }
 
+export type ArchiveSource = {
+  digest: string
+  from: string
+  mounts?: readonly { from: string; to: string }[]
+  to: string
+}
+
 export type Exec = {
+  afterFiles?: readonly (readonly [path: string, base64: string])[]
+  archives?: readonly ArchiveSource[]
   collect?: string
   composeSidecars?: readonly WorkspaceCompose.SidecarSpec[]
   cwd: string
@@ -352,6 +361,55 @@ export function eligible(input: {
   return { ok: true }
 }
 
+export function isPrunedSitePackagePath(rel: string): boolean {
+  const parts = rel.split('/')
+  if (parts.includes('__pycache__') || rel.endsWith('.pyc')) return true
+  if (rel.startsWith('music21/corpus/') && !rel.endsWith('.py')) return true
+  if (rel.startsWith('music21/scale/') && rel.endsWith('.scl')) return true
+  if (rel.startsWith('music21/audioSearch/') && !rel.endsWith('.py')) return true
+  if (rel.startsWith('music21/languageExcerpts/') && !rel.endsWith('.py')) return true
+  if (rel.startsWith('music21/omr/') && !rel.endsWith('.py')) return true
+  if (/^[^/]+\.dist-info\/RECORD$/.test(rel)) return true
+  return false
+}
+
+function isBlobRef(value: Uint8Array | Eval.Blob): value is Eval.Blob {
+  return !(value instanceof Uint8Array)
+}
+
+function resolveArchiveTargets(
+  entryPath: string,
+  source: Pick<ArchiveSource, 'from' | 'mounts' | 'to'>,
+): { paths: string[]; preserveMode: boolean } {
+  if (entryPath.startsWith('site-packages/')) {
+    const rel = entryPath.slice('site-packages/'.length)
+    if (isPrunedSitePackagePath(rel)) return { paths: [], preserveMode: false }
+    return { paths: [join(WorkspacePython.sitePackagesRoot, rel)], preserveMode: false }
+  }
+  if (entryPath.startsWith('fs/')) {
+    return { paths: ['/' + entryPath.slice('fs/'.length)], preserveMode: true }
+  }
+  if (!entryPath.startsWith(source.from)) return { paths: [], preserveMode: false }
+  const rel = entryPath.slice(source.from.length)
+  if (!source.mounts?.length) {
+    return { paths: [join(source.to, rel)], preserveMode: true }
+  }
+  const paths: string[] = []
+  for (const rule of source.mounts) {
+    const prefix = rule.from.replace(/\/+$/, '')
+    const base = prefix.split('/').at(-1) ?? ''
+    if (prefix === '') {
+      paths.push(join(rule.to, rel))
+    } else if (rel === prefix) {
+      const target = rule.to.endsWith('/') && base ? join(rule.to, base) : rule.to
+      paths.push(target)
+    } else if (rel.startsWith(prefix + '/')) {
+      paths.push(join(rule.to, rel.slice(prefix.length + 1)))
+    }
+  }
+  return { paths, preserveMode: true }
+}
+
 function placedModes(
   archive: Uint8Array,
   input: { from: string; to: string },
@@ -372,12 +430,11 @@ export function placed(archive: Uint8Array, input: { from: string; to: string })
   for (const entry of Tar.unpack(archive)) {
     if (entry.path.startsWith(input.from))
       files.push([join(input.to, entry.path.slice(input.from.length)), Bytes.toBase64(entry.data)])
-    else if (entry.path.startsWith('site-packages/'))
-      files.push([
-        join(WorkspacePython.sitePackagesRoot, entry.path.slice('site-packages/'.length)),
-        Bytes.toBase64(entry.data),
-      ])
-    else if (entry.path.startsWith('fs/'))
+    else if (entry.path.startsWith('site-packages/')) {
+      const rel = entry.path.slice('site-packages/'.length)
+      if (!isPrunedSitePackagePath(rel))
+        files.push([join(WorkspacePython.sitePackagesRoot, rel), Bytes.toBase64(entry.data)])
+    } else if (entry.path.startsWith('fs/'))
       files.push(['/' + entry.path.slice('fs/'.length), Bytes.toBase64(entry.data)])
   }
   return files
@@ -390,12 +447,11 @@ function mapped(
   const entries = Tar.unpack(archive)
   const extras: (readonly [path: string, base64: string])[] = []
   for (const entry of entries) {
-    if (entry.path.startsWith('site-packages/'))
-      extras.push([
-        join(WorkspacePython.sitePackagesRoot, entry.path.slice('site-packages/'.length)),
-        Bytes.toBase64(entry.data),
-      ])
-    else if (entry.path.startsWith('fs/'))
+    if (entry.path.startsWith('site-packages/')) {
+      const rel = entry.path.slice('site-packages/'.length)
+      if (!isPrunedSitePackagePath(rel))
+        extras.push([join(WorkspacePython.sitePackagesRoot, rel), Bytes.toBase64(entry.data)])
+    } else if (entry.path.startsWith('fs/'))
       extras.push(['/' + entry.path.slice('fs/'.length), Bytes.toBase64(entry.data)])
   }
   if (!input.mounts.length)
@@ -474,11 +530,26 @@ export async function readMeta(
   }
 }
 
-export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec {
+export function seed(input: { environment: Uint8Array | Eval.Blob; task: Eval.Task }): Exec {
   const envSpec = environment(input.task)
   const dirs = [...new Set([envSpec.workdir, ...(envSpec.dirs ?? [])])]
   const linkCommands = linkSetup(envSpec.links)
+  const envBlob = isBlobRef(input.environment) ? input.environment : undefined
+  const envBytes = input.environment instanceof Uint8Array ? input.environment : undefined
+  const mounts = envSpec.mounts ?? []
   return {
+    ...(envBlob && envBlob.bytes > 0
+      ? {
+          archives: [
+            {
+              digest: envBlob.digest,
+              from: 'environment/',
+              ...(mounts.length ? { mounts } : {}),
+              to: envSpec.workdir,
+            },
+          ],
+        }
+      : {}),
     cwd: '/',
     env: { ...envSpec.env, ...input.task.env },
     files: [
@@ -495,25 +566,42 @@ export function seed(input: { environment: Uint8Array; task: Eval.Task }): Exec 
       ],
       ...systemWrappers,
       ...WorkspacePython.agentFiles(),
-      ...mapped(input.environment, {
-        mounts: envSpec.mounts ?? [],
-        workdir: envSpec.workdir,
-      }),
+      ...(envBytes
+        ? mapped(envBytes, {
+            mounts,
+            workdir: envSpec.workdir,
+          })
+        : []),
     ],
-    modes: placedModes(input.environment, { from: 'environment/', to: envSpec.workdir }),
+    ...(envBytes
+      ? { modes: placedModes(envBytes, { from: 'environment/', to: envSpec.workdir }) }
+      : {}),
     offline: !input.task.network.allowInternet,
     script: ['mkdir -p ' + dirs.map(quote).join(' '), ...linkCommands].join(' && '),
     timeoutMs: input.task.agent.timeoutSec * 1000,
   }
 }
 
-export function solve(input: { solution: Uint8Array; task: Eval.Task }): Exec {
+export function solve(input: { solution: Uint8Array | Eval.Blob; task: Eval.Task }): Exec {
   const envSpec = environment(input.task)
+  const solBlob = isBlobRef(input.solution) ? input.solution : undefined
+  const solBytes = input.solution instanceof Uint8Array ? input.solution : undefined
   return {
+    ...(solBlob && solBlob.bytes > 0
+      ? {
+          archives: [
+            {
+              digest: solBlob.digest,
+              from: 'solution/',
+              to: solutionRoot,
+            },
+          ],
+        }
+      : {}),
     ...(envSpec.composeSidecars?.length ? { composeSidecars: envSpec.composeSidecars } : {}),
     cwd: envSpec.workdir,
     env: { ...envSpec.env, ...input.task.env, ...input.task.solution?.env },
-    files: placed(input.solution, { from: 'solution/', to: solutionRoot }),
+    files: solBytes ? placed(solBytes, { from: 'solution/', to: solutionRoot }) : [],
     offline: !input.task.network.allowInternet,
     script: 'bash ' + solutionRoot + '/solve.sh',
     timeoutMs: input.task.agent.timeoutSec * 1000,
@@ -521,11 +609,11 @@ export function solve(input: { solution: Uint8Array; task: Eval.Task }): Exec {
 }
 
 export function verifier(input: {
-  environment?: Uint8Array
+  environment?: Uint8Array | Eval.Blob
   judgeResponse?: string
   message: string
   task: Eval.Task
-  tests: Uint8Array
+  tests: Uint8Array | Eval.Blob
 }): Exec {
   const envSpec = environment(input.task)
   const verifierInternet = input.task.network.verifierInternet ?? input.task.network.allowInternet
@@ -541,7 +629,49 @@ export function verifier(input: {
     ...(separate ? linkSetup(envSpec.links) : []),
     ...linkSetup(envSpec.verifierLinks),
   ]
+  const envBlob =
+    input.environment !== undefined && isBlobRef(input.environment) ? input.environment : undefined
+  const envBytes = input.environment instanceof Uint8Array ? input.environment : undefined
+  const testsBlob = isBlobRef(input.tests) ? input.tests : undefined
+  const testsBytes = input.tests instanceof Uint8Array ? input.tests : undefined
+  const archives: ArchiveSource[] = []
+  if (separate && envBlob && envBlob.bytes > 0) {
+    const mounts = envSpec.mounts ?? []
+    archives.push({
+      digest: envBlob.digest,
+      from: 'environment/',
+      ...(mounts.length ? { mounts } : {}),
+      to: envSpec.workdir,
+    })
+  }
+  if (testsBlob && testsBlob.bytes > 0) {
+    archives.push({
+      digest: testsBlob.digest,
+      from: 'tests/',
+      to: testsRoot,
+    })
+  }
+  const trailingFiles: (readonly [path: string, base64: string])[] = [
+    ...WorkspacePython.files(),
+    ...(input.task.verifier.finalMessage
+      ? [
+          [
+            testsRoot + Task.verifierInputs.slice('tests'.length) + '/final_message.txt',
+            Bytes.toBase64(Bytes.fromText(input.message)),
+          ] as const,
+        ]
+      : []),
+    ...(input.judgeResponse === undefined
+      ? []
+      : [
+          [
+            testsRoot + Task.verifierInputs.slice('tests'.length) + '/' + Judge.responseFile,
+            Bytes.toBase64(Bytes.fromText(input.judgeResponse)),
+          ] as const,
+        ]),
+  ]
   return {
+    ...(archives.length ? { afterFiles: trailingFiles, archives } : {}),
     collect: logs,
     ...(envSpec.composeSidecars?.length ? { composeSidecars: envSpec.composeSidecars } : {}),
     cwd: envSpec.workdir,
@@ -554,33 +684,17 @@ export function verifier(input: {
     },
     files: [
       ...systemWrappers,
-      ...(separate && input.environment
-        ? mapped(input.environment, { mounts: envSpec.mounts ?? [], workdir: envSpec.workdir })
+      ...(separate && envBytes
+        ? mapped(envBytes, { mounts: envSpec.mounts ?? [], workdir: envSpec.workdir })
         : []),
-      ...placed(input.tests, { from: 'tests/', to: testsRoot }),
-      ...WorkspacePython.files(),
-      ...(input.task.verifier.finalMessage
-        ? [
-            [
-              testsRoot + Task.verifierInputs.slice('tests'.length) + '/final_message.txt',
-              Bytes.toBase64(Bytes.fromText(input.message)),
-            ] as const,
-          ]
-        : []),
-      ...(input.judgeResponse === undefined
-        ? []
-        : [
-            [
-              testsRoot + Task.verifierInputs.slice('tests'.length) + '/' + Judge.responseFile,
-              Bytes.toBase64(Bytes.fromText(input.judgeResponse)),
-            ] as const,
-          ]),
+      ...(testsBytes ? placed(testsBytes, { from: 'tests/', to: testsRoot }) : []),
+      ...(archives.length ? [] : trailingFiles),
     ],
     modes: {
-      ...(separate && input.environment
-        ? placedModes(input.environment, { from: 'environment/', to: envSpec.workdir })
+      ...(separate && envBytes
+        ? placedModes(envBytes, { from: 'environment/', to: envSpec.workdir })
         : {}),
-      ...placedModes(input.tests, { from: 'tests/', to: testsRoot }),
+      ...(testsBytes ? placedModes(testsBytes, { from: 'tests/', to: testsRoot }) : {}),
     },
     ...(separate
       ? {
@@ -768,10 +882,8 @@ export async function run(input: run.Input): Promise<Ran> {
     python,
     virtualNet,
   })
-  for (const [path, data] of exec.files) {
-    const bytes = Bytes.fromBase64(data)
+  const writeExecFile = async (path: string, bytes: Uint8Array, explicitMode?: number) => {
     await shell.writeFile(path, bytes)
-    const explicitMode = exec.modes?.[path]
     if (explicitMode !== undefined) {
       await targetFs.chmod?.(path, explicitMode)
     } else if (
@@ -780,6 +892,36 @@ export async function run(input: run.Input): Promise<Ran> {
     ) {
       await targetFs.chmod?.(path, 0o755)
     }
+  }
+  for (const [path, data] of exec.files) {
+    await writeExecFile(path, Bytes.fromBase64(data), exec.modes?.[path])
+  }
+  if (exec.archives?.length) {
+    if (!input.readBlob)
+      throw new Error(
+        'workspace exec requires readBlob to unpack archive ' + exec.archives[0]!.digest,
+      )
+    for (const source of exec.archives) {
+      const stream = await input.readBlob(source.digest)
+      await Tar.unpackStream(
+        stream,
+        async (entry) => {
+          const resolved = resolveArchiveTargets(entry.path, source)
+          const mode = resolved.preserveMode
+            ? (entry.mode ?? (entry.executable ? 0o755 : undefined))
+            : undefined
+          for (const target of resolved.paths) {
+            await writeExecFile(target, entry.data, mode)
+          }
+        },
+        {
+          filter: (entryPath) => resolveArchiveTargets(entryPath, source).paths.length > 0,
+        },
+      )
+    }
+  }
+  for (const [path, data] of exec.afterFiles ?? []) {
+    await writeExecFile(path, Bytes.fromBase64(data), exec.modes?.[path])
   }
   if (exec.isolate) await copyArtifacts(input.fs, targetFs, exec.isolate.artifacts)
   const ran = await shell.exec(exec.script, {
@@ -802,6 +944,7 @@ export declare namespace run {
     fs: FileSystem.FileSystem
     maxMemoryBytes?: number
     python?: Python.Options
+    readBlob?: (digest: string) => Promise<ReadableStream<Uint8Array>>
     virtualNet?: VirtualNet.VirtualNet
   }
 }

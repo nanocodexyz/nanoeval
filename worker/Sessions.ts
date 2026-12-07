@@ -16,6 +16,7 @@ import * as Telemetry from '../src/Telemetry.ts'
 import * as Workspace from '../src/Workspace.ts'
 import * as WorkspacePython from '../src/WorkspacePython.ts'
 import { account, type Env } from './Env.ts'
+import * as Blobs from './Blobs.ts'
 import * as Meter from './Meter.ts'
 import * as Relay from './Relay.ts'
 import * as Storage from './Storage.ts'
@@ -558,12 +559,35 @@ export class WorkspaceSession extends sessionOf(workspaces.AgentSession) {
     if (new URL(request.url).pathname !== Workspace.execPath) return super.fetch(request)
     const exec = (await request.json()) as Workspace.Exec
     const store = (this as unknown as { store: Contracts.SqlHost }).store
-    return Response.json(
-      await Workspace.run({
-        exec,
-        fs: SqlFileSystem.create(store, { scope: owner }),
-        python: python(this.env),
-      }),
-    )
+    try {
+      return Response.json(
+        await Workspace.run({
+          exec,
+          fs: SqlFileSystem.create(store, { scope: owner }),
+          python: python(this.env),
+          readBlob: async (digest) => {
+            const response = await Blobs.serve(
+              new Request('https://blobs.internal/' + digest),
+              this.env,
+              digest,
+            )
+            if (!response.ok || !response.body) {
+              throw new Error(
+                'the blob ' +
+                  digest +
+                  ' answered ' +
+                  response.status +
+                  ': ' +
+                  (await response.text()),
+              )
+            }
+            return response.body
+          },
+        }),
+      )
+    } catch (error) {
+      const status = Workspace.isTransientRuntimeError(error) ? 503 : 500
+      return Storage.json({ error: Storage.message(error) }, status)
+    }
   }
 }

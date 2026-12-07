@@ -19,6 +19,7 @@ import * as Eval from '../src/Eval.ts'
 import * as Bytes from '../src/internal/Bytes.ts'
 import * as Judge from '../src/Judge.ts'
 import * as Pool from '../src/Pool.ts'
+import * as Tar from '../src/Tar.ts'
 import * as Task from '../src/Task.ts'
 import * as Verdict from '../src/Verdict.ts'
 import * as Workspace from '../src/Workspace.ts'
@@ -1942,5 +1943,220 @@ test('Run DO recovers from failed/stale scheduleTick, self-heals lost alarms on 
   assert.equal(countsRes.status, 200)
   await Promise.all(waits)
   assert.ok(storedAlarm !== null, 'reading an unfinished run with no alarm must re-arm it')
+  db.close()
+})
+
+test('Workspace.verifier streams Eval.Blob archives via readBlob, prunes music21 corpus/scl bloat, and preserves afterFiles + artifact precedence', async () => {
+  const envTar = Tar.pack([
+    { data: Bytes.fromText('base-data\n'), path: 'environment/data/base.txt' },
+  ])
+  const testsTar = Tar.pack([
+    { data: Bytes.fromText('corpus-blob'), path: 'site-packages/music21/corpus/bach/bwv1.mxl' },
+    { data: Bytes.fromText('scale-blob'), path: 'site-packages/music21/scale/scala/test.scl' },
+    { data: Bytes.fromText('VERSION = 1\n'), path: 'site-packages/music21/corpus/__init__.py' },
+    { data: Bytes.fromText('override-me'), path: 'site-packages/rewardkit/__init__.py' },
+    {
+      data: Bytes.fromText(
+        [
+          '#!/bin/sh',
+          'set -e',
+          'test ! -e /usr/local/lib/python3.14/site-packages/music21/corpus/bach/bwv1.mxl',
+          'test ! -e /usr/local/lib/python3.14/site-packages/music21/scale/scala/test.scl',
+          'test -f /usr/local/lib/python3.14/site-packages/music21/corpus/__init__.py',
+          'grep -q rewardkit /usr/local/lib/python3.14/site-packages/rewardkit/__init__.py',
+          'test "$(cat /app/output.txt)" = "agent-artifact"',
+          'test "$(cat /app/base.txt)" = "base-data"',
+          'printf "1\n" > /logs/verifier/reward.txt',
+        ].join('\n') + '\n',
+      ),
+      executable: true,
+      path: 'tests/test.sh',
+    },
+  ])
+  const envDigest = await Bytes.sha256(envTar)
+  const testsDigest = await Bytes.sha256(testsTar)
+  const blobs = new Map<string, Uint8Array>([
+    [envDigest, envTar],
+    [testsDigest, testsTar],
+  ])
+  const task: Eval.Task = {
+    agent: { timeoutSec: 60 },
+    checksum: '0'.repeat(64),
+    description: 'streaming verify test',
+    env: {},
+    environment: {
+      files: { bytes: envTar.byteLength, digest: envDigest },
+      kind: 'workspace',
+      mounts: [{ from: 'data/base.txt', to: '/app/base.txt' }],
+      workdir: '/app',
+    },
+    id: 'streaming-verify-test',
+    instruction: { bytes: 0, digest: '0'.repeat(64) },
+    name: 'streaming-verify-test',
+    network: { allowInternet: false },
+    resources: { cpus: 1, memoryMb: 512, storageMb: 1024 },
+    verifier: {
+      env: {},
+      separate: {
+        artifacts: [{ exclude: [], source: '/app/output.txt' }],
+        collect: [],
+        resources: { cpus: 1, memoryMb: 512, storageMb: 1024 },
+      },
+      timeoutSec: 30,
+    },
+    tests: { bytes: testsTar.byteLength, digest: testsDigest },
+  }
+  const exec = Workspace.verifier({
+    environment: task.environment.kind === 'workspace' ? task.environment.files : undefined,
+    message: '',
+    task,
+    tests: task.tests,
+  })
+  assert.equal(exec.archives?.length, 2)
+  assert.ok(exec.afterFiles && exec.afterFiles.length > 0)
+
+  const fs = MemoryFileSystem.create({ maxFileBytes: 1024 ** 3 })
+  await fs.mkdir('/app')
+  await fs.write('/app/output.txt', Bytes.fromText('agent-artifact'))
+
+  const ran = await Workspace.run({
+    exec,
+    fs,
+    readBlob: async (digest) => {
+      const bytes = blobs.get(digest)
+      if (!bytes) throw new Error('missing blob ' + digest)
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 0; i < bytes.length; i += 64) {
+            controller.enqueue(bytes.subarray(i, Math.min(i + 64, bytes.length)))
+          }
+          controller.close()
+        },
+      })
+    },
+  })
+  assert.equal(ran.code, 0, ran.stdout + ran.stderr)
+  const reward = ran.collected.find(([name]) => name === 'reward.txt')
+  assert.ok(reward)
+  assert.equal(Bytes.toText(Bytes.fromBase64(reward[1])).trim(), '1')
+})
+
+test('Run.drive caps consecutive retryable failures in verify phase with exponential backoff instead of looping forever', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { worker } = await Runtime.loadWorker()
+  const db = new DatabaseSync(':memory:')
+  const delays: number[] = []
+  const waits: Promise<unknown>[] = []
+  const fakeCtx = {
+    storage: {
+      deleteAlarm: async () => {},
+      getAlarm: async () => null,
+      setAlarm: async () => {},
+      sql: {
+        exec: (query: string, ...bindings: unknown[]) => {
+          const stmt = db.prepare(query)
+          if (/^\s*(SELECT|PRAGMA|WITH)/i.test(query)) {
+            const rows = stmt.all(...(bindings as never[]))
+            return { toArray: () => rows }
+          }
+          stmt.run(...(bindings as never[]))
+          return { toArray: () => [] }
+        },
+      },
+      transactionSync: <T>(fn: () => T): T => fn(),
+    },
+    waitUntil: (p: Promise<unknown>) => {
+      waits.push(p)
+    },
+  }
+  const run = new worker.Run(
+    fakeCtx as never,
+    {
+      HOLD_MS: '5000',
+      TICK_MS: '5000',
+    } as never,
+  ) as unknown as {
+    advance: (row: unknown) => Promise<void>
+    drive: (row: unknown) => Promise<void>
+    finish: (row: unknown, result: unknown) => Promise<void>
+    scheduleTick: (delayMs?: number) => Promise<void>
+    sql: {
+      all: (q: string, ...b: unknown[]) => Record<string, unknown>[]
+      run: (q: string, ...b: unknown[]) => void
+    }
+  }
+  const now = Date.now()
+  run.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'run',
+    JSON.stringify({
+      cancelled: false,
+      createdAt: now - 10_000,
+      eval: { name: 'tb', version: 'v1' },
+      finishedAt: null,
+      id: 'run-retry-cap',
+      runnerToken: 'r-tok',
+    }),
+  )
+  run.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'config',
+    JSON.stringify({
+      limits: { leaseSec: 60 },
+      name: 'retry-cap',
+      sandbox: { backend: 'workspace', max: 0 },
+    }),
+  )
+  run.sql.run(
+    'INSERT INTO attempts (id, task, agent, n, phase, claim, claims, runner, lease_until, session, deadline_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'a00001',
+    'music-harmony',
+    'sol',
+    1,
+    'verify',
+    'claim-1',
+    1,
+    Workspace.runner,
+    now + 60_000,
+    's-1',
+    now + 600_000,
+  )
+  run.sql.run(
+    'INSERT INTO claims (attempt, n, token, runner, claimed_at, session) VALUES (?, ?, ?, ?, ?, ?)',
+    'a00001',
+    1,
+    'claim-1',
+    Workspace.runner,
+    now - 10_000,
+    's-1',
+  )
+  run.advance = async () => {
+    throw Object.assign(new Error('running in the workspace answered 503: overloaded'), {
+      retryable: true,
+      status: 503,
+    })
+  }
+  run.scheduleTick = async (delayMs = 0) => {
+    delays.push(delayMs)
+  }
+  let finishedFailure: { kind?: string; message?: string } | undefined
+  run.finish = async (_row, result) => {
+    finishedFailure = (result as { failure?: { kind?: string; message?: string } }).failure
+    run.sql.run('UPDATE attempts SET phase = ? WHERE id = ?', 'done', 'a00001')
+  }
+
+  const row = run.sql.all('SELECT * FROM attempts WHERE id = ?', 'a00001')[0]!
+  for (let i = 0; i < 12; i++) {
+    await run.drive(row)
+  }
+  await Promise.all(waits)
+  assert.equal(delays.length, 12, '11 backoff ticks plus final scheduleTick(0) when all rows done')
+  assert.equal(delays[0], 500)
+  assert.equal(delays[1], 1000)
+  assert.equal(delays[10], 15_000)
+  assert.equal(delays[11], 0)
+  assert.ok(finishedFailure, '12th consecutive retryable verify failure must settle the attempt')
+  assert.equal(finishedFailure?.kind, 'environment')
+  assert.match(finishedFailure?.message ?? '', /failed after 12 retries/)
   db.close()
 })

@@ -349,13 +349,23 @@ export async function exec(
 ): Promise<Workspace.Ran> {
   if (!workspaced.has(env)) throw new RequestError('only a workspace session runs commands itself')
   const stub = env.SESSIONS.get(env.SESSIONS.idFromName(JSON.stringify([account, input.name])))
+  const timeoutMs = Math.max(180_000, (input.exec.timeoutMs ?? 60_000) + 60_000)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   let response: Response
   try {
     response = await stub.fetch('https://workspace.internal' + Workspace.execPath, {
       body: JSON.stringify(input.exec),
       method: 'POST',
+      signal: controller.signal,
     })
   } catch (error) {
+    if (controller.signal.aborted) {
+      throw new RequestError('running in the workspace timed out after ' + timeoutMs + ' ms', {
+        retryable: true,
+        status: 504,
+      })
+    }
     if (Workspace.isTransientRuntimeError(error)) {
       const detail = error instanceof Error ? error.message : String(error)
       throw new RequestError('running in the workspace failed transiently: ' + detail, {
@@ -364,6 +374,8 @@ export async function exec(
       })
     }
     throw error
+  } finally {
+    clearTimeout(timer)
   }
   return json<Workspace.Ran>(response, 'running in the workspace')
 }
