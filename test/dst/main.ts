@@ -164,6 +164,10 @@ async function runBatch(input: WorkerInput): Promise<Aggregate> {
     )
     await runOne('harness-bisect', seed, () => Scenarios.runHarnessBisect(seed))
     await runOne('cross-provider-matrix', seed, () => Scenarios.runCrossProviderMatrix(seed))
+    await runOne('cross-backend-hand-race', seed, () => Scenarios.runCrossBackendHandRace(seed))
+    await runOne('oversized-archive-memory-ceiling', seed, () =>
+      Scenarios.runOversizedArchiveMemoryCeiling(seed),
+    )
     if (scaleSet.has(seed)) {
       await runOne('scale-200', seed, () => Scenarios.runScale200(seed))
     }

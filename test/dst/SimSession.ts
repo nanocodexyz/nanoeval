@@ -15,10 +15,12 @@ export type SessionFaults = {
   handsAsObjects?: boolean
   midStreamResetProbability?: number
   onSubmitWithoutHand?: (sessionName: string, hand: string) => void
+  recordToolCalls?: boolean
   slowHandAttachMs?: number
   turnDurationMs?: [min: number, max: number]
   useSqlFileSystem?: boolean
   workspaceExecErrorProbability?: number
+  workspaceVerifierErrorMode?: (sessionName: string, callIndex: number) => number | undefined
 }
 
 export type SessionStats = {
@@ -80,6 +82,7 @@ export function createSessionClass(options: {
 }): Runtime.SimDoClass {
   const { faults, stats, world } = options
   const { prng } = world
+  const verifierExecCounts = new Map<string, number>()
 
   return class SimSession {
     private readonly ctx: Runtime.SimDoState
@@ -140,6 +143,14 @@ export function createSessionClass(options: {
           return new Response('transient workspace error', { status: 503 })
         }
         const exec = (await request.json()) as Workspace.Exec
+        if (exec.collect !== undefined && faults.workspaceVerifierErrorMode) {
+          const nextCount = (verifierExecCounts.get(this.ctx.id.name) ?? 0) + 1
+          verifierExecCounts.set(this.ctx.id.name, nextCount)
+          const status = faults.workspaceVerifierErrorMode(this.ctx.id.name, nextCount)
+          if (status !== undefined) {
+            return Response.json({ error: 'transient verifier error #' + nextCount }, { status })
+          }
+        }
         const collected: [string, string][] = []
         if (faults.useSqlFileSystem) {
           const { Sql } = await import('nanocode-ts/cloudflare')
@@ -280,6 +291,23 @@ export function createSelfHandler(options: {
     if (turn.status === 'running' && clock.now() >= turn.completeAt) {
       turn.status = 'completed'
       const handMode = faults.disconnectedHandMode?.(sessionName) ?? 'none'
+      if (faults.recordToolCalls && handMode === 'none' && state.hands.length > 0) {
+        pushEvent(state, {
+          event: {
+            event: {
+              payload: {
+                call_id: 'call_ok_1',
+                result: 'Exit code: 0\nOutput:\nok',
+                status: 'ok',
+                tool: 'exec',
+              },
+              type: 'tool.result',
+            },
+            source: 'agent',
+          },
+          requestId,
+        })
+      }
       if (handMode === 'disconnected' || handMode === 'recovered') {
         pushEvent(state, {
           event: {
