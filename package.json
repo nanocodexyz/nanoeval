@@ -26,7 +26,7 @@
     "accounts": "1.0.20261122210330",
     "hyparquet": "1.32.0",
     "mppx": "0.21.1",
-    "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-6f0db6e/nanocode-ts-6f0db6e.tgz",
+    "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-3627f6a/nanocode-ts-3627f6a.tgz",
     "ox": "0.14.67",
     "smol-toml": "1.9.1",
     "undici": "7.30.1",
