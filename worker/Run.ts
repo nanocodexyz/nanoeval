@@ -356,6 +356,12 @@ export class Run extends DurableObject<Env> {
         return await this.create(request, url.searchParams)
       const meta = this.meta()
       if (!meta) return json({ error: 'run not found' }, 404)
+      if (
+        meta.finishedAt === null &&
+        !this.ticking &&
+        (this.alarmAt === undefined || this.alarmAt <= Date.now())
+      )
+        this.ctx.waitUntil(this.ensureAlarm().catch(() => {}))
       if (parts[0] === 'model') return await this.model(request, parts.slice(1), url.search)
       if (request.method === 'POST' && parts[0] === 'metered')
         return json(this.settled((await request.json()) as Settled))
@@ -2089,11 +2095,26 @@ export class Run extends DurableObject<Env> {
   }
 
   private async scheduleTick(delayMs = 0): Promise<void> {
-    const at = Date.now() + Math.max(0, delayMs)
+    const now = Date.now()
+    const at = now + Math.max(0, delayMs)
     if (delayMs === 0) this.soon = true
-    if (this.alarmAt !== undefined && this.alarmAt <= at) return
-    this.alarmAt = at
+    if (this.alarmAt !== undefined && this.alarmAt > now && this.alarmAt <= at) return
     await this.ctx.storage.setAlarm(at)
+    this.alarmAt = at
+  }
+
+  private async ensureAlarm(): Promise<void> {
+    const meta = this.meta()
+    if (!meta || meta.finishedAt !== null || this.ticking) return
+    const now = Date.now()
+    if (this.alarmAt !== undefined && this.alarmAt > now) return
+    const stored = await this.ctx.storage.getAlarm().catch(() => null)
+    const staleMs = Math.max(10_000, Number(this.env.TICK_MS) * 5)
+    if (stored === null || stored < now - staleMs) {
+      await this.scheduleTick(0)
+    } else if (stored > now) {
+      this.alarmAt = stored
+    }
   }
 
   private tick(): Promise<void> {
@@ -2111,14 +2132,16 @@ export class Run extends DurableObject<Env> {
     try {
       const provider = this.config().sandbox.max > 0 ? this.provider() : undefined
       const now = Date.now()
-      if (this.driving.size > 0) {
-        const leaseMs = this.config().limits.leaseSec * 1000
-        for (const row of this.rows())
-          if (Ledger.active(row) && this.driving.has(row.id))
-            Ledger.update(this.sql, row.id, { lease_until: now + leaseMs })
-      }
+      const leaseMs = this.config().limits.leaseSec * 1000
+      for (const row of this.rows())
+        if (
+          Ledger.active(row) &&
+          (this.driving.has(row.id) || this.isWorkspace(row) || row.runner === Workspace.runner)
+        )
+          Ledger.update(this.sql, row.id, { lease_until: now + leaseMs })
       for (const row of Ledger.expired(this.sql, now)) {
-        if (this.driving.has(row.id)) continue
+        if (this.driving.has(row.id) || this.isWorkspace(row) || row.runner === Workspace.runner)
+          continue
         if (this.lapses(row, now)) continue
         Ledger.explain(this.sql, {
           claim: row.claim!,
@@ -2175,11 +2198,11 @@ export class Run extends DurableObject<Env> {
       } satisfies Runs.Ended)
       return
     }
+    this.alarmAt = undefined
     if (this.soon) {
       this.soon = false
       await this.scheduleTick(0)
     } else {
-      this.alarmAt = undefined
       await this.scheduleTick(Number(this.env.TICK_MS))
     }
   }
@@ -2213,7 +2236,10 @@ export class Run extends DurableObject<Env> {
     const now = Date.now()
     const leaseMs = config.limits.leaseSec * 1000
     for (const row of this.rows())
-      if (Ledger.active(row) && this.driving.has(row.id))
+      if (
+        Ledger.active(row) &&
+        (this.driving.has(row.id) || this.isWorkspace(row) || row.runner === Workspace.runner)
+      )
         Ledger.update(this.sql, row.id, { lease_until: now + leaseMs })
     if (!meta.cancelled && !(await this.overBudget()) && !this.held()) {
       const pace = this.feeding(now)
@@ -2262,6 +2288,7 @@ export class Run extends DurableObject<Env> {
           break
         }
         launched++
+        Ledger.update(this.sql, row.id, { lease_until: now + leaseMs })
         const flight = this.drive(row)
         this.driving.set(row.id, flight)
         this.ctx.waitUntil(flight)

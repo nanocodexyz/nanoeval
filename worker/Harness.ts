@@ -48,6 +48,8 @@ function stubOf(env: Env, name: string): DurableObjectStub {
   return env.SESSIONS.get(env.SESSIONS.idFromName(JSON.stringify([account, name])))
 }
 
+const defaultCallTimeoutMs = 60_000
+
 async function call(
   env: Env,
   name: string,
@@ -60,14 +62,26 @@ async function call(
   // so AgentRuntime runs in horizontally-scaled Worker isolates while the Session DO
   // remains thin and SQLite-only (zero WASM, zero model fetches in DOs).
   const prefix = workspaced.has(env) ? '/workspaces' : ''
+  const controller = init.signal ? undefined : new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  if (controller) {
+    timer = setTimeout(() => controller.abort(), defaultCallTimeoutMs)
+  }
   try {
     return await env.SELF.fetch(
       new Request('https://nanoeval.internal' + prefix + session(name) + suffix, {
         ...init,
         headers,
+        ...(controller ? { signal: controller.signal } : {}),
       }),
     )
   } catch (error) {
+    if (controller?.signal.aborted) {
+      throw new RequestError('session request timed out', {
+        retryable: true,
+        status: 504,
+      })
+    }
     if (Workspace.isTransientRuntimeError(error)) {
       const detail = error instanceof Error ? error.message : String(error)
       throw new RequestError('session request failed transiently: ' + detail, {
@@ -76,6 +90,8 @@ async function call(
       })
     }
     throw error
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
@@ -239,25 +255,43 @@ export async function events(
 }
 
 export async function watch(env: Env, name: string, input: watch.Input): Promise<watch.Seen> {
-  const response = await call(
-    env,
-    name,
-    '/events?after=' + input.after + '&limit=' + env.EVENT_PAGE_SIZE + '&live=1',
-    { headers: { accept: 'text/event-stream' } },
-  )
-  if (!response.ok || !response.body)
-    throw new RequestError(
-      'watching events answered ' + response.status + ': ' + (await response.text()).slice(0, 500),
-    )
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
   let cursor = input.after
-  let rest = ''
+  const controller = new AbortController()
   let stop = () => {}
   const expired = new Promise<undefined>((resolve) => {
-    const timer = setTimeout(() => resolve(undefined), input.waitMs)
+    const timer = setTimeout(() => {
+      controller.abort()
+      resolve(undefined)
+    }, input.waitMs)
     stop = () => clearTimeout(timer)
   })
+  void input.released?.then(() => {
+    controller.abort()
+  })
+  let response: Response
+  try {
+    response = await call(
+      env,
+      name,
+      '/events?after=' + input.after + '&limit=' + env.EVENT_PAGE_SIZE + '&live=1',
+      { headers: { accept: 'text/event-stream' }, signal: controller.signal },
+    )
+  } catch (error) {
+    stop()
+    if (controller.signal.aborted) return { cursor }
+    throw error
+  }
+  if (!response.ok || !response.body) {
+    stop()
+    controller.abort()
+    throw new RequestError(
+      'watching events answered ' + response.status + ': ' + (await response.text()).slice(0, 500),
+      { retryable: isRetryableStatus(response.status), status: response.status },
+    )
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let rest = ''
   try {
     for (;;) {
       let chunk: ReadableStreamReadResult<Uint8Array> | undefined
@@ -289,7 +323,8 @@ export async function watch(env: Env, name: string, input: watch.Input): Promise
     }
   } finally {
     stop()
-    await reader.cancel().catch(() => {})
+    controller.abort()
+    void reader.cancel().catch(() => {})
   }
 }
 

@@ -23,6 +23,7 @@ import * as Task from '../src/Task.ts'
 import * as Verdict from '../src/Verdict.ts'
 import * as Workspace from '../src/Workspace.ts'
 import * as WorkspacePython from '../src/WorkspacePython.ts'
+import * as Runtime from './dst/Runtime.ts'
 
 const root = Path.resolve(import.meta.dirname, '..')
 const temporary = () => Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nanoeval-workspace-'))
@@ -1695,4 +1696,251 @@ test('Workspace.defaultMaxMemoryBytes caps Worker PythonSci isolates at 80 MiB a
   })
   assert.equal(ran.code, 0, ran.stderr)
   assert.equal(ran.stdout.trim(), '4950')
+})
+
+test('Harness.watch aborts a stalled live stream on waitMs and does not hang on reader.cancel()', async () => {
+  const { harness } = await Runtime.loadWorker()
+  let aborted = false
+  const stalledEnv = {
+    ACCESS_TOKEN: 'tok',
+    EVENT_PAGE_SIZE: '64',
+    SELF: {
+      fetch(request: Request) {
+        return new Promise<Response>((_resolve, reject) => {
+          request.signal.addEventListener('abort', () => {
+            aborted = true
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        })
+      },
+    },
+  } as unknown as Parameters<typeof harness.watch>[0]
+
+  const started = Date.now()
+  const seenStalled = await harness.watch(stalledEnv, 'sess-stalled', {
+    after: 42,
+    requestId: 'attempt',
+    types: ['result'],
+    waitMs: 30,
+  })
+  assert.equal(seenStalled.cursor, 42)
+  assert.equal(aborted, true)
+  assert.ok(Date.now() - started < 1000)
+
+  const hungCancelEnv = {
+    ACCESS_TOKEN: 'tok',
+    EVENT_PAGE_SIZE: '64',
+    SELF: {
+      async fetch() {
+        const body = new ReadableStream<Uint8Array>({
+          pull() {
+            return new Promise(() => {})
+          },
+          cancel() {
+            return new Promise(() => {})
+          },
+        })
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' }, status: 200 })
+      },
+    },
+  } as unknown as Parameters<typeof harness.watch>[0]
+
+  const cancelStart = Date.now()
+  const seenCancel = await harness.watch(hungCancelEnv, 'sess-hung-cancel', {
+    after: 7,
+    requestId: 'attempt',
+    types: ['result'],
+    waitMs: 30,
+  })
+  assert.equal(seenCancel.cursor, 7)
+  assert.ok(Date.now() - cancelStart < 1000)
+})
+
+test('Run DO recovers from failed/stale scheduleTick, self-heals lost alarms on read, and never expires workspace runner 0 leases', async () => {
+  const { worker } = await Runtime.loadWorker()
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  let storedAlarm: number | null = null
+  let failNextSetAlarm = false
+  const waits: Promise<unknown>[] = []
+
+  const sql = {
+    exec(query: string, ...bindings: unknown[]) {
+      const stmt = db.prepare(query)
+      const trimmed = query.trim().toUpperCase()
+      if (
+        trimmed.startsWith('SELECT') ||
+        trimmed.startsWith('PRAGMA') ||
+        trimmed.startsWith('WITH')
+      ) {
+        const rows = stmt.all(...(bindings as never[])) as Record<string, unknown>[]
+        return {
+          [Symbol.iterator]: () => rows[Symbol.iterator](),
+          one: () => rows[0],
+          toArray: () => rows,
+        }
+      }
+      stmt.run(...(bindings as never[]))
+      return {
+        [Symbol.iterator]: () => [][Symbol.iterator](),
+        one: () => undefined,
+        toArray: () => [],
+      }
+    },
+  }
+  const ctx = {
+    storage: {
+      async deleteAlarm() {
+        storedAlarm = null
+      },
+      async getAlarm() {
+        return storedAlarm
+      },
+      async setAlarm(at: Date | number) {
+        if (failNextSetAlarm) {
+          failNextSetAlarm = false
+          throw new Error('transient DO storage timeout')
+        }
+        storedAlarm = at instanceof Date ? at.getTime() : at
+      },
+      sql,
+      transactionSync<T>(work: () => T): T {
+        db.exec('BEGIN')
+        try {
+          const out = work()
+          db.exec('COMMIT')
+          return out
+        } catch (error) {
+          db.exec('ROLLBACK')
+          throw error
+        }
+      },
+    },
+    waitUntil(promise: Promise<unknown>) {
+      waits.push(Promise.resolve(promise))
+    },
+  }
+  const env = {
+    ACCESS_TOKEN: 'tok',
+    EVENT_PAGE_SIZE: '64',
+    HOLD_MS: '500',
+    TICK_MS: '2000',
+  }
+
+  const run = new worker.Run(ctx as never, env as never) as unknown as {
+    alarmAt: number | undefined
+    config: () => { limits: { leaseSec: number }; sandbox: { backend: string; max: number } }
+    dispatch: () => Promise<void>
+    driving: Map<string, Promise<void>>
+    fetch: (request: Request) => Promise<Response>
+    hasWorkspaces: () => boolean
+    lose: (row: unknown, reason: string) => Promise<void>
+    meta: () => Record<string, unknown>
+    scheduleTick: (delayMs?: number) => Promise<void>
+    sql: {
+      all: (q: string, ...p: unknown[]) => Record<string, unknown>[]
+      run: (q: string, ...p: unknown[]) => void
+    }
+    step: () => Promise<void>
+    watch: () => Promise<void>
+    enforce: () => Promise<void>
+  }
+
+  // 1. scheduleTick must not poison alarmAt when setAlarm fails, and must re-arm past alarmAt
+  failNextSetAlarm = true
+  await assert.rejects(() => run.scheduleTick(0), /transient DO storage timeout/)
+  assert.equal(run.alarmAt, undefined)
+  assert.equal(storedAlarm, null)
+
+  await run.scheduleTick(0)
+  assert.ok(storedAlarm !== null)
+  run.alarmAt = Date.now() - 5000
+  storedAlarm = null
+  await run.scheduleTick(250)
+  assert.ok(storedAlarm !== null && storedAlarm >= Date.now())
+
+  // 2. Active workspace (runner=0) row with expired lease_until and empty driving map
+  //    (simulating DO restart / eviction) must NEVER be lost as expired in step().
+  const now = Date.now()
+  run.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'run',
+    JSON.stringify({
+      cancelled: false,
+      createdAt: now - 120_000,
+      eval: { name: 'tb', version: 'v1' },
+      finishedAt: null,
+      id: 'run-ws-test',
+      runnerToken: 'r-tok',
+    }),
+  )
+  run.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'config',
+    JSON.stringify({
+      limits: { leaseSec: 60 },
+      name: 'ws-test',
+      sandbox: { backend: 'workspace', max: 0 },
+    }),
+  )
+  run.sql.run(
+    'INSERT INTO tasks (name, body) VALUES (?, ?)',
+    't1',
+    JSON.stringify({
+      agent: { timeoutSec: 600 },
+      environment: { kind: 'workspace' },
+      verifier: { timeoutSec: 300 },
+    }),
+  )
+  run.sql.run(
+    'INSERT INTO attempts (id, task, agent, n, phase, claim, claims, runner, lease_until, session, deadline_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'a00001',
+    't1',
+    'nc-codex-astra',
+    1,
+    'run',
+    'claim-tok-1',
+    1,
+    Workspace.runner,
+    now - 10_000,
+    's-1',
+    now + 600_000,
+  )
+  run.sql.run(
+    'INSERT INTO claims (attempt, token, runner, n, session, claimed_at) VALUES (?, ?, ?, ?, ?, ?)',
+    'a00001',
+    'claim-tok-1',
+    Workspace.runner,
+    1,
+    's-1',
+    now - 120_000,
+  )
+
+  let lostCount = 0
+  let dispatched = 0
+  run.lose = async () => {
+    lostCount++
+  }
+  run.dispatch = async () => {
+    dispatched++
+  }
+  run.watch = async () => {}
+  run.enforce = async () => {}
+
+  assert.equal(run.driving.size, 0)
+  await run.step()
+  assert.equal(lostCount, 0, 'workspace runner 0 attempt must not be expired across DO restart')
+  assert.equal(dispatched, 1)
+  const updated = run.sql.all('SELECT lease_until, phase FROM attempts WHERE id = ?', 'a00001')[0]!
+  assert.equal(updated['phase'], 'run')
+  assert.ok(Number(updated['lease_until']) > now, 'step() must refresh workspace row lease_until')
+
+  // 3. GET /counts self-heals a missing alarm on an unfinished run
+  storedAlarm = null
+  run.alarmAt = undefined
+  const countsRes = await run.fetch(new Request('https://run.internal/counts'))
+  assert.equal(countsRes.status, 200)
+  await Promise.all(waits)
+  assert.ok(storedAlarm !== null, 'reading an unfinished run with no alarm must re-arm it')
+  db.close()
 })
