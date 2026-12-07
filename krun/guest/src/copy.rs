@@ -64,6 +64,9 @@ fn tree(from: &Path, to: &Path) -> io::Result<()> {
     let metadata = step(&from.display().to_string(), fs::symlink_metadata(from))?;
     let kind = metadata.file_type();
     if kind.is_symlink() {
+        if fs::symlink_metadata(to).is_ok() {
+            let _ = fs::remove_file(to);
+        }
         symlink(fs::read_link(from)?, to)
     } else if kind.is_dir() {
         fs::create_dir_all(to)?;
@@ -73,6 +76,11 @@ fn tree(from: &Path, to: &Path) -> io::Result<()> {
         }
         fs::set_permissions(to, metadata.permissions())
     } else if kind.is_file() {
+        if let Ok(dest) = fs::symlink_metadata(to) {
+            if dest.file_type().is_symlink() || dest.permissions().readonly() {
+                let _ = fs::remove_file(to);
+            }
+        }
         fs::copy(from, to).map(|_| ())
     } else {
         Ok(())
@@ -104,6 +112,45 @@ mod tests {
             Path::new("keep.txt")
         );
         assert!(!dst.join("supervisor.sock").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tree_overwrites_existing_symlink_and_readonly_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "nanoeval-copy-overwrite-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        symlink("old_target", dst.join("link.txt")).unwrap();
+        fs::write(dst.join("ro.txt"), b"old").unwrap();
+        fs::set_permissions(dst.join("ro.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::write(root.join("outside.txt"), b"keep_outside").unwrap();
+        symlink(root.join("outside.txt"), dst.join("file.txt")).unwrap();
+
+        symlink("new_target", src.join("link.txt")).unwrap();
+        fs::write(src.join("ro.txt"), b"new_ro").unwrap();
+        fs::write(src.join("file.txt"), b"new_file").unwrap();
+
+        tree(&src, &dst).unwrap();
+
+        assert_eq!(
+            fs::read_link(dst.join("link.txt")).unwrap(),
+            Path::new("new_target")
+        );
+        assert_eq!(fs::read(dst.join("ro.txt")).unwrap(), b"new_ro");
+        assert_eq!(fs::read(dst.join("file.txt")).unwrap(), b"new_file");
+        assert_eq!(
+            fs::read(root.join("outside.txt")).unwrap(),
+            b"keep_outside"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

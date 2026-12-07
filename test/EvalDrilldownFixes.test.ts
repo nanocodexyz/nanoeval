@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import * as Atif from '../src/Atif.ts'
 import * as CodexFallback from '../src/CodexFallback.ts'
+import * as Config from '../src/Config.ts'
 import * as Proxy from '../src/Proxy.ts'
 import * as Retry from '../src/Retry.ts'
 import * as Route from '../src/Route.ts'
@@ -278,4 +279,76 @@ test('Harness.events adaptively halves page size on Worker exceeded memory limit
     () => harness.events(alwaysOomEnv, 'sess-always-oom', 'req-1'),
     /Worker exceeded memory limit/i,
   )
+})
+
+test('Config.verifyBudgetSec and Config.rowSec include separate.collect hook timeouts', () => {
+  const verifier = {
+    env: {},
+    separate: {
+      artifacts: [{ exclude: [], source: '/tmp/results.json' }],
+      collect: [
+        { command: 'pg_dump', timeoutSec: 180 },
+        { command: 'redis-cli save', timeoutSec: 60 },
+        { command: 'git diff', timeoutSec: 300 },
+        { command: 'hook4', timeoutSec: 60 },
+        { command: 'hook5', timeoutSec: 60 },
+      ],
+      resources: { cpus: 2, memoryMb: 4096, storageMb: 10240 },
+    },
+    timeoutSec: 600,
+  }
+  assert.equal(Config.verifyBudgetSec(verifier), 1260)
+  assert.equal(Config.verifyBudgetSec({ timeoutSec: 600 }), 600)
+  assert.equal(
+    Config.rowSec(
+      { setupSec: 300 },
+      { agent: { timeoutSec: 1800 }, setupTimeoutSec: 300, verifier },
+    ),
+    300 + 1800 + 1260,
+  )
+})
+
+test('slot.sh preserves symlinks in carry(), avoids chmod 777 on artifact parents, forks compose, and reads reward.json', async () => {
+  const fs = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const cp = await import('node:child_process')
+  const { promisify } = await import('node:util')
+  const execFile = promisify(cp.execFile)
+
+  const slotSh = await fs.readFile(new URL('../sandbox/slot.sh', import.meta.url), 'utf8')
+  assert.ok(
+    !slotSh.includes('mkdir -p "$1" && chmod 777 "$1"'),
+    'separate() must not chmod 777 artifact parent directories like /tmp or /app',
+  )
+  assert.ok(
+    slotSh.includes('if [ -d "$dir/compose" ]; then cp -R "$dir/compose" "$to/compose"; fi'),
+    'cmd__fork must preserve compose directory for branched compose runs',
+  )
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'nanoeval-slot-dd5-'))
+  try {
+    const srcLink = path.join(tmp, 'dangling-link')
+    const dstLink = path.join(tmp, 'copied', 'dangling-link')
+    await fs.symlink('/nonexistent/guest/target', srcLink)
+    const verifierDir = path.join(tmp, 'slot1', 'verifier')
+    await fs.mkdir(verifierDir, { recursive: true })
+    await fs.writeFile(
+      path.join(verifierDir, 'reward.json'),
+      JSON.stringify({ passed: 29, reward: 0.75, total: 29 }),
+    )
+
+    const fnExtract = [
+      slotSh.match(/carry\(\) \{[\s\S]*?\n\}/)?.[0] ?? '',
+      slotSh.match(/reward\(\) \{[\s\S]*?\n\}/)?.[0] ?? '',
+      'carry ' + JSON.stringify(srcLink) + ' ' + JSON.stringify(dstLink),
+      'reward ' + JSON.stringify(path.join(tmp, 'slot1')),
+    ].join('\n')
+
+    const { stdout } = await execFile('bash', ['-euo', 'pipefail', '-c', fnExtract])
+    assert.equal(stdout.trim(), '0.75')
+    assert.equal(await fs.readlink(dstLink), '/nonexistent/guest/target')
+  } finally {
+    await fs.rm(tmp, { force: true, recursive: true })
+  }
 })

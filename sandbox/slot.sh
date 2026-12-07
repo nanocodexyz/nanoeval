@@ -621,6 +621,7 @@ cmd__fork() {
     if [ -f "$dir/$name" ]; then cp "$dir/$name" "$to/$name"; fi
   done
   if [ -d "$dir/separate" ]; then cp -R "$dir/separate" "$to/separate"; fi
+  if [ -d "$dir/compose" ]; then cp -R "$dir/compose" "$to/compose"; fi
   case $(cat "$dir/backend") in
     krun | ns)
       mapfile -t options < <(guest_options "$dir")
@@ -1275,7 +1276,10 @@ carry() {
   local from=$1 to=$2 exclude options=()
   shift 2
   for exclude; do options+=("--exclude=$exclude"); done
-  if [ -d "$from" ]; then
+  if [ -L "$from" ]; then
+    mkdir -p "$(dirname "$to")"
+    cp -P "$from" "$to"
+  elif [ -d "$from" ]; then
     mkdir -p "$to"
     tar -C "$from" "${options[@]}" -cf - . | tar -C "$to" -xf -
   elif [ -e "$from" ]; then
@@ -1410,8 +1414,8 @@ separate() {
           prepare_artifact_dir "$dir" "$source" "${options[@]}" -- "${fields[@]:2}"
           vm "$dir" copy-in --socket vm.sock "artifact.$index" "$source"
           vm "$dir" exec "${options[@]}" --user 0 -- chmod -R a+rX "$source"
-        elif [ -e "$dir/io/artifact.$index" ]; then
-          vm "$dir" exec "${options[@]}" --user 0 -- sh -c 'mkdir -p "$1" && chmod 777 "$1"' sh "$(dirname "$source")"
+        elif [ -e "$dir/io/artifact.$index" ] || [ -L "$dir/io/artifact.$index" ]; then
+          vm "$dir" exec "${options[@]}" --user 0 -- mkdir -p "$(dirname "$source")"
           vm "$dir" copy-in --socket vm.sock "artifact.$index" "$source"
           vm "$dir" exec "${options[@]}" --user 0 -- chmod a+r "$source"
         fi
@@ -1624,9 +1628,16 @@ cmd_destroy() {
 }
 
 reward() {
-  local file=$1/verifier/reward.txt value
+  local file=$1/verifier/reward.txt json=$1/verifier/reward.json value
   if [ -f "$file" ]; then
     value=$(tr -d ' \n\r' <"$file")
+    if [[ $value =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+      printf '%s' "$value"
+      return
+    fi
+  fi
+  if [ -f "$json" ]; then
+    value=$(tr '\n\r' '  ' <"$json" | sed -n 's/.*"reward"[[:space:]]*:[[:space:]]*\(-\{0,1\}[0-9][0-9]*\(\.[0-9][0-9]*\)\{0,1\}\).*/\1/p')
     if [[ $value =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
       printf '%s' "$value"
       return

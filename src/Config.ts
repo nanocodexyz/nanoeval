@@ -539,6 +539,16 @@ export function leaseFor(input: {
   )
 }
 
+export function verifyBudgetSec(
+  verifier: Pick<Eval.Task['verifier'], 'separate' | 'timeoutSec'>,
+): number {
+  const collectSec = (verifier.separate?.collect ?? []).reduce(
+    (sum, hook) => sum + hook.timeoutSec,
+    0,
+  )
+  return verifier.timeoutSec + collectSec
+}
+
 export function rowSec(
   limits: Pick<Config['limits'], 'setupSec'>,
   task: Pick<Eval.Task, 'agent' | 'setupTimeoutSec' | 'verifier'>,
@@ -546,7 +556,7 @@ export function rowSec(
   return (
     Math.max(task.setupTimeoutSec ?? 0, limits.setupSec) +
     task.agent.timeoutSec +
-    task.verifier.timeoutSec * (task.verifier.judge ? 3 : 1)
+    verifyBudgetSec(task.verifier) * (task.verifier.judge ? 3 : 1)
   )
 }
 

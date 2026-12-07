@@ -1410,7 +1410,8 @@ async function attend(
         Slot.exit(await phase(Path.join(home, 'slots', slot, 'verify.status'))),
       ),
     )
-    const timeoutMs = (item.row.task.verifier.timeoutSec + config.limits.setupSec) * 1000
+    const timeoutMs =
+      (Config.verifyBudgetSec(item.row.task.verifier) + config.limits.setupSec) * 1000
     if (codes.includes(undefined) && elapsed <= timeoutMs) return false
     const grades: {
       [index: string]: { code: number | null; reward: number | null }
@@ -1820,7 +1821,7 @@ async function attend(
         const code = Slot.exit(await phase(Path.join(target, 'verify.status')))
         item.diskMb = Math.min(item.diskMb ?? Infinity, await freeDiskMb([home, cache]))
         if (code === undefined) {
-          if (elapsed > (task.verifier.timeoutSec + config.limits.setupSec) * 1000)
+          if (elapsed > (Config.verifyBudgetSec(task.verifier) + config.limits.setupSec) * 1000)
             return fail(item, 'verifier_timeout', 'the verifier did not report within its deadline')
           return pending(item)
         }
