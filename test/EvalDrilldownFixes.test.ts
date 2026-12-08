@@ -281,6 +281,109 @@ test('Harness.events adaptively halves page size on Worker exceeded memory limit
   )
 })
 
+test('Harness.events sends max_bytes and halves it alongside limit down to 256 KiB on memory limit retries', async () => {
+  const { harness } = await Runtime.loadWorker()
+  const requests: Array<{ limit: number; maxBytes: number }> = []
+  const sampleEvents = [
+    {
+      created_at: 1,
+      event: { event: { type: 'run.started' }, source: 'agent' },
+      request_id: 'req-1',
+      seq: 1,
+    },
+    {
+      created_at: 2,
+      event: { event: { type: 'turn.ended' }, source: 'agent' },
+      request_id: 'req-1',
+      seq: 2,
+    },
+  ]
+  const env = {
+    ACCESS_TOKEN: 'tok',
+    EVENT_PAGE_SIZE: '128',
+    SELF: {
+      async fetch(request: Request) {
+        const url = new URL(request.url)
+        if (url.pathname.includes('/turns/')) {
+          return Response.json({ request_id: 'req-1', status: 'completed' })
+        }
+        if (url.pathname.endsWith('/events')) {
+          const after = Number(url.searchParams.get('after') ?? '0')
+          const limit = Number(url.searchParams.get('limit') ?? '0')
+          const maxBytes = Number(url.searchParams.get('max_bytes') ?? '0')
+          requests.push({ limit, maxBytes })
+          if (maxBytes > 256 * 1024 || limit > 8) throw new Error('Worker exceeded memory limit.')
+          const slice = sampleEvents.filter((event) => event.seq > after).slice(0, limit)
+          const next = slice.length ? slice.at(-1)!.seq : after
+          return Response.json({
+            events: slice,
+            has_more: next < sampleEvents.at(-1)!.seq,
+            next_cursor: next,
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    },
+    SESSIONS: {
+      get: () => ({
+        async fetch() {
+          return Response.json([])
+        },
+      }),
+      idFromName: (name: string) => name,
+    },
+  } as unknown as Parameters<typeof harness.events>[0]
+
+  const events = await harness.events(env, 'sess-bytes', 'req-1')
+  assert.equal(events.length, 2)
+  assert.deepEqual(requests, [
+    { limit: 128, maxBytes: 2 * 1024 * 1024 },
+    { limit: 64, maxBytes: 1024 * 1024 },
+    { limit: 32, maxBytes: 512 * 1024 },
+    { limit: 16, maxBytes: 256 * 1024 },
+    { limit: 8, maxBytes: 256 * 1024 },
+  ])
+
+  const singleLimitRequests: Array<{ limit: number; maxBytes: number }> = []
+  const singleLimitEnv = {
+    ...env,
+    EVENT_PAGE_SIZE: '1',
+    SELF: {
+      async fetch(request: Request) {
+        const url = new URL(request.url)
+        if (url.pathname.includes('/turns/')) {
+          return Response.json({ request_id: 'req-1', status: 'completed' })
+        }
+        if (url.pathname.endsWith('/events')) {
+          const after = Number(url.searchParams.get('after') ?? '0')
+          const limit = Number(url.searchParams.get('limit') ?? '0')
+          const maxBytes = Number(url.searchParams.get('max_bytes') ?? '0')
+          singleLimitRequests.push({ limit, maxBytes })
+          if (maxBytes > 256 * 1024) throw new Error('Worker exceeded memory limit.')
+          const slice = sampleEvents.filter((event) => event.seq > after).slice(0, limit)
+          const next = slice.length ? slice.at(-1)!.seq : after
+          return Response.json({
+            events: slice,
+            has_more: next < sampleEvents.at(-1)!.seq,
+            next_cursor: next,
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    },
+  } as unknown as Parameters<typeof harness.events>[0]
+
+  const singleEvents = await harness.events(singleLimitEnv, 'sess-bytes-single', 'req-1')
+  assert.equal(singleEvents.length, 2)
+  assert.deepEqual(singleLimitRequests, [
+    { limit: 1, maxBytes: 2 * 1024 * 1024 },
+    { limit: 1, maxBytes: 1024 * 1024 },
+    { limit: 1, maxBytes: 512 * 1024 },
+    { limit: 1, maxBytes: 256 * 1024 },
+    { limit: 1, maxBytes: 256 * 1024 },
+  ])
+})
+
 test('reconcileTurnRead reconciles stale running status against persisted Session DO turn_report', async () => {
   const { worker } = await Runtime.loadWorker()
   const reconcileTurnRead = (

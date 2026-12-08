@@ -1089,10 +1089,7 @@ export class Run extends DurableObject<Env> {
       provider: input.provider,
       reported: input.reported,
     })
-    const row = Ledger.get(this.sql, input.attempt)
-    return !input.path.startsWith(judgePath) && row && this.installed(row)
-      ? Price.of(model, this.config().prices)
-      : this.config().prices?.[model]
+    return Price.of(model, this.config().prices)
   }
 
   private nextAt(model: string): number | undefined {

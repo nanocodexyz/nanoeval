@@ -5,6 +5,7 @@ import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { test } from 'node:test'
 import * as Command from '../cli/Scorecard.ts'
+import * as Price from '../src/Price.ts'
 import * as Result from '../src/Result.ts'
 import * as Scorecard from '../src/Scorecard.ts'
 
@@ -321,6 +322,50 @@ test('a cost is what the run recorded, the list price of recorded tokens, nothin
   const listed = Scorecard.cost({ ...base, usage: tokens }, prices)!
   assert.equal(listed.basis, 'list')
   assert.ok(Math.abs(listed.usd - 2.4) < 1e-12)
+
+  const astra = {
+    ...base,
+    agent: { id: 'astra', model: 'gpt-6.2-astra', provider: 'codex' as const },
+    usage: tokens,
+  }
+  const fallback = Scorecard.cost(astra)!
+  assert.equal(fallback.basis, 'list')
+  assert.ok(Math.abs(fallback.usd - Price.usd(Price.listed['gpt-6.2-astra']!, tokens)) < 1e-12)
+  const overridden = Scorecard.cost(astra, {
+    'gpt-6.2-astra': { cachedUsd: 0.1, inputUsd: 1, outputUsd: 5 },
+  })!
+  assert.equal(overridden.basis, 'list')
+  assert.ok(Math.abs(overridden.usd - (0.6 * 1 + 0.4 * 0.1 + 0.1 * 5)) < 1e-12)
+
+  const sol = {
+    ...base,
+    agent: { id: 'sol', model: 'gpt-6.2-sol', provider: 'codex' as const },
+    id: 'sol-1',
+    session: 'sol-1',
+    usage: tokens,
+  }
+  const card = Scorecard.build(
+    [
+      {
+        agents: [astra.agent, sol.agent],
+        attempts: 1,
+        eval: { name: 'toy', version: 'digest-1' },
+        id: 'r1',
+        name: 'listed fallback',
+        nanocode: undefined,
+        results: [astra, sol],
+        state: 'finished',
+      },
+    ],
+    { command: 'nanoeval scorecard', draws: 10, reference: 'sol', seed: 1 },
+  )
+  assert.equal(arm(card, 'astra').listed, 1)
+  assert.equal(arm(card, 'sol').listed, 1)
+  assert.match(
+    Scorecard.costs(card),
+    /List price of gpt-6.2-astra, USD a million tokens: input 8, cached input 0.4, output 40./,
+  )
+  assert.match(Scorecard.html(card), /List price of gpt-6.2-sol/)
 })
 
 test('the rows of an excluded task are in no count', () => {
