@@ -67,6 +67,7 @@ const transientRuntimePattern =
   /Worker exceeded memory limit|Workers runtime canceled this request|Subrequest depth limit exceeded|Too many subrequests|Network connection lost|exceeded CPU|internal error|temporarily unavailable|reset because its code was updated|Durable Object storage operation exceeded timeout|which caused object to be reset|Durable Object (?:is )?(?:overloaded|reset)|StaleLeaseError|turn requires reopen/i
 
 const capacityBackpressurePattern = /worker isolate at memory capacity|at memory capacity;\s*retry/i
+const memoryLimitPattern = /Worker exceeded memory limit/i
 
 export function isTransientRuntimeError(error: unknown): boolean {
   if (typeof error === 'object' && error !== null) {
@@ -94,12 +95,19 @@ export function isCapacityBackpressureError(error: unknown): boolean {
   return capacityBackpressurePattern.test(text)
 }
 
+export function isMemoryLimitError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error)
+  return memoryLimitPattern.test(text)
+}
+
 export function nextDriveRetry(input: {
   capacityBudgetMs: number
   deadlineAt: number | null
   error: unknown
   jitterMs?: number
+  maxMemoryLimitRetries?: number
   maxNonRunRetries: number
+  maxRunRetries?: number
   now: number
   phase: string
   prev: DriveRetryState | undefined
@@ -110,10 +118,15 @@ export function nextDriveRetry(input: {
   const pastRunDeadline =
     input.phase === 'run' && input.deadlineAt !== null && input.now > input.deadlineAt
   const capacity = isCapacityBackpressureError(input.error)
+  const memoryLimit = !capacity && isMemoryLimitError(input.error)
   const pastCapacityBudget = capacity && input.now - since > input.capacityBudgetMs
+  const maxMemoryLimitRetries = input.maxMemoryLimitRetries ?? 6
+  const maxRunRetries = input.maxRunRetries ?? 20
   const exhausted =
     pastRunDeadline ||
     pastCapacityBudget ||
+    (memoryLimit && count >= maxMemoryLimitRetries) ||
+    (!capacity && input.phase === 'run' && input.deadlineAt === null && count >= maxRunRetries) ||
     (!capacity && input.phase !== 'run' && count >= input.maxNonRunRetries)
   if (exhausted) return { count, exhausted: true }
   const baseDelayMs = capacity

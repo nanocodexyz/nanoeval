@@ -2211,6 +2211,80 @@ test('Workspace.nextDriveRetry queues HTTP 503 isolate capacity backpressure pas
   assert.equal(expired.count, 16)
 })
 
+test('Workspace.nextDriveRetry caps deterministic Worker exceeded memory limit and unbounded run-phase retries', () => {
+  const oomErr = Object.assign(
+    new Error('session request failed transiently: Worker exceeded memory limit.'),
+    {
+      retryable: true,
+      status: 503,
+    },
+  )
+  assert.equal(Workspace.isMemoryLimitError(oomErr), true)
+  let prev: Workspace.DriveRetryState | undefined
+  let now = 2_000_000
+  for (let i = 0; i < 5; i++) {
+    const decision = Workspace.nextDriveRetry({
+      capacityBudgetMs: 0,
+      deadlineAt: null,
+      error: oomErr,
+      jitterMs: 0,
+      maxNonRunRetries: 12,
+      now,
+      phase: 'run',
+      prev,
+    })
+    assert.equal(decision.exhausted, false)
+    prev = decision.next
+    now = decision.next.nextAt
+  }
+  const oomStop = Workspace.nextDriveRetry({
+    capacityBudgetMs: 0,
+    deadlineAt: null,
+    error: oomErr,
+    jitterMs: 0,
+    maxNonRunRetries: 12,
+    now,
+    phase: 'run',
+    prev,
+  })
+  assert.equal(oomStop.exhausted, true)
+  assert.equal(oomStop.count, 6)
+
+  const transientErr = Object.assign(new Error('Network connection lost'), {
+    retryable: true,
+    status: 503,
+  })
+  let prev2: Workspace.DriveRetryState | undefined
+  let now2 = 3_000_000
+  for (let i = 0; i < 19; i++) {
+    const decision = Workspace.nextDriveRetry({
+      capacityBudgetMs: 0,
+      deadlineAt: null,
+      error: transientErr,
+      jitterMs: 0,
+      maxNonRunRetries: 12,
+      now: now2,
+      phase: 'run',
+      prev: prev2,
+    })
+    assert.equal(decision.exhausted, false)
+    prev2 = decision.next
+    now2 = decision.next.nextAt
+  }
+  const runStop = Workspace.nextDriveRetry({
+    capacityBudgetMs: 0,
+    deadlineAt: null,
+    error: transientErr,
+    jitterMs: 0,
+    maxNonRunRetries: 12,
+    now: now2,
+    phase: 'run',
+    prev: prev2,
+  })
+  assert.equal(runStop.exhausted, true)
+  assert.equal(runStop.count, 20)
+})
+
 test('Run.dispatch respects per-attempt nextAt backoff and suppresses scheduleTick(0) when workspace slots are full', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   const { worker } = await Runtime.loadWorker()
