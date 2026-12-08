@@ -20,6 +20,12 @@ export type Tokens = {
 }
 
 export const listed: List = {
+  'claude-opus-5-5': {
+    cachedUsd: 0.2,
+    inputUsd: 4,
+    outputUsd: 20,
+    writeUsd: { fiveMinutes: 5, oneHour: 8 },
+  },
   'gpt-6-luna': { cachedUsd: 0.01, inputUsd: 0.1, outputUsd: 0.5 },
 }
 

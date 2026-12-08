@@ -98,6 +98,9 @@ test('a price with write amounts prices cache writes by their lifetime', () => {
     Math.abs(unnamed - (0.1 * 4 + 0.6 * 0.2 + 0.3 * 5)) < 1e-12,
     'a write without a lifetime is a 5 minute write',
   )
+  assert.deepEqual(Price.of('claude-opus-5-5', undefined), price)
+  const override = { cachedUsd: 1, inputUsd: 2, outputUsd: 3 }
+  assert.deepEqual(Price.of('claude-opus-5-5', { 'claude-opus-5-5': override }), override)
 })
 
 test('a run keeps the list prices it is given, and refuses one that is no amount', () => {
