@@ -908,7 +908,26 @@ function scripted(
         ? 'wrong'
         : 'nanoeval'
       : undefined
-  const answered = reply !== undefined || text.includes('"tool_result"')
+  const blocks = (Array.isArray(body.messages) ? body.messages : []).flatMap(
+    (message: { content?: unknown; role?: string }): Record<string, any>[] =>
+      typeof message.content === 'string'
+        ? [{ role: message.role, text: message.content, type: 'text' }]
+        : ((message.content ?? []) as Record<string, any>[]).map((block) => ({
+            ...block,
+            role: message.role,
+          })),
+  )
+  const toolOutputs = blocks
+    .filter((block) => block['type'] === 'tool_result')
+    .map((block) =>
+      typeof block['content'] === 'string'
+        ? block['content']
+        : ((block['content'] ?? []) as { text?: string }[]).map((part) => part.text ?? '').join(''),
+    )
+  const answered =
+    reply !== undefined ||
+    toolOutputs.some((output) => !output.includes('outcome unknown')) ||
+    toolOutputs.length >= 3
   const solution = solutions.find(([marker]) => text.includes(marker))
   if (!solution && reply === undefined)
     throw new Error('the scripted model has no solution for this prompt')
@@ -932,29 +951,12 @@ function scripted(
       exec: body.tools?.find((tool) => tool.name === 'exec')?.description,
       received: JSON.stringify(Array.isArray(body.messages) ? body.messages.at(-1) : null),
     })
-  const blocks = (Array.isArray(body.messages) ? body.messages : []).flatMap(
-    (message: { content?: unknown; role?: string }): Record<string, any>[] =>
-      typeof message.content === 'string'
-        ? [{ role: message.role, text: message.content, type: 'text' }]
-        : ((message.content ?? []) as Record<string, any>[]).map((block) => ({
-            ...block,
-            role: message.role,
-          })),
-  )
   const kin = subagent
     ? family({
         calls: blocks
           .filter((block) => block['type'] === 'tool_use')
           .map((block) => JSON.stringify(block['input'])),
-        outputs: blocks
-          .filter((block) => block['type'] === 'tool_result')
-          .map((block) =>
-            typeof block['content'] === 'string'
-              ? block['content']
-              : ((block['content'] ?? []) as { text?: string }[])
-                  .map((part) => part.text ?? '')
-                  .join(''),
-          ),
+        outputs: toolOutputs,
         prompts: blocks
           .filter((block) => block['type'] === 'text' && block['role'] === 'user')
           .map((block) => String(block['text'])),
