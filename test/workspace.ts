@@ -453,7 +453,12 @@ async function main(): Promise<void> {
         const results = await api.results(created.id)
         if (results.state === 'finished') {
           const status = await api.status(created.id)
-          return { finishedMs: Date.now() - started, results: results.attempts, status }
+          return {
+            finishedMs: Date.now() - started,
+            id: created.id,
+            results: results.attempts,
+            status,
+          }
         }
         if (Date.now() - started > 300_000) assert.fail('the run ' + created.id + ' did not finish')
         await new Promise((resolve) => setTimeout(resolve, 250))
@@ -492,11 +497,27 @@ async function main(): Promise<void> {
       assert.equal(attempt.sandbox?.backend, 'workspace')
       assert.ok(attempt.usage && attempt.usage.toolCalls >= 0)
     }
-    const claimedAt = sessions.results.map((attempt) => attempt.timing.environmentSetup!.startedAt)
-    const burstMs = Math.max(...claimedAt) - Math.min(...claimedAt)
+    const claimedAt = await Promise.all(
+      sessions.results.map(
+        async (attempt) =>
+          ((await api.attempt(sessions.id, attempt.id)) as { claims: { claimedAt: number }[] })
+            .claims[0]!.claimedAt,
+      ),
+    )
+    const ticks = [
+      ...claimedAt
+        .reduce(
+          (counts, at) => counts.set(at, (counts.get(at) ?? 0) + 1),
+          new Map<number, number>(),
+        )
+        .entries(),
+    ]
+      .sort((a, b) => a[0] - b[0])
+      .map((entry) => entry[1])
     assert.ok(
-      burstMs < 2 * tickMs,
-      'every row was claimed in one tick, not ' + burstMs + ' ms apart',
+      ticks.slice(0, -1).every((count) => count === ticks[0]) && ticks.at(-1)! <= ticks[0]!,
+      'every tick claimed as many rows as the first until the rows ran out, not ' +
+        JSON.stringify(ticks),
     )
     const tools = [...new Set(seen.flatMap((one) => one.tools))].sort()
     console.log(
@@ -504,9 +525,9 @@ async function main(): Promise<void> {
         sessions.results.length +
         ' rows with no runner in ' +
         sessions.finishedMs +
-        ' ms, claimed within ' +
-        burstMs +
-        ' ms, model tools ' +
+        ' ms, claimed in ticks of ' +
+        ticks.join(' ') +
+        ' rows, model tools ' +
         tools.join(' '),
     )
 
