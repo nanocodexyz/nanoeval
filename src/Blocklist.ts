@@ -1,3 +1,5 @@
+import * as JsonBody from './JsonBody.ts'
+
 export class InvalidError extends Error {
   override name = 'Blocklist.InvalidError'
 }
@@ -189,6 +191,62 @@ export function anthropic(body: Record<string, unknown>, list: List): Filtered {
     tools.push({ ...definition, blocked_domains: blocked })
   }
   return { body: { ...body, tools } }
+}
+
+const claudeToolFields = new Set(['tools'])
+const codexToolFields = new Set(['tool_choice', 'tools'])
+const bodyEncoder = new TextEncoder()
+
+export type BodyFiltered = { body: ArrayBuffer } | { refusal: string }
+
+/**
+ * Enforce a web blocklist against a raw JSON request body without decoding or
+ * parsing large unrelated fields (such as `messages` or `input` carrying images).
+ */
+export async function filterBody(
+  body: ArrayBuffer,
+  provider: 'claude' | 'codex',
+  loadList: () => Promise<List | undefined>,
+): Promise<BodyFiltered> {
+  const bytes = new Uint8Array(body)
+  const scan = JsonBody.scanTopLevel(
+    bytes,
+    provider === 'claude' ? claudeToolFields : codexToolFields,
+  )
+  if (!scan) return { body }
+  const toolsSpan = scan.fields.get('tools')
+  const choiceSpan = provider === 'codex' ? scan.fields.get('tool_choice') : undefined
+  if (!toolsSpan && !choiceSpan) return { body }
+  if (scan.duplicates.size) {
+    let parsed: Record<string, unknown> | undefined
+    try {
+      const value = JSON.parse(new TextDecoder().decode(body)) as unknown
+      if (typeof value === 'object' && value !== null && !Array.isArray(value))
+        parsed = value as Record<string, unknown>
+    } catch {}
+    if (!parsed) return { body }
+    if (!(provider === 'claude' ? searches(parsed) : codexSearches(parsed))) return { body }
+    const list = await loadList()
+    if (!list) return { body }
+    const filtered = provider === 'claude' ? anthropic(parsed, list) : codex(parsed, list)
+    if ('refusal' in filtered) return filtered
+    return { body: bodyEncoder.encode(JSON.stringify(filtered.body)).buffer as ArrayBuffer }
+  }
+  const subset: Record<string, unknown> = {}
+  try {
+    if (toolsSpan) subset['tools'] = JsonBody.parseSpan(bytes, toolsSpan)
+    if (choiceSpan) subset['tool_choice'] = JsonBody.parseSpan(bytes, choiceSpan)
+  } catch {
+    return { body }
+  }
+  if (!(provider === 'claude' ? searches(subset) : codexSearches(subset))) return { body }
+  const list = await loadList()
+  if (!list) return { body }
+  const filtered = provider === 'claude' ? anthropic(subset, list) : codex(subset, list)
+  if ('refusal' in filtered) return filtered
+  if (!toolsSpan || filtered.body['tools'] === subset['tools']) return { body }
+  const nextTools = bodyEncoder.encode(JSON.stringify(filtered.body['tools']))
+  return { body: JsonBody.replaceSpan(bytes, toolsSpan, nextTools) }
 }
 
 export function hook(list: List): string {

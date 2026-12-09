@@ -318,6 +318,14 @@ async function setup(input: {
     throw new RefusedError(
       'this machine has neither /dev/kvm for the krun backend nor root for the ns backend',
     )
+  const earlyPreflight = await Host.preflight({
+    backend,
+    network: input.network,
+    paths: [home, input.cache],
+  })
+  const preSetupErrors = earlyPreflight.filter((item) => !item.includes('IPv4 forwarding'))
+  if (preSetupErrors.length)
+    throw new RefusedError('runner host preflight failed: ' + preSetupErrors.join('; '))
   await shell(slots.setup({ backend, network: input.network, runtime: Slot.runtime }))
   for (const started = Date.now(); ; ) {
     const moved = changed(home, 'setup.status', input.pollMs)
@@ -333,6 +341,13 @@ async function setup(input: {
       )
     await moved
   }
+  const postPreflight = await Host.preflight({
+    backend,
+    network: input.network,
+    paths: [home, input.cache],
+  })
+  if (postPreflight.length)
+    throw new RefusedError('runner host preflight failed: ' + postPreflight.join('; '))
   const probed = JSON.parse(await shell(slots.probe())) as Sandbox.Capabilities
   const limited = await Memory.limit(Memory.host)
   return {
@@ -1293,24 +1308,31 @@ async function attend(
 
   const endCli = async (item: Work, input: { cli: Installed.Agent; code: number }) => {
     const stream = await Fs.readFile(slots.agentOutput(item.row.slot)).catch(() => Buffer.alloc(0))
-    const whole = stream.length <= Protocol.artifactBytes
+    const summary = Installed.summarize(input.cli.kind, stream.toString('utf8'))
+    const compacted =
+      stream.length <= Protocol.artifactBytes
+        ? stream
+        : Buffer.from(Installed.compactEvents(input.cli.kind, stream))
+    const whole = compacted.length <= Protocol.artifactBytes
     const kept = whole
-      ? stream
-      : stream.subarray(0, stream.lastIndexOf(10, Protocol.artifactBytes - 1) + 1)
+      ? compacted
+      : compacted.subarray(0, compacted.lastIndexOf(10, Protocol.artifactBytes - 1) + 1)
     await upload(item, Installed.events, kept)
+    await upload(item, Installed.summary, JSON.stringify(summary) + '\n')
     if (!whole)
       await upload(
         item,
         'agent/events-omitted.txt',
         'the event stream of the agent is ' +
           stream.length +
-          ' bytes, and its first ' +
+          ' bytes (' +
+          compacted.length +
+          ' bytes after compaction), and its first ' +
           kept.length +
           ' are kept\n',
       )
     const errors = await slotLog(item, 'agent', Protocol.artifactBytes)
     await upload(item, 'agent/stderr.txt', errors + '\nthe agent exited with ' + input.code + '\n')
-    const summary = Installed.summarize(input.cli.kind, stream.toString('utf8'))
     const early = await ended(item, input.code)
     if (early)
       return finish(item, {

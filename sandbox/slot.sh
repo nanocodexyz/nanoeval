@@ -728,8 +728,22 @@ boot() {
   fi
 }
 
+runner_tag() {
+  local base
+  base=$(readlink -f "$home" 2>/dev/null) || base=$home
+  printf '%s' "$base" | sha256sum | cut -c1-4
+}
+
+net_link() {
+  printf 'nev%s_%s\n' "$1" "$2"
+}
+
+net_peer_link() {
+  printf 'nv%s_%ss%s\n' "$1" "$2" "$3"
+}
+
 halt() {
-  local dir=$1 link
+  local dir=$1 link peer tag
   compose_down "$dir"
   stop_process "$dir" vm.pid
   stop_process "$dir" use.pid
@@ -738,9 +752,19 @@ halt() {
     compose_firewall_del "$link"
     ip link delete "$link" 2>/dev/null || true
   fi
-  if [ -s "$dir/net.index" ]; then ip link delete "nv$(cat "$dir/net.index")s0" 2>/dev/null || true; fi
+  if [ -s "$dir/net.peer" ]; then
+    peer=$(cat "$dir/net.peer")
+    ip link delete "$peer" 2>/dev/null || true
+  elif [ -s "$dir/net.index" ]; then
+    tag=$(cat "$dir/net.tag" 2>/dev/null || true)
+    if [ -n "$tag" ]; then
+      ip link delete "$(net_peer_link "$tag" "$(cat "$dir/net.index")" 0)" 2>/dev/null || true
+    else
+      ip link delete "nv$(cat "$dir/net.index")s0" 2>/dev/null || true
+    fi
+  fi
   if [ -s "$dir/cgroup" ]; then empty "$(cat "$dir/cgroup")"; fi
-  rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/net.gw" "$dir/net.index" "$dir/net.mode" "$dir/ns.pid" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
+  rm -f "$dir/address" "$dir/cgroup" "$dir/ctl/vm.sock" "$dir/link" "$dir/net.gw" "$dir/net.index" "$dir/net.mode" "$dir/net.peer" "$dir/net.tag" "$dir/ns.pid" "$dir/use.pid" "$dir/vm.pid" "$dir/vm.sock"
 }
 
 compose_down() {
@@ -827,13 +851,15 @@ compose_boot() {
       sleep 0.01
     done
     side=machine
-    local br_idx ip gw peer_link
+    local br_idx br_link br_tag ip gw peer_link
     br_idx=$(cat "$dir/net.index")
+    br_link=$(cat "$dir/link")
+    br_tag=$(cat "$dir/net.tag" 2>/dev/null || runner_tag)
     gw=$(cat "$dir/net.gw")
     ip=$(cat "$dir/compose/$name.ip")
-    peer_link="nv${br_idx}s$(cat "$dir/compose/$name.offset")"
+    peer_link=$(net_peer_link "$br_tag" "$br_idx" "$(cat "$dir/compose/$name.offset")")
     ip link add "$peer_link" type veth peer name eth0 netns "$child"
-    ip link set "$peer_link" master "nev$br_idx"
+    ip link set "$peer_link" master "$br_link"
     ip link set "$peer_link" up
     printf '%s\n' "$peer_link" >"$at/link"
     printf '%s %s\n' "$ip/28" "$gw" >"$at/address.tmp"
@@ -1005,35 +1031,54 @@ namespace() {
     sleep 0.01
   done
   side=machine
-  for ((index = 0; index < links; index++)); do
+  local tag start step link gw main_ip peer_link chosen=''
+  tag=$(runner_tag)
+  start=$((16#$tag % links))
+  for ((step = 0; step < links; step++)); do
+    index=$(((start + step) % links))
+    link=$(net_link "$tag" "$index")
+    [ ! -e "/sys/class/net/$link" ] || continue
     [ ! -e "/sys/class/net/nev$index" ] || continue
-    if [ -d "$dir/compose" ] && ip link add "nev$index" type bridge 2>"$dir/link.log"; then
+    compgen -G "/sys/class/net/nev*_$index" >/dev/null && continue
+    third=$((index * 16 / 256))
+    fourth=$((index * 16 % 256))
+    gw="$subnet.$third.$((fourth + 1))"
+    if ip -4 addr show to "$gw/28" 2>/dev/null | grep -q .; then continue; fi
+    if [ -d "$dir/compose" ] && ip link add "$link" type bridge 2>"$dir/link.log"; then
       printf 'bridge\n' >"$dir/net.mode"
+      chosen=$index
       break
     fi
-    if ip link add "nev$index" type veth peer name eth0 netns "$child" 2>"$dir/link.log"; then
+    if ip link add "$link" type veth peer name eth0 netns "$child" 2>"$dir/link.log"; then
       rm -f "$dir/net.mode"
+      chosen=$index
       break
     fi
-    [ -e "/sys/class/net/nev$index" ] || die "the slot got no network link: $(cat "$dir/link.log")"
+    [ -e "/sys/class/net/$link" ] || die "the slot got no network link: $(cat "$dir/link.log")"
   done
-  [ "$index" -lt "$links" ] || die "every one of the $links network links of ns slots is taken"
+  [ -n "$chosen" ] || die "every one of the $links network links of ns slots is taken"
+  index=$chosen
+  link=$(net_link "$tag" "$index")
   printf '%s\n' "$child" >"$dir/ns.pid"
   third=$((index * 16 / 256))
   fourth=$((index * 16 % 256))
-  local gw="$subnet.$third.$((fourth + 1))" main_ip="$subnet.$third.$((fourth + 2))"
-  ip address add "$gw/28" dev "nev$index"
-  printf 'nev%s\n' "$index" >"$dir/link"
+  gw="$subnet.$third.$((fourth + 1))"
+  main_ip="$subnet.$third.$((fourth + 2))"
+  ip address add "$gw/28" dev "$link"
+  printf '%s\n' "$link" >"$dir/link"
   printf '%s\n' "$index" >"$dir/net.index"
+  printf '%s\n' "$tag" >"$dir/net.tag"
   printf '%s\n' "$gw" >"$dir/net.gw"
   if [ "$(cat "$dir/net.mode" 2>/dev/null)" = bridge ]; then
     local net_service='' off=3 svc svc_ip
-    compose_firewall_del "nev$index"
-    compose_firewall_add "nev$index"
+    compose_firewall_del "$link"
+    compose_firewall_add "$link"
     net_service=$(cat "$dir/compose/main.network_service" 2>/dev/null || true)
-    ip link add "nv${index}s0" type veth peer name eth0 netns "$child"
-    ip link set "nv${index}s0" master "nev$index"
-    ip link set "nv${index}s0" up
+    peer_link=$(net_peer_link "$tag" "$index" 0)
+    ip link add "$peer_link" type veth peer name eth0 netns "$child"
+    ip link set "$peer_link" master "$link"
+    ip link set "$peer_link" up
+    printf '%s\n' "$peer_link" >"$dir/net.peer"
     {
       printf '127.0.0.1\tlocalhost\n'
       printf '%s\tmain\n' "$main_ip"
@@ -1055,7 +1100,7 @@ namespace() {
     mv "$dir/compose/hosts.tmp" "$dir/compose/hosts"
     cp "$dir/compose/hosts" "$dir/ctl/hosts"
   fi
-  if ! grep -qx "$(cat "$dir/phase" 2>/dev/null)" "$dir/offline" 2>/dev/null; then ip link set "nev$index" up; fi
+  if ! grep -qx "$(cat "$dir/phase" 2>/dev/null)" "$dir/offline" 2>/dev/null; then ip link set "$link" up; fi
   printf '%s %s\n' "$main_ip/28" "$gw" >"$dir/address.tmp"
   mv "$dir/address.tmp" "$dir/address"
 }
@@ -1632,6 +1677,10 @@ cmd_destroy() {
         compose_firewall_del "$link" || true
         ip link delete "$link" 2>/dev/null || true
       fi
+    fi
+    if [ -s "$dir/net.peer" ]; then
+      link=$(cat "$dir/net.peer" 2>/dev/null) || link=''
+      if [ -n "$link" ]; then ip link delete "$link" 2>/dev/null || true; fi
     fi
     cgroup=$(cat "$dir/cgroup" 2>/dev/null) || cgroup=''
     if [ -n "$cgroup" ]; then empty "$cgroup" || true; fi

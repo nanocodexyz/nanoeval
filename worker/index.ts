@@ -3,7 +3,7 @@ import * as Plans from '../src/Plans.ts'
 import type * as Route from '../src/Route.ts'
 import type * as Runs from '../src/Runs.ts'
 import * as Blobs from './Blobs.ts'
-import { account, locations, type Env } from './Env.ts'
+import { locations, type Env } from './Env.ts'
 import * as Evals from './Evals.ts'
 import * as Model from './Model.ts'
 import * as PoolObject from './Pool.ts'
@@ -20,72 +20,18 @@ export { AgentSession, EvalsObject as Evals, PlanVault, Pool, Run, WorkspaceSess
 
 const json = Storage.json
 
-type SessionReadStub = DurableObjectStub & {
-  readOpen?: (request: { request_id?: string; scope: string }) => Promise<{ turn_report?: string }>
-}
-
-const terminalTurnStatuses = new Set(['cancelled', 'completed', 'failed'])
-
-export async function reconcileTurnRead(
-  request: Request,
-  target: { env: Env; pending: Promise<Response> },
-): Promise<Response> {
-  const response = await target.pending
-  if (request.method !== 'GET' || response.status !== 200 || !target.env.SESSIONS) return response
-  const match = new URL(request.url).pathname.match(/^\/sessions\/([^/]+)\/turns\/([^/]+)$/)
-  if (!match) return response
-  let report: { status?: unknown } | undefined
-  try {
-    report = (await response.clone().json()) as { status?: unknown }
-  } catch {
-    return response
-  }
-  if (report?.status !== 'running' && report?.status !== 'queued') return response
-  let name: string
-  let requestId: string
-  try {
-    name = decodeURIComponent(match[1]!)
-    requestId = decodeURIComponent(match[2]!)
-  } catch {
-    return response
-  }
-  const stub = target.env.SESSIONS.get(
-    target.env.SESSIONS.idFromName(JSON.stringify([account, name])),
-  ) as SessionReadStub
-  if (typeof stub.readOpen !== 'function') return response
-  const meta = await stub.readOpen({ request_id: requestId, scope: 'owner' }).catch(() => undefined)
-  if (typeof meta?.turn_report !== 'string') return response
-  try {
-    const persisted = JSON.parse(meta.turn_report) as { status?: unknown }
-    if (
-      persisted &&
-      typeof persisted.status === 'string' &&
-      terminalTurnStatuses.has(persisted.status)
-    ) {
-      await response.body?.cancel().catch(() => {})
-      return json(persisted)
-    }
-  } catch {}
-  return response
-}
-
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url)
     if (url.pathname === '/health') return json({ ok: true })
-    if (url.pathname.startsWith('/sessions/'))
-      return reconcileTurnRead(request, { env, pending: nanocode.fetch(request, env, ctx) })
+    if (url.pathname.startsWith('/sessions/')) return nanocode.fetch(request, env, ctx)
     if (url.pathname.startsWith('/workspaces/sessions/')) {
       if (!env.WORKSPACES) return json({ error: 'WORKSPACES namespace not bound' }, 500)
       const target = new URL(request.url)
       target.pathname = url.pathname.slice('/workspaces'.length)
       const workspaceEnv: Env = { ...env, SESSIONS: env.WORKSPACES }
       delete workspaceEnv.SESSION_POOL
-      const forwarded = new Request(target, request)
-      return reconcileTurnRead(forwarded, {
-        env: workspaceEnv,
-        pending: workspaces.fetch(forwarded, workspaceEnv, ctx),
-      })
+      return workspaces.fetch(new Request(target, request), workspaceEnv, ctx)
     }
 
     const [, v1, resource, ...path] = url.pathname.split('/')
