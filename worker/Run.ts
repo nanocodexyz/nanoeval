@@ -5053,10 +5053,7 @@ export class Run extends DurableObject<Env> {
       const nowBeforeTurn = Date.now()
       let report: Awaited<ReturnType<typeof Harness.turn>>
       try {
-        report = await this.kept(
-          current,
-          Harness.turn(this.sessions(current), session, requestId),
-        )
+        report = await this.kept(current, Harness.turn(this.sessions(current), session, requestId))
       } catch (error) {
         if (error instanceof Harness.RequestError && nowBeforeTurn > current.deadline_at!) {
           await this.halt(session, this.sessions(current))
