@@ -6086,7 +6086,9 @@ export class Run extends DurableObject<Env> {
     const kind = this.installed(row)
     if (kind && end.collect !== false && ['judge', 'run', 'verify'].includes(row.phase)) {
       const stream = this.textArtifact(row.id, Installed.events) ?? ''
-      const summary = Installed.summarize(kind, stream)
+      const summary =
+        Installed.parseSummary(this.textArtifact(row.id, Installed.summary)) ??
+        Installed.summarize(kind, stream)
       const metered = this.metered(row)
       const first = this.sql.all(
         'SELECT MIN(at) AS at FROM model_requests WHERE attempt = ? AND claim = ?',
