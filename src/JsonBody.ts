@@ -66,7 +66,12 @@ function skipValue(bytes: Uint8Array, pos: number): number {
   return pos > start ? pos : -1
 }
 
-function decodeKey(bytes: Uint8Array, start: number, end: number, maxKeyLen: number): string | undefined {
+function decodeKey(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  maxKeyLen: number,
+): string | undefined {
   const innerStart = start + 1
   const innerEnd = end - 1
   let hasEscape = false

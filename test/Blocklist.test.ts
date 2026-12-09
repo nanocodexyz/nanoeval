@@ -212,7 +212,10 @@ test('filterBody inspects and splices tools without JSON-parsing large messages'
     new TextEncoder().encode(JSON.stringify(value)).buffer as ArrayBuffer
   const origParse = JSON.parse
   let maxParsedLen = 0
-  JSON.parse = ((text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown) => {
+  JSON.parse = ((
+    text: string,
+    reviver?: (this: unknown, key: string, value: unknown) => unknown,
+  ) => {
     maxParsedLen = Math.max(maxParsedLen, text.length)
     return origParse(text, reviver)
   }) as typeof JSON.parse
@@ -256,8 +259,8 @@ test('filterBody inspects and splices tools without JSON-parsing large messages'
     const toolsArr = decoded['tools'] as Array<Record<string, unknown>>
     assert.deepEqual(toolsArr[1]!['blocked_domains'], list)
     assert.equal(
-      ((decoded['messages'] as Array<{ content: Array<{ source: { data: string } }> }>)[0]!
-        .content[0]!.source.data).length,
+      (decoded['messages'] as Array<{ content: Array<{ source: { data: string } }> }>)[0]!
+        .content[0]!.source.data.length,
       bigBase64.length,
     )
   } finally {
