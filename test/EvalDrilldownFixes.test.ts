@@ -279,6 +279,38 @@ test('Harness.events adaptively halves page size on Worker exceeded memory limit
     () => harness.events(alwaysOomEnv, 'sess-always-oom', 'req-1'),
     /Worker exceeded memory limit/i,
   )
+
+  // Adaptive max_bytes halving recovers when limit=1 still exceeds memory at larger max_bytes
+  const maxBytesSeen: number[] = []
+  const maxBytesOomEnv = {
+    ...env,
+    EVENT_PAGE_SIZE: '1',
+    SELF: {
+      async fetch(request: Request) {
+        const url = new URL(request.url)
+        if (url.pathname.includes('/turns/')) {
+          return Response.json({ request_id: 'req-1', status: 'completed' })
+        }
+        if (url.pathname.endsWith('/events')) {
+          const after = Number(url.searchParams.get('after') ?? '0')
+          const maxBytes = Number(url.searchParams.get('max_bytes') ?? '0')
+          maxBytesSeen.push(maxBytes)
+          if (maxBytes > 512 * 1024) throw new Error('Worker exceeded memory limit.')
+          const slice = sampleEvents.filter((event) => event.seq > after).slice(0, 1)
+          const next = slice.length ? slice.at(-1)!.seq : after
+          return Response.json({
+            events: slice,
+            has_more: next < sampleEvents.at(-1)!.seq,
+            next_cursor: next,
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    },
+  } as unknown as Parameters<typeof harness.events>[0]
+  const recovered = await harness.events(maxBytesOomEnv, 'sess-max-bytes', 'req-1')
+  assert.equal(recovered.length, 3)
+  assert.deepEqual(maxBytesSeen.slice(0, 3), [2 * 1024 * 1024, 1024 * 1024, 512 * 1024])
 })
 
 test('reconcileTurnRead reconciles stale running status against persisted Session DO turn_report', async () => {
@@ -291,7 +323,11 @@ test('reconcileTurnRead reconciles stale running status against persisted Sessio
       ) => Promise<Response>
     }
   ).reconcileTurnRead
-  const readOpenCalls: Array<{ request_id?: string; scope: string }> = []
+  const readOpenCalls: Array<{
+    request_id?: string
+    scope: string
+    skip_read_ahead?: boolean
+  }> = []
   let persistedReport: string | undefined = JSON.stringify({
     ok: { message: 'done' },
     request_id: 'attempt',
@@ -321,7 +357,9 @@ test('reconcileTurnRead reconciles stale running status against persisted Sessio
   ).json()) as { ok?: { message?: string }; status: string }
   assert.equal(reconciled.status, 'completed')
   assert.equal(reconciled.ok?.message, 'done')
-  assert.deepEqual(readOpenCalls, [{ request_id: 'attempt', scope: 'owner' }])
+  assert.deepEqual(readOpenCalls, [
+    { request_id: 'attempt', scope: 'owner', skip_read_ahead: true },
+  ])
 
   persistedReport = undefined
   const stillRunning = (await (

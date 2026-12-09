@@ -2915,19 +2915,27 @@ export class Run extends DurableObject<Env> {
     if (submitted && row.phase === 'run')
       for (const name of [...branches, ...verifiers]) await this.halt(name, this.sessions(row))
     if (submitted && row.claim) {
-      const usage = await Promise.all(
-        branches.map((name) => Harness.events(this.sessions(row), name, requestId)),
-      ).then(
-        (all) => {
-          const requested = Timeline.modelRequest(all[0]!)
-          if (requested !== undefined)
-            Timeline.add(this.sql, { at: requested, attempt: row.id, name: 'attempt.model' })
-          const usages = all.map((events) => Atif.usage(events))
-          return JSON.stringify(usages.length === 1 ? usages[0]! : Atif.sum(usages))
-        },
-        () => undefined,
-      )
-      if (usage) Ledger.spend(this.sql, { claim: row.claim, usage })
+      const usage = await Promise.race([
+        Promise.all(
+          branches.map((name) => Harness.events(this.sessions(row), name, requestId)),
+        ).then(
+          (all) => {
+            const requested = Timeline.modelRequest(all[0]!)
+            if (requested !== undefined)
+              Timeline.add(this.sql, { at: requested, attempt: row.id, name: 'attempt.model' })
+            const usages = all.map((events) => Atif.usage(events))
+            return JSON.stringify(usages.length === 1 ? usages[0]! : Atif.sum(usages))
+          },
+          () => undefined,
+        ),
+        new Promise<undefined>((resolve) =>
+          setTimeout(() => resolve(undefined), Number(this.env.TICK_MS)),
+        ),
+      ])
+      const fallback = !usage ? this.metered(row) : undefined
+      const recorded =
+        usage ?? (fallback && fallback.modelCalls > 0 ? JSON.stringify(fallback) : undefined)
+      if (recorded) Ledger.spend(this.sql, { claim: row.claim, usage: recorded })
     }
     for (const name of judges) await this.remove(name, this.env)
     if (row.phase !== 'claimed' && !installed)
@@ -5042,10 +5050,27 @@ export class Run extends DurableObject<Env> {
         return { state: 'timeout' }
       if (earlier?.message.startsWith(Retry.refusedPrefix))
         return { error: earlier.message, state: 'failed' }
-      const report = await this.kept(
-        current,
-        Harness.turn(this.sessions(current), session, requestId),
-      )
+      const nowBeforeTurn = Date.now()
+      let report: Awaited<ReturnType<typeof Harness.turn>>
+      try {
+        report = await this.kept(
+          current,
+          Harness.turn(this.sessions(current), session, requestId),
+        )
+      } catch (error) {
+        if (error instanceof Harness.RequestError && nowBeforeTurn > current.deadline_at!) {
+          await this.halt(session, this.sessions(current))
+          this.amend(row, {
+            failure: JSON.stringify({
+              at: nowBeforeTurn,
+              kind: 'agent_timeout',
+              message: 'the agent did not finish within ' + task.agent.timeoutSec + ' s',
+            } satisfies Result.Failure),
+          })
+          return { state: 'timeout' }
+        }
+        throw error
+      }
       this.mine(current)
       if (report.status === 'completed')
         return { message: report.ok?.message ?? '', state: 'completed' }
@@ -5056,7 +5081,7 @@ export class Run extends DurableObject<Env> {
       if (refused) {
         this.amend(row, { failure: JSON.stringify(refused) })
         Timeline.add(this.sql, { at: now, attempt: row.id, name: 'attempt.refused' })
-        await Harness.cancel(this.sessions(current), session, requestId)
+        await this.halt(session, this.sessions(current))
         return { error: refused.message, state: 'failed' }
       }
       const unstarted = Retry.unstarted({
@@ -5069,7 +5094,7 @@ export class Run extends DurableObject<Env> {
       if (unstarted !== undefined && current.phase === 'run')
         return this.forgotten(current, { cause: 'never started its turn', said: unstarted })
       if (now > current.deadline_at!) {
-        await Harness.cancel(this.sessions(current), session, requestId)
+        await this.halt(session, this.sessions(current))
         this.amend(row, {
           failure: JSON.stringify(
             (report.status === 'queued'

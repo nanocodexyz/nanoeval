@@ -21,7 +21,11 @@ export { AgentSession, EvalsObject as Evals, PlanVault, Pool, Run, WorkspaceSess
 const json = Storage.json
 
 type SessionReadStub = DurableObjectStub & {
-  readOpen?: (request: { request_id?: string; scope: string }) => Promise<{ turn_report?: string }>
+  readOpen?: (request: {
+    request_id?: string
+    scope: string
+    skip_read_ahead?: boolean
+  }) => Promise<{ turn_report?: string }>
 }
 
 const terminalTurnStatuses = new Set(['cancelled', 'completed', 'failed'])
@@ -53,7 +57,9 @@ export async function reconcileTurnRead(
     target.env.SESSIONS.idFromName(JSON.stringify([account, name])),
   ) as SessionReadStub
   if (typeof stub.readOpen !== 'function') return response
-  const meta = await stub.readOpen({ request_id: requestId, scope: 'owner' }).catch(() => undefined)
+  const meta = await stub
+    .readOpen({ request_id: requestId, scope: 'owner', skip_read_ahead: true })
+    .catch(() => undefined)
   if (typeof meta?.turn_report !== 'string') return response
   try {
     const persisted = JSON.parse(meta.turn_report) as { status?: unknown }

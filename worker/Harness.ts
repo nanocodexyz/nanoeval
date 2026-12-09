@@ -214,6 +214,8 @@ export async function events(
   const all: Atif.SessionEvent[] = []
   let after = 0
   let pageSize = Math.max(1, Number(env.EVENT_PAGE_SIZE) || 128)
+  const minEventPageBytes = 64 * 1024
+  let maxBytes = 2 * 1024 * 1024
   for (;;) {
     let page: {
       events: Atif.SessionEvent[]
@@ -222,6 +224,8 @@ export async function events(
     }
     for (;;) {
       const limit = pageSize
+      const bytes = maxBytes
+      const canShrink = limit > 1 || bytes > minEventPageBytes
       try {
         page = await retryable(
           async () =>
@@ -230,15 +234,20 @@ export async function events(
               has_more: boolean
               next_cursor: number
             }>(
-              await call(env, name, '/events?after=' + after + '&limit=' + limit),
+              await call(
+                env,
+                name,
+                '/events?after=' + after + '&limit=' + limit + '&max_bytes=' + bytes,
+              ),
               'reading events',
             ),
-          (error) => !(isMemoryLimitError(error) && limit > 1),
+          (error) => !(isMemoryLimitError(error) && canShrink),
         )
         break
       } catch (error) {
-        if (!isMemoryLimitError(error) || pageSize <= 1) throw error
+        if (!isMemoryLimitError(error) || !canShrink) throw error
         pageSize = Math.max(1, Math.floor(pageSize / 2))
+        maxBytes = Math.max(minEventPageBytes, Math.floor(maxBytes / 2))
       }
     }
     const telemetry = await retryable(async () =>
