@@ -1061,11 +1061,32 @@ tbody tr:hover td { background: var(--z-surface); }
       <div class="vcard-sub" id="paretoSub"></div>
       <div id="paretoChart"></div>
     </div>
+    <p class="mut" id="paretoNote" style="font-size:0.72rem;margin:0.6rem 0 0">Cost per pass = metered spend ÷ passing trials (all attempts, including failures and errors, are paid for). <b>nc-claude Sol and nc-claude Astra costs are estimates</b>: raw metering through <code>nc-claude</code> under-reports GPT usage (57k–60k unpriced calls), so those two points use list-price token estimates rather than metered spend.</p>
   </section>
 
   <section id="sandboxless-sec">
     <h2>03 · Sandboxless vs Container (nanocode TB 4.1)</h2>
     <p class="sec-sub">Direct apples-to-apples comparison of <code>nanocode --backend workspace</code> (embedded virtual workspace, zero containers) against container sandboxes (<code>ns</code> / <code>krun</code>) on identical Terminal-Bench 4.1 tasks across pass rate, cost per pass, median wall time, and setup latency.</p>
+    <div class="card" id="sandboxless-explainer" style="margin-bottom:1.15rem">
+      <h3>How sandboxless works</h3>
+      <p style="font-size:0.8rem;line-height:1.5;margin:0.35rem 0 0.7rem"><code>nanocode --backend workspace</code> runs a task with <b>no container, VM or image pull</b>. The task's files, the agent's shell and tools, and the task's own verifier all run inside a virtual workspace hosted in a Durable Object. Setup takes about <b>0.6–0.7 s</b>, against tens of seconds to minutes for a container.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Layer</th><th>What runs in the workspace</th></tr></thead>
+        <tbody>
+          <tr><td>Filesystem</td><td>SQL-backed filesystem with modes, symlinks, <code>chown</code>, tar/zip; up to 3.75 GiB memory and 1 GiB of files per workspace</td></tr>
+          <tr><td>Shell</td><td>Simulated bash with coreutils, <code>find</code>, <code>grep</code>, <code>sed</code>, <code>awk</code>, <code>jq</code>, <code>diff</code>/<code>patch</code>, <code>make</code>, <code>git</code>, <code>curl</code>, <code>openssl</code>, <code>sqlite3</code>, <code>runuser</code></td></tr>
+          <tr><td>Python</td><td><code>python.wasm</code> with numpy, scipy, lxml, shapely, rdkit, biopython, gemmi, cryptography, pypdfium2, pydantic v1, pytest; <code>pip</code> for pure-Python wheels; <code>subprocess</code> routed back to the shell</td></tr>
+          <tr><td>JavaScript</td><td>Node-compatible runtime, <code>bun</code> / <code>Bun.build</code>, a JS test runner, and a virtual browser with the Playwright API</td></tr>
+          <tr><td>C / C++</td><td>clang compiled to wasm, with a build cache</td></tr>
+          <tr><td>Network &amp; services</td><td><code>curl</code> and <code>requests</code> go through the host's fetch; Docker Compose sidecars are emulated in-process</td></tr>
+          <tr><td>Images &amp; media</td><td>A virtual multi-stage Dockerfile builder; <code>ffmpeg</code> for MP3→WAV</td></tr>
+        </tbody>
+      </table></div>
+      <p style="font-size:0.78rem;line-height:1.5;margin:0.7rem 0 0"><b>Not eligible</b> (these tasks keep a container): Rust/cargo, Go, JVM, CMake/Fortran, Lean, Coq, conda, GPU/ML stacks (torch, CUDA, vLLM), native simulators (qemu, verilator, ngspice, KiCad, R), tesseract, FreeCAD, native browsers, and compiled wheels such as pydantic v2.</p>
+      <p style="font-size:0.78rem;line-height:1.5;margin:0.5rem 0 0"><b>Coverage:</b> 22 of the 66 TB 4.1 tasks (22 of 62 CPU tasks) pass their oracle end to end with no container, up from 7 on Dec 2 (<code>terminal-bench-4.1-workspace</code> in <code>subsets.json</code>). The comparison below uses the 11 of them that also have matched container runs.</p>
+      <p style="font-size:0.78rem;line-height:1.5;margin:0.5rem 0 0"><b>Scale:</b> sharded across 17 Durable Objects × 9 slots (153 concurrent attempts), it held 3.83 attempts/s with 0% Durable Object errors and 3.3% Python out-of-memory; a single Durable Object falls over at 27 concurrent slots.</p>
+      <p style="font-size:0.78rem;line-height:1.5;margin:0.5rem 0 0"><b>Reading the comparison:</b> most of the pass-rate gap comes from container infrastructure errors (102 of 157 errors in the Astra container arm). Counting only clean attempts, containers match or beat the workspace on GPT models, so the gain is in reliability, speed and cost rather than model performance.</p>
+    </div>
     <div id="sandboxlessBody"></div>
   </section>
 

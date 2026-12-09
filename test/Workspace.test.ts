@@ -2695,3 +2695,64 @@ test('Run.advance polls workspace rows single-step per alarm tick without holdin
   assert.equal(run.pollNextAt.has('a00001'), false)
   db.close()
 })
+
+test('a verifier pytest run imports the module this attempt wrote, not one a previous attempt left', async () => {
+  const { options, read } = world()
+  const verdicts: (number | null | undefined)[] = []
+  for (const value of ['right', 'wrong']) {
+    const imported = await Import.cases(
+      (async function* () {
+        yield {
+          executable: ['solution/solve.sh', 'tests/test.sh'],
+          files: {
+            'environment/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /app\n'),
+            'instruction.md': Bytes.fromText('Write /app/answer.py defining VALUE.\n'),
+            'solution/solve.sh': Bytes.fromText(
+              '#!/bin/sh\nprintf \'VALUE = "' + value + '"\\n\' > /app/answer.py\n',
+            ),
+            'task.toml': Bytes.fromText(
+              [
+                'schema_version = "1.1"',
+                '[task]',
+                'name = "module-leak"',
+                '[agent]',
+                'timeout_sec = 60',
+                '[verifier]',
+                'timeout_sec = 60',
+                '[environment]',
+                'cpus = 1',
+                'memory_mb = 256',
+                'storage_mb = 256',
+              ].join('\n'),
+            ),
+            'tests/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /app\n'),
+            'tests/test_answer.py': Bytes.fromText(
+              [
+                'import sys',
+                'sys.path.insert(0, "/app")',
+                'import answer',
+                'def test_value():',
+                '    assert answer.VALUE == "right"',
+              ].join('\n'),
+            ),
+            'tests/test.sh': Bytes.fromText(
+              [
+                '#!/bin/sh',
+                'if python3 -I -m pytest /tests/test_answer.py; then',
+                '  echo 1 > /logs/verifier/reward.txt',
+                'else',
+                '  echo 0 > /logs/verifier/reward.txt',
+                'fi',
+              ].join('\n'),
+            ),
+          },
+          id: 'module-leak',
+        }
+      })(),
+      options,
+    )
+    const result = await attempt({ read, solve: true, task: imported.tasks[0]! })
+    verdicts.push(result.verdict.reward)
+  }
+  assert.deepEqual(verdicts, [1, 0])
+})
