@@ -1702,11 +1702,13 @@ test('Workspace.defaultMaxMemoryBytes caps Worker PythonSci isolates at 80 MiB a
 test('Harness.watch aborts a stalled live stream on waitMs and does not hang on reader.cancel()', async () => {
   const { harness } = await Runtime.loadWorker()
   let aborted = false
+  const requests: Request[] = []
   const stalledEnv = {
     ACCESS_TOKEN: 'tok',
     EVENT_PAGE_SIZE: '64',
     SELF: {
       fetch(request: Request) {
+        requests.push(request)
         return new Promise<Response>((_resolve, reject) => {
           request.signal.addEventListener('abort', () => {
             aborted = true
@@ -1725,6 +1727,7 @@ test('Harness.watch aborts a stalled live stream on waitMs and does not hang on 
     waitMs: 30,
   })
   assert.equal(seenStalled.cursor, 42)
+  assert.equal(requests.length, 1)
   assert.equal(aborted, true)
   assert.ok(Date.now() - started < 1000)
 
