@@ -245,35 +245,21 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
       }
       let body = await request.arrayBuffer()
       if ((name === 'claude' || name === 'codex') && session && session.judge === undefined) {
-        let value: Record<string, unknown> | undefined
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(body)) as unknown
-          if (typeof parsed === 'object' && parsed !== null)
-            value = parsed as Record<string, unknown>
-        } catch {}
-        if (
-          value &&
-          (name === 'claude' ? Blocklist.searches(value) : Blocklist.codexSearches(value))
-        ) {
+        const filtered = await Blocklist.filterBody(body, name, async () => {
           const held = (await agentOf(env, session)) as Config.Agent & {
             webBlocklist?: Blocklist.List
           }
-          if (held.webBlocklist) {
-            const filtered =
-              name === 'claude'
-                ? Blocklist.anthropic(value, held.webBlocklist)
-                : Blocklist.codex(value, held.webBlocklist)
-            if ('refusal' in filtered)
-              return Response.json(
-                {
-                  type: 'error',
-                  error: { type: 'invalid_request_error', message: filtered.refusal },
-                },
-                { status: 400 },
-              )
-            body = new TextEncoder().encode(JSON.stringify(filtered.body)).buffer as ArrayBuffer
-          }
-        }
+          return held.webBlocklist
+        })
+        if ('refusal' in filtered)
+          return Response.json(
+            {
+              type: 'error',
+              error: { type: 'invalid_request_error', message: filtered.refusal },
+            },
+            { status: 400 },
+          )
+        body = filtered.body
       }
       if ((signed || login) && (name === 'claude' || name === 'codex')) {
         body = Proxy.planBody({

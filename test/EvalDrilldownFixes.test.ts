@@ -281,7 +281,7 @@ test('Harness.events adaptively halves page size on Worker exceeded memory limit
   )
 })
 
-test('Harness.events sends max_bytes and halves it alongside limit down to 256 KiB on memory limit retries', async () => {
+test('Harness.events sends max_bytes and halves it alongside limit down to 64 KiB on memory limit retries', async () => {
   const { harness } = await Runtime.loadWorker()
   const requests: Array<{ limit: number; maxBytes: number }> = []
   const sampleEvents = [
@@ -312,7 +312,7 @@ test('Harness.events sends max_bytes and halves it alongside limit down to 256 K
           const limit = Number(url.searchParams.get('limit') ?? '0')
           const maxBytes = Number(url.searchParams.get('max_bytes') ?? '0')
           requests.push({ limit, maxBytes })
-          if (maxBytes > 256 * 1024 || limit > 8) throw new Error('Worker exceeded memory limit.')
+          if (maxBytes > 64 * 1024 || limit > 4) throw new Error('Worker exceeded memory limit.')
           const slice = sampleEvents.filter((event) => event.seq > after).slice(0, limit)
           const next = slice.length ? slice.at(-1)!.seq : after
           return Response.json({
@@ -341,7 +341,8 @@ test('Harness.events sends max_bytes and halves it alongside limit down to 256 K
     { limit: 64, maxBytes: 1024 * 1024 },
     { limit: 32, maxBytes: 512 * 1024 },
     { limit: 16, maxBytes: 256 * 1024 },
-    { limit: 8, maxBytes: 256 * 1024 },
+    { limit: 8, maxBytes: 128 * 1024 },
+    { limit: 4, maxBytes: 64 * 1024 },
   ])
 
   const singleLimitRequests: Array<{ limit: number; maxBytes: number }> = []

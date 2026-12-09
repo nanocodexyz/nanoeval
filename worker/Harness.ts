@@ -178,7 +178,7 @@ export async function cancel(env: Env, name: string, requestId: string): Promise
 
 const defaultEventPageBytes = 2 * 1024 * 1024
 const memoryLimitPattern = /Worker exceeded memory limit/i
-const minEventPageBytes = 256 * 1024
+const minEventPageBytes = 64 * 1024
 
 function isMemoryLimitError(error: unknown): boolean {
   return error instanceof Error && memoryLimitPattern.test(error.message)

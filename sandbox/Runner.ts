@@ -1308,24 +1308,31 @@ async function attend(
 
   const endCli = async (item: Work, input: { cli: Installed.Agent; code: number }) => {
     const stream = await Fs.readFile(slots.agentOutput(item.row.slot)).catch(() => Buffer.alloc(0))
-    const whole = stream.length <= Protocol.artifactBytes
+    const summary = Installed.summarize(input.cli.kind, stream.toString('utf8'))
+    const compacted =
+      stream.length <= Protocol.artifactBytes
+        ? stream
+        : Buffer.from(Installed.compactEvents(input.cli.kind, stream))
+    const whole = compacted.length <= Protocol.artifactBytes
     const kept = whole
-      ? stream
-      : stream.subarray(0, stream.lastIndexOf(10, Protocol.artifactBytes - 1) + 1)
+      ? compacted
+      : compacted.subarray(0, compacted.lastIndexOf(10, Protocol.artifactBytes - 1) + 1)
     await upload(item, Installed.events, kept)
+    await upload(item, Installed.summary, JSON.stringify(summary) + '\n')
     if (!whole)
       await upload(
         item,
         'agent/events-omitted.txt',
         'the event stream of the agent is ' +
           stream.length +
-          ' bytes, and its first ' +
+          ' bytes (' +
+          compacted.length +
+          ' bytes after compaction), and its first ' +
           kept.length +
           ' are kept\n',
       )
     const errors = await slotLog(item, 'agent', Protocol.artifactBytes)
     await upload(item, 'agent/stderr.txt', errors + '\nthe agent exited with ' + input.code + '\n')
-    const summary = Installed.summarize(input.cli.kind, stream.toString('utf8'))
     const early = await ended(item, input.code)
     if (early)
       return finish(item, {
