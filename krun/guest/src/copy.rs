@@ -76,10 +76,10 @@ fn tree(from: &Path, to: &Path) -> io::Result<()> {
         }
         fs::set_permissions(to, metadata.permissions())
     } else if kind.is_file() {
-        if let Ok(dest) = fs::symlink_metadata(to) {
-            if dest.file_type().is_symlink() || dest.permissions().readonly() {
-                let _ = fs::remove_file(to);
-            }
+        if let Ok(dest) = fs::symlink_metadata(to)
+            && (dest.file_type().is_symlink() || dest.permissions().readonly())
+        {
+            let _ = fs::remove_file(to);
         }
         fs::copy(from, to).map(|_| ())
     } else {
