@@ -2132,8 +2132,15 @@ test('fx stopping its own tool loop is told from a failed turn', () => {
 test('compactEvents strips pi streaming deltas while preserving summarize and trajectory', () => {
   const lines = [
     JSON.stringify({ id: 'pi-sess', type: 'session' }),
-    JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'a'.repeat(500) } }),
-    JSON.stringify({ type: 'tool_execution_update', toolCallId: 't1', partialResult: { content: 'partial' } }),
+    JSON.stringify({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: 'a'.repeat(500) },
+    }),
+    JSON.stringify({
+      type: 'tool_execution_update',
+      toolCallId: 't1',
+      partialResult: { content: 'partial' },
+    }),
     JSON.stringify({
       type: 'message_end',
       message: {
