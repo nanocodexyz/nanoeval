@@ -88,3 +88,65 @@ test('planBody promotes leading developer item to instructions and strips max_ou
   assert.equal(out['store'], false)
   assert.equal('max_output_tokens' in out, false)
 })
+
+test('planBody inspects and splices Claude system without JSON-parsing large messages', () => {
+  const bigBase64 = 'A'.repeat(2_000_000)
+  const payload = {
+    model: 'claude-opus-5-5',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'escaped \"quote\" and } ] { [ chars' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: bigBase64 } },
+        ],
+      },
+    ],
+    system: [
+      { type: 'text', text: Proxy.claudeAgentSdkIdentity, cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'System prompt body' },
+    ],
+  }
+  const raw = encode(payload)
+  const origParse = JSON.parse
+  let maxParsedLen = 0
+  JSON.parse = ((text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown) => {
+    maxParsedLen = Math.max(maxParsedLen, text.length)
+    return origParse(text, reviver)
+  }) as typeof JSON.parse
+  try {
+    const passthrough = Proxy.planBody({ body: raw, path: 'v1/messages', provider: 'claude' })
+    assert.strictEqual(passthrough, raw)
+    assert.ok(maxParsedLen < 10_000, 'expected system-only parse, parsed ' + maxParsedLen + ' chars')
+
+    const noIdentity = encode({
+      model: 'claude-opus-5-5',
+      messages: payload.messages,
+      system: [{ type: 'text', text: 'Custom instructions' }],
+    })
+    maxParsedLen = 0
+    const spliced = Proxy.planBody({ body: noIdentity, path: 'v1/messages', provider: 'claude' })
+    assert.ok(maxParsedLen < 10_000, 'expected system-only parse on splice, parsed ' + maxParsedLen)
+    const decoded = origParse(new TextDecoder().decode(spliced)) as Record<string, unknown>
+    const system = decoded['system'] as Array<{ text: string }>
+    assert.equal(system[0]!.text, Proxy.claudePlanIdentity)
+    assert.equal(system[1]!.text, 'Custom instructions')
+    assert.equal(
+      ((decoded['messages'] as Array<{ content: Array<{ source?: { data?: string } }> }>)[0]!
+        .content[1]!.source!.data)!.length,
+      bigBase64.length,
+    )
+
+    const missingSystem = encode({
+      model: 'claude-opus-5-5',
+      messages: payload.messages,
+    })
+    maxParsedLen = 0
+    const inserted = Proxy.planBody({ body: missingSystem, path: 'v1/messages', provider: 'claude' })
+    assert.ok(maxParsedLen < 10_000, 'expected no full parse on insert, parsed ' + maxParsedLen)
+    const insertedObj = origParse(new TextDecoder().decode(inserted)) as Record<string, unknown>
+    assert.deepEqual(insertedObj['system'], [{ text: Proxy.claudePlanIdentity, type: 'text' }])
+  } finally {
+    JSON.parse = origParse
+  }
+})

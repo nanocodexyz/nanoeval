@@ -1,5 +1,6 @@
 import type * as Atif from './Atif.ts'
 import * as Gateway from './Gateway.ts'
+import * as JsonBody from './JsonBody.ts'
 
 export type Provider = 'claude' | 'codex'
 
@@ -272,6 +273,45 @@ function itemText(content: unknown): string {
     .join('\n')
 }
 
+const claudePlanFields = new Set(['system'])
+const codexPlanFields = new Set(['instructions', 'max_output_tokens', 'store'])
+const planEncoder = new TextEncoder()
+
+function hasClaudeIdentity(text: unknown): boolean {
+  return (
+    typeof text === 'string' &&
+    (text.startsWith(claudePlanIdentity) || text.startsWith(claudeAgentSdkIdentity))
+  )
+}
+
+function nextClaudeSystem(system: unknown): unknown[] | undefined {
+  if (hasClaudeIdentity(system)) return undefined
+  if (Array.isArray(system)) {
+    const first = (system[0] as { text?: unknown } | undefined)?.text
+    const second = (system[1] as { text?: unknown } | undefined)?.text
+    if (
+      hasClaudeIdentity(first) ||
+      (typeof first === 'string' &&
+        first.startsWith('x-anthropic-billing-header:') &&
+        hasClaudeIdentity(second))
+    )
+      return undefined
+  }
+  const block = { text: claudePlanIdentity, type: 'text' }
+  const first = Array.isArray(system)
+    ? (system[0] as { text?: unknown } | undefined)?.text
+    : undefined
+  const hasBillingHeader =
+    typeof first === 'string' && first.startsWith('x-anthropic-billing-header:')
+  return Array.isArray(system)
+    ? hasBillingHeader
+      ? [system[0], block, ...system.slice(1)]
+      : [block, ...system]
+    : typeof system === 'string' && system
+      ? [block, { text: system, type: 'text' }]
+      : [block]
+}
+
 export function planBody(input: planBody.Input): ArrayBuffer {
   const { body, provider } = input
   const path = canonicalPath(provider, input.path)
@@ -280,6 +320,45 @@ export function planBody(input: planBody.Input): ArrayBuffer {
     !(provider === 'codex' && path === 'responses')
   )
     return body
+  const bytes = new Uint8Array(body)
+  if (provider === 'claude') {
+    const scan = JsonBody.scanTopLevel(bytes, claudePlanFields)
+    if (!scan) return body
+    if (!scan.duplicates.has('system')) {
+      const span = scan.fields.get('system')
+      let system: unknown
+      if (span) {
+        try {
+          system = JsonBody.parseSpan(bytes, span)
+        } catch {
+          return body
+        }
+      }
+      const next = nextClaudeSystem(system)
+      if (!next) return body
+      const encoded = planEncoder.encode(JSON.stringify(next))
+      return span
+        ? JsonBody.replaceSpan(bytes, span, encoded)
+        : JsonBody.insertField(bytes, scan, 'system', encoded)
+    }
+  } else {
+    const scan = JsonBody.scanTopLevel(bytes, codexPlanFields)
+    if (!scan) return body
+    if (
+      !scan.duplicates.size &&
+      !scan.fields.has('max_output_tokens') &&
+      scan.fields.has('instructions') &&
+      scan.fields.has('store')
+    ) {
+      try {
+        const instructions = JsonBody.parseSpan(bytes, scan.fields.get('instructions')!)
+        const store = JsonBody.parseSpan(bytes, scan.fields.get('store')!)
+        if (typeof instructions === 'string' && store === false) return body
+      } catch {
+        return body
+      }
+    }
+  }
   let parsed: Record<string, unknown>
   try {
     const value = JSON.parse(new TextDecoder().decode(body)) as unknown
@@ -289,36 +368,10 @@ export function planBody(input: planBody.Input): ArrayBuffer {
     return body
   }
   if (provider === 'claude') {
-    const system = parsed['system']
-    const hasClaudeIdentity = (text: unknown): boolean =>
-      typeof text === 'string' &&
-      (text.startsWith(claudePlanIdentity) || text.startsWith(claudeAgentSdkIdentity))
-    if (hasClaudeIdentity(system)) return body
-    if (Array.isArray(system)) {
-      const first = (system[0] as { text?: unknown } | undefined)?.text
-      const second = (system[1] as { text?: unknown } | undefined)?.text
-      if (
-        hasClaudeIdentity(first) ||
-        (typeof first === 'string' &&
-          first.startsWith('x-anthropic-billing-header:') &&
-          hasClaudeIdentity(second))
-      )
-        return body
-    }
-    const block = { text: claudePlanIdentity, type: 'text' }
-    const first = Array.isArray(system)
-      ? (system[0] as { text?: unknown } | undefined)?.text
-      : undefined
-    const hasBillingHeader =
-      typeof first === 'string' && first.startsWith('x-anthropic-billing-header:')
-    parsed['system'] = Array.isArray(system)
-      ? hasBillingHeader
-        ? [system[0], block, ...system.slice(1)]
-        : [block, ...system]
-      : typeof system === 'string' && system
-        ? [block, { text: system, type: 'text' }]
-        : [block]
-    return new TextEncoder().encode(JSON.stringify(parsed)).buffer as ArrayBuffer
+    const next = nextClaudeSystem(parsed['system'])
+    if (!next) return body
+    parsed['system'] = next
+    return planEncoder.encode(JSON.stringify(parsed)).buffer as ArrayBuffer
   }
   let mutated = false
   if (typeof parsed['instructions'] !== 'string' && Array.isArray(parsed['input'])) {
