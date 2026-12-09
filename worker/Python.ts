@@ -14,6 +14,7 @@ export default class Python extends WorkerEntrypoint<Env> {
   override fetch(request: Request): Promise<Response> {
     return PythonSci.serve(request, {
       data: PythonSci.assets(this.env.ASSETS, ['python.data']),
+      maxRetainBytes: 0,
       module,
     })
   }
@@ -21,6 +22,7 @@ export default class Python extends WorkerEntrypoint<Env> {
   run(request: RunRequest, spawn?: RunSpawn): RunResult {
     return PythonSci.run(request, {
       data: PythonSci.assets(this.env.ASSETS, ['python.data']),
+      maxRetainBytes: 0,
       module,
       ...(spawn ? { spawn } : {}),
     })

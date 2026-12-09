@@ -147,10 +147,7 @@ mod tests {
         );
         assert_eq!(fs::read(dst.join("ro.txt")).unwrap(), b"new_ro");
         assert_eq!(fs::read(dst.join("file.txt")).unwrap(), b"new_file");
-        assert_eq!(
-            fs::read(root.join("outside.txt")).unwrap(),
-            b"keep_outside"
-        );
+        assert_eq!(fs::read(root.join("outside.txt")).unwrap(), b"keep_outside");
         let _ = fs::remove_dir_all(&root);
     }
 }

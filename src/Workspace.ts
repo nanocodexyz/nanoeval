@@ -898,6 +898,7 @@ export async function run(input: run.Input): Promise<Ran> {
   const commands = { ...Node.commands({ fetch: activeFetch, virtualNet }), ...rootCommands }
   const python: Python.Options = {
     maxBytes: 1024 ** 3,
+    maxRetainBytes: 0,
     ...input.python,
     packages: [Browser.pythonPackage, ...(input.python?.packages ?? [])],
   }
