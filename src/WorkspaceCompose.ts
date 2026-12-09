@@ -399,6 +399,7 @@ export function attach(input: {
 }): void {
   const pythonOpts: Python.Options = {
     maxBytes: 1024 ** 3,
+    maxRetainBytes: 0,
     ...input.python,
     packages: [Browser.pythonPackage, ...(input.python?.packages ?? [])],
   }

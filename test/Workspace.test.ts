@@ -2161,6 +2161,33 @@ test('Run.drive caps consecutive retryable failures in verify phase with exponen
   db.close()
 })
 
+test('isPrunedSitePackagePath keeps all music21 Python modules and prunes only non-code data assets', () => {
+  const kept = [
+    'music21/__init__.py',
+    'music21/converter/__init__.py',
+    'music21/musicxml/xmlToM21.py',
+    'music21/analysis/discrete.py',
+    'music21/key.py',
+    'music21/corpus/__init__.py',
+    'music21/scale/__init__.py',
+    'music21/audioSearch/__init__.py',
+    'music21/languageExcerpts/__init__.py',
+    'music21/omr/__init__.py',
+  ]
+  for (const rel of kept) assert.equal(Workspace.isPrunedSitePackagePath(rel), false, rel)
+
+  const pruned = [
+    'music21/corpus/bach/bwv66.6.mxl',
+    'music21/scale/scala/scl/12tet.scl',
+    'music21/audioSearch/recording.wav',
+    'music21/languageExcerpts/naturalLanguageObjects.txt',
+    'music21/omr/sample.xml',
+    'music21/__pycache__/key.cpython-312.pyc',
+    'music21-7.3.3.dist-info/RECORD',
+  ]
+  for (const rel of pruned) assert.equal(Workspace.isPrunedSitePackagePath(rel), true, rel)
+})
+
 test('Workspace.nextDriveRetry queues HTTP 503 isolate capacity backpressure past 12 retries until budget', () => {
   const capacityErr = Object.assign(
     new Error(
@@ -2694,4 +2721,65 @@ test('Run.advance polls workspace rows single-step per alarm tick without holdin
   assert.equal(verified, 1)
   assert.equal(run.pollNextAt.has('a00001'), false)
   db.close()
+})
+
+test('a verifier pytest run imports the module this attempt wrote, not one a previous attempt left', async () => {
+  const { options, read } = world()
+  const verdicts: (number | null | undefined)[] = []
+  for (const value of ['right', 'wrong']) {
+    const imported = await Import.cases(
+      (async function* () {
+        yield {
+          executable: ['solution/solve.sh', 'tests/test.sh'],
+          files: {
+            'environment/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /app\n'),
+            'instruction.md': Bytes.fromText('Write /app/answer.py defining VALUE.\n'),
+            'solution/solve.sh': Bytes.fromText(
+              '#!/bin/sh\nprintf \'VALUE = "' + value + '"\\n\' > /app/answer.py\n',
+            ),
+            'task.toml': Bytes.fromText(
+              [
+                'schema_version = "1.1"',
+                '[task]',
+                'name = "module-leak"',
+                '[agent]',
+                'timeout_sec = 60',
+                '[verifier]',
+                'timeout_sec = 60',
+                '[environment]',
+                'cpus = 1',
+                'memory_mb = 256',
+                'storage_mb = 256',
+              ].join('\n'),
+            ),
+            'tests/Dockerfile': Bytes.fromText('FROM python:3.12-slim\nWORKDIR /app\n'),
+            'tests/test_answer.py': Bytes.fromText(
+              [
+                'import sys',
+                'sys.path.insert(0, "/app")',
+                'import answer',
+                'def test_value():',
+                '    assert answer.VALUE == "right"',
+              ].join('\n'),
+            ),
+            'tests/test.sh': Bytes.fromText(
+              [
+                '#!/bin/sh',
+                'if python3 -I -m pytest /tests/test_answer.py; then',
+                '  echo 1 > /logs/verifier/reward.txt',
+                'else',
+                '  echo 0 > /logs/verifier/reward.txt',
+                'fi',
+              ].join('\n'),
+            ),
+          },
+          id: 'module-leak',
+        }
+      })(),
+      options,
+    )
+    const result = await attempt({ read, solve: true, task: imported.tasks[0]! })
+    verdicts.push(result.verdict.reward)
+  }
+  assert.deepEqual(verdicts, [1, 0])
 })

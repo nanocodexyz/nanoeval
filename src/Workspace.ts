@@ -427,6 +427,15 @@ export function eligible(input: {
   return { ok: true }
 }
 
+/**
+ * Prunes non-code bulk data assets from Python site-packages so large verifier wheels
+ * (notably music21==7.3.3, whose bundled corpus and Scala .scl files bloat the tests tar
+ * to ~87 MiB) fit within the 128 MiB Cloudflare Worker isolate budget.
+ *
+ * All Python modules (.py) are preserved intact; only bytecode caches, .dist-info/RECORD,
+ * and non-.py data files under music21/{corpus,scale/*.scl,audioSearch,languageExcerpts,omr}
+ * are skipped.
+ */
 export function isPrunedSitePackagePath(rel: string): boolean {
   const parts = rel.split('/')
   if (parts.includes('__pycache__') || rel.endsWith('.pyc')) return true
@@ -898,6 +907,7 @@ export async function run(input: run.Input): Promise<Ran> {
   const commands = { ...Node.commands({ fetch: activeFetch, virtualNet }), ...rootCommands }
   const python: Python.Options = {
     maxBytes: 1024 ** 3,
+    maxRetainBytes: 0,
     ...input.python,
     packages: [Browser.pythonPackage, ...(input.python?.packages ?? [])],
   }

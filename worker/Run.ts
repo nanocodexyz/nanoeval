@@ -108,6 +108,7 @@ type Meta = {
   }
   location?: string
   opening?: Opening.Failed
+  paused?: boolean
   publicUrl: string
   refused?: { at: number; message: string; plan?: true }
   reruns: string[]
@@ -115,6 +116,7 @@ type Meta = {
   runnerToken: string
   starvedAt?: number
   strandedAt?: number
+  strandedPausedAt?: number
   unplanned?: { at: number; message: string }
   unrenewed?: { at: number; message: string }
   wallet?: { at: number; error?: string; remainingUsd?: number }
@@ -277,6 +279,10 @@ function room(runner: RunnerRow): boolean {
 }
 
 const maxDrivesPerTick = 20
+/**
+ * Caps consecutive retryable Harness errors on non-run phases (setup/verify/judge) so a
+ * persistently failing workspace settles as outcome=errored instead of looping indefinitely.
+ */
 const maxNonRunDriveRetries = 12
 
 export class Run extends DurableObject<Env> {
@@ -423,7 +429,13 @@ export class Run extends DurableObject<Env> {
       }
       if (request.method === 'POST' && parts[0] === 'drain') {
         const now = Date.now()
-        this.setMeta({ ...meta, draining: true })
+        this.setMeta({
+          ...meta,
+          draining: true,
+          ...(meta.strandedAt !== undefined && meta.strandedPausedAt === undefined
+            ? { strandedPausedAt: now }
+            : {}),
+        })
         for (const runner of this.runners()) {
           if (
             (runner.state === 'ready' || runner.state === 'starting') &&
@@ -435,6 +447,37 @@ export class Run extends DurableObject<Env> {
         }
         this.holds.release((key) => key.startsWith('claim:'))
         return json({ drained: true })
+      }
+      if (request.method === 'POST' && parts[0] === 'pause') {
+        const now = Date.now()
+        this.setMeta({
+          ...meta,
+          paused: true,
+          ...(meta.strandedAt !== undefined && meta.strandedPausedAt === undefined
+            ? { strandedPausedAt: now }
+            : {}),
+        })
+        this.holds.release((key) => key.startsWith('claim:'))
+        return json({ paused: true })
+      }
+      if (request.method === 'POST' && parts[0] === 'resume') {
+        const now = Date.now()
+        const { draining: _draining, paused: _paused, strandedPausedAt, ...rest } = meta
+        const shifted =
+          rest.strandedAt !== undefined && strandedPausedAt !== undefined
+            ? rest.strandedAt + Math.max(0, now - strandedPausedAt)
+            : rest.strandedAt
+        this.setMeta({
+          ...rest,
+          ...(shifted === undefined ? {} : { strandedAt: shifted }),
+        })
+        for (const runner of this.runners()) {
+          if (runner.drained === 'drained by operator')
+            this.update('runners', runner.id, { drained: null })
+        }
+        this.wake()
+        await this.scheduleTick(0)
+        return json({ paused: false })
       }
       if (request.method === 'GET' && parts[0] === 'attempts' && parts[1]) {
         const row = Ledger.get(this.sql, decodeURIComponent(parts[1]))
@@ -1089,10 +1132,7 @@ export class Run extends DurableObject<Env> {
       provider: input.provider,
       reported: input.reported,
     })
-    const row = Ledger.get(this.sql, input.attempt)
-    return !input.path.startsWith(judgePath) && row && this.installed(row)
-      ? Price.of(model, this.config().prices)
-      : this.config().prices?.[model]
+    return Price.of(model, this.config().prices)
   }
 
   private nextAt(model: string): number | undefined {
@@ -1991,6 +2031,7 @@ export class Run extends DurableObject<Env> {
         meta.opening && rows.some((row) => row.phase === 'unclaimed')
           ? Opening.view(meta.opening, { limits: config.limits, now: Date.now() })
           : null,
+      paused: Boolean(meta.paused),
       payer: config.payer ?? 'deployment',
       payments: this.sql.all('SELECT at, usd, detail FROM payments ORDER BY id'),
       refused: meta.refused ?? null,
@@ -2143,21 +2184,7 @@ export class Run extends DurableObject<Env> {
           (this.driving.has(row.id) || this.isWorkspace(row) || row.runner === Workspace.runner)
         )
           Ledger.update(this.sql, row.id, { lease_until: now + leaseMs })
-      for (const row of Ledger.expired(this.sql, now)) {
-        if (this.driving.has(row.id) || this.isWorkspace(row) || row.runner === Workspace.runner)
-          continue
-        if (this.lapses(row, now)) continue
-        Ledger.explain(this.sql, {
-          claim: row.claim!,
-          error:
-            'the lease of the attempt ran out: runner ' +
-            row.runner +
-            ' sent no word of it for the ' +
-            this.config().limits.leaseSec +
-            ' s that a lease lasts',
-        })
-        await this.lose(row, 'expired')
-      }
+      await this.reclaimExpired(now)
       if (this.meta()!.cancelled) await this.cancelAll()
       if (this.hasWorkspaces()) await this.dispatch()
       await this.watch()
@@ -2166,8 +2193,16 @@ export class Run extends DurableObject<Env> {
       if (provider) await this.closeIdle(provider)
       if (provider) await this.renew(provider)
       if (provider) await this.lapse(provider)
-      if (provider && !this.meta()!.cancelled) await this.grow(provider)
-      if (!provider && !this.meta()!.cancelled && !this.workspaced() && this.wanting())
+      if (provider && !this.meta()!.cancelled && !this.meta()!.paused && !this.meta()!.draining)
+        await this.grow(provider)
+      if (
+        !provider &&
+        !this.meta()!.cancelled &&
+        !this.meta()!.paused &&
+        !this.meta()!.draining &&
+        !this.workspaced() &&
+        this.wanting()
+      )
         await this.adopt(false)
     } catch (error) {
       console.error('nanoeval tick failed', message(error))
@@ -2248,7 +2283,13 @@ export class Run extends DurableObject<Env> {
         (this.driving.has(row.id) || this.isWorkspace(row) || row.runner === Workspace.runner)
       )
         Ledger.update(this.sql, row.id, { lease_until: now + leaseMs })
-    if (!meta.cancelled && !(await this.overBudget()) && !this.held()) {
+    if (
+      !meta.cancelled &&
+      !meta.paused &&
+      !meta.draining &&
+      !(await this.overBudget()) &&
+      !this.held()
+    ) {
       const pace = this.feeding(now)
       const active = this.rows().filter((row) => Ledger.active(row) && this.isWorkspace(row)).length
       const capacity = config.sandbox.slots === undefined ? Infinity : config.sandbox.slots - active
@@ -2889,11 +2930,19 @@ export class Run extends DurableObject<Env> {
     const branches = row.session && !installed ? this.branchSessions(row) : []
     const verifiers = row.session ? this.verifierSessions(row) : []
     const judges = row.session ? this.judgeSessions(row) : []
+    const claimLimit =
+      final !== undefined
+        ? 0
+        : config.limits.claims <= 1
+          ? config.limits.claims
+          : ending === 'expired' || ending === 'released'
+            ? Math.max(config.limits.claims * 4, 12)
+            : config.limits.claims
     const requeued = Ledger.requeue(this.sql, {
       claim: row.claim,
       ending,
       id: row.id,
-      limit: final !== undefined ? 0 : config.limits.claims,
+      limit: claimLimit,
       now: Date.now(),
       ...(row.session && installed && ['judge', 'run', 'verify'].includes(row.phase)
         ? { usage: JSON.stringify(this.metered(row)) }
@@ -3602,16 +3651,37 @@ export class Run extends DurableObject<Env> {
   }
 
   private unmark(): void {
-    const { restranded, starvedAt, strandedAt, ...rest } = this.meta()!
-    if (restranded || starvedAt !== undefined || strandedAt !== undefined) this.setMeta(rest)
+    const { restranded, starvedAt, strandedAt, strandedPausedAt, ...rest } = this.meta()!
+    if (
+      restranded ||
+      starvedAt !== undefined ||
+      strandedAt !== undefined ||
+      strandedPausedAt !== undefined
+    )
+      this.setMeta(rest)
   }
 
   private async strand(): Promise<void> {
     const config = this.config()
     const now = Date.now()
+    const currentMeta = this.meta()!
     const forget = () => {
-      const { restranded, strandedAt, ...rest } = this.meta()!
-      if (strandedAt !== undefined || restranded) this.setMeta(rest)
+      const { restranded, strandedAt, strandedPausedAt, ...rest } = this.meta()!
+      if (strandedAt !== undefined || strandedPausedAt !== undefined || restranded)
+        this.setMeta(rest)
+    }
+    if (currentMeta.paused || currentMeta.draining) {
+      if (currentMeta.strandedAt !== undefined && currentMeta.strandedPausedAt === undefined)
+        this.setMeta({ ...currentMeta, strandedPausedAt: now })
+      return
+    }
+    if (currentMeta.strandedPausedAt !== undefined) {
+      const { strandedPausedAt, ...rest } = currentMeta
+      const shifted =
+        rest.strandedAt !== undefined
+          ? rest.strandedAt + Math.max(0, now - strandedPausedAt)
+          : undefined
+      this.setMeta({ ...rest, ...(shifted === undefined ? {} : { strandedAt: shifted }) })
     }
     if (config.sandbox.max > 0 || !this.runners().length) return forget()
     const able = this.runners()
@@ -3946,10 +4016,29 @@ export class Run extends DurableObject<Env> {
     return !this.runners().some((runner) => runner.state === 'ready' && room(runner))
   }
 
+  private async reclaimExpired(now: number): Promise<void> {
+    for (const row of Ledger.expired(this.sql, now)) {
+      if (this.driving.has(row.id) || this.isWorkspace(row) || row.runner === Workspace.runner)
+        continue
+      if (this.lapses(row, now)) continue
+      Ledger.explain(this.sql, {
+        claim: row.claim!,
+        error:
+          'the lease of the attempt ran out: runner ' +
+          row.runner +
+          ' sent no word of it for the ' +
+          this.config().limits.leaseSec +
+          ' s that a lease lasts',
+      })
+      await this.lose(row, 'expired')
+    }
+  }
+
   private lapses(row: Ledger.Attempt, now: number): boolean {
     const runners = this.runners()
     const holder = runners.find((runner) => runner.id === row.runner)
     if (holder?.state !== 'lost' && holder?.state !== 'ready') return false
+    if (now - holder.seen_at > this.config().limits.setupSec * 1000) return false
     const sandbox = this.sandboxes().find((candidate) => candidate.id === holder.sandbox)
     if (
       holder.sandbox !== null &&
@@ -4506,7 +4595,8 @@ export class Run extends DurableObject<Env> {
       })
       return { finished: this.finished(), rows: [] }
     }
-    if (meta.cancelled || (await this.overBudget()) || this.held()) return idle(false)
+    if (meta.cancelled || meta.paused || (await this.overBudget()) || this.held())
+      return idle(false)
     const record = this.known(runner)
     if (this.sandboxes().some((row) => row.id === record.sandbox && row.state === 'ending'))
       return idle(true)
@@ -4515,6 +4605,13 @@ export class Run extends DurableObject<Env> {
       record.drained ??
       this.drain(record, now)
     if (drained) return { ...idle(false), drained }
+    if (body.offer.slots > 0) {
+      this.update('runners', runner, {
+        report: JSON.stringify({ ...body.report, offer: body.offer, unfit: false }),
+        seen_at: now,
+      })
+      await this.reclaimExpired(now)
+    }
     this.measured(body.report)
     const diskOf = this.diskOf(this.sizes(), body.offer.disk?.cached)
     const fits = this.fitting(record, now)

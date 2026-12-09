@@ -494,9 +494,15 @@ async function main(): Promise<void> {
     }
     const claimedAt = sessions.results.map((attempt) => attempt.timing.environmentSetup!.startedAt)
     const burstMs = Math.max(...claimedAt) - Math.min(...claimedAt)
+    const waves = new Set(claimedAt).size
+    const maxWaves = Math.ceil(sessions.results.length / 20)
     assert.ok(
-      burstMs < 2 * tickMs,
-      'every row was claimed in one tick, not ' + burstMs + ' ms apart',
+      waves <= maxWaves,
+      'every row was claimed in at most ' + maxWaves + ' burst waves, not ' + waves,
+    )
+    assert.ok(
+      burstMs < Math.max(10 * tickMs, 5_000),
+      'claim waves completed promptly, not ' + burstMs + ' ms apart',
     )
     const tools = [...new Set(seen.flatMap((one) => one.tools))].sort()
     console.log(

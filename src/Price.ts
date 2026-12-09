@@ -20,13 +20,35 @@ export type Tokens = {
 }
 
 export const listed: List = {
+  'claude-opus-4-8': {
+    cachedUsd: 0.5,
+    inputUsd: 5,
+    outputUsd: 25,
+    writeUsd: { fiveMinutes: 6.25, oneHour: 10 },
+  },
+  'claude-opus-5': {
+    cachedUsd: 0.5,
+    inputUsd: 5,
+    outputUsd: 25,
+    writeUsd: { fiveMinutes: 6.25, oneHour: 10 },
+  },
   'claude-opus-5-5': {
     cachedUsd: 0.2,
     inputUsd: 4,
     outputUsd: 20,
     writeUsd: { fiveMinutes: 5, oneHour: 8 },
   },
+  'claude-sonnet-5-5': {
+    cachedUsd: 0.1,
+    inputUsd: 2,
+    outputUsd: 10,
+    writeUsd: { fiveMinutes: 2.5, oneHour: 4 },
+  },
   'gpt-6-luna': { cachedUsd: 0.01, inputUsd: 0.1, outputUsd: 0.5 },
+  'gpt-6-sol': { cachedUsd: 0.1, inputUsd: 2, outputUsd: 10 },
+  'gpt-6-terra': { cachedUsd: 0.05, inputUsd: 1, outputUsd: 5 },
+  'gpt-6.2-astra': { cachedUsd: 0.4, inputUsd: 8, outputUsd: 40 },
+  'gpt-6.2-sol': { cachedUsd: 0.1, inputUsd: 2, outputUsd: 10 },
 }
 
 export const perTokens = 1_000_000

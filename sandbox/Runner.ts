@@ -318,6 +318,14 @@ async function setup(input: {
     throw new RefusedError(
       'this machine has neither /dev/kvm for the krun backend nor root for the ns backend',
     )
+  const earlyPreflight = await Host.preflight({
+    backend,
+    network: input.network,
+    paths: [home, input.cache],
+  })
+  const preSetupErrors = earlyPreflight.filter((item) => !item.includes('IPv4 forwarding'))
+  if (preSetupErrors.length)
+    throw new RefusedError('runner host preflight failed: ' + preSetupErrors.join('; '))
   await shell(slots.setup({ backend, network: input.network, runtime: Slot.runtime }))
   for (const started = Date.now(); ; ) {
     const moved = changed(home, 'setup.status', input.pollMs)
@@ -333,6 +341,13 @@ async function setup(input: {
       )
     await moved
   }
+  const postPreflight = await Host.preflight({
+    backend,
+    network: input.network,
+    paths: [home, input.cache],
+  })
+  if (postPreflight.length)
+    throw new RefusedError('runner host preflight failed: ' + postPreflight.join('; '))
   const probed = JSON.parse(await shell(slots.probe())) as Sandbox.Capabilities
   const limited = await Memory.limit(Memory.host)
   return {

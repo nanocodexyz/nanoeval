@@ -76,10 +76,10 @@ fn tree(from: &Path, to: &Path) -> io::Result<()> {
         }
         fs::set_permissions(to, metadata.permissions())
     } else if kind.is_file() {
-        if let Ok(dest) = fs::symlink_metadata(to) {
-            if dest.file_type().is_symlink() || dest.permissions().readonly() {
-                let _ = fs::remove_file(to);
-            }
+        if let Ok(dest) = fs::symlink_metadata(to)
+            && (dest.file_type().is_symlink() || dest.permissions().readonly())
+        {
+            let _ = fs::remove_file(to);
         }
         fs::copy(from, to).map(|_| ())
     } else {
@@ -147,10 +147,7 @@ mod tests {
         );
         assert_eq!(fs::read(dst.join("ro.txt")).unwrap(), b"new_ro");
         assert_eq!(fs::read(dst.join("file.txt")).unwrap(), b"new_file");
-        assert_eq!(
-            fs::read(root.join("outside.txt")).unwrap(),
-            b"keep_outside"
-        );
+        assert_eq!(fs::read(root.join("outside.txt")).unwrap(), b"keep_outside");
         let _ = fs::remove_dir_all(&root);
     }
 }
