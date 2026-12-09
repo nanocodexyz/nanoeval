@@ -8691,3 +8691,14 @@ Hosted Linux x86_64 without KVM: the pinned musl and glibc builds against a scri
 - **Container sizing (`wrangler.relay.jsonc`):** upgraded `RelayContainer` `instance_type` from `"lite"` (1/16 vCPU, 256 MiB) to `"basic"` (1/4 vCPU, 1 GiB) to eliminate 256 MiB OOM kills and accept-queue starvation under concurrent streaming load.
 
 **Checked.** Verified with `npm run check`, `npm run lint`, `npm run check:types`, `npm test` (including 12 tests in `test/Relay.test.ts` covering 2-of-4 dead relay failover, ring order, exponential backoff with single-probe half-open recovery, timeout vs caller abort, upstream 4xx vs container 429, all-unhealthy fallback, and `Relay.guardian` container recycling), `npm run dry-run`, and `npx wrangler deploy --dry-run worker/Deployed.ts --outdir output/deploy-relay-entry`.
+
+## 2026-12-09: scoreboard keeps the cost-per-pass Pareto only and explains sandboxless
+
+**Problem.** The Terminal-Bench 4.1 scoreboard showed a cost-per-task scatter beside the cost-per-pass one. Cost per task ignores failures, so it flatters cheap harnesses that fail often, and the two charts disagreed on the frontier. The sandboxless section compared pass rates without saying what the workspace backend runs, which tasks it can take, or why the pass-rate gap appears.
+
+**Behavior.**
+- `scripts/aggregate-scoreboard.ts` renders one TB 4.1 Pareto chart, cost per pass, with a note under it defining cost per pass as metered spend over passing trials and marking the nc-claude Sol and nc-claude Astra points as list-price token estimates, since `nc-claude` metering under-reports GPT usage (57k–60k unpriced calls).
+- The sandboxless section opens with a "How sandboxless works" card: no container, VM or image pull; the workspace runs in a Durable Object with setup in 0.6–0.7 s; what each layer provides (filesystem, shell, Python, JavaScript, C/C++, network and services, images and media); which task kinds keep a container; coverage of 22 of 66 TB 4.1 tasks passing their oracle with no container (`terminal-bench-4.1-workspace` in `subsets.json`), 11 of them with matched container runs; the sharded scale run (17 Durable Objects × 9 slots, 3.83 attempts/s, 0% Durable Object errors, 3.3% Python out-of-memory; one Durable Object falls over at 27 concurrent slots); and that most of the gap comes from container infrastructure errors (102 of 157 errors in the Astra container arm), with containers matching or beating the workspace on GPT models when only clean attempts count.
+
+**Checked.** Applied the same chart removal, note and explainer to the published scoreboard page and inspected it in a browser: one Pareto chart with the note beneath it, and the explainer card rendering above the sandboxless comparison. Verified with `npm run check:types`, `npm run lint` and `npm test`.
+
