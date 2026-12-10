@@ -689,6 +689,7 @@ async function attend(
   let claimAt = 0
   const mark = '.run-' + config.run
   const unpackedMbs = new Map<string, number>()
+  const evicted = new Set<string>()
   const writes = new Map<string, number>()
   const usage = new Map<string, { cpus: number; memoryMb: number }>()
   const claimedAt = new Map<string, number>()
@@ -888,10 +889,13 @@ async function attend(
       })
     }
     await output(slots.down(item.row.slot, marked ? 'remove' : 'keep'), env)
-    if (marked) await Disks.forget(disk!.trim())
+    if (marked && !(await Disks.forget(disk!.trim()))) evicted.add(disk!.trim())
     item.watcher?.close()
     up.delete(item)
     if (work.get(item.row.id) === item) work.delete(item.row.id)
+    const held = evicted.size ? needed() : new Set<string>()
+    for (const prefix of evicted)
+      if (!held.has(Path.basename(prefix)) && (await drop(prefix))) evicted.delete(prefix)
     claimAt = 0
     frees++
     signal()

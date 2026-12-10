@@ -2576,6 +2576,7 @@ async function main(): Promise<void> {
       const late = new WebSocket(session.replace(/^http/, 'ws') + '/hands/late', [
         'bearer',
         ((await minted.json()) as { token: string }).token,
+        'zstd-stream',
       ])
       await new Promise((resolve, reject) => {
         late.addEventListener('open', resolve)
