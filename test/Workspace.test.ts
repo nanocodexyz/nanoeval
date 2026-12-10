@@ -2164,6 +2164,33 @@ test('Run.drive caps consecutive retryable failures in verify phase with exponen
   db.close()
 })
 
+test('isPrunedSitePackagePath keeps all music21 Python modules and prunes only non-code data assets', () => {
+  const kept = [
+    'music21/__init__.py',
+    'music21/converter/__init__.py',
+    'music21/musicxml/xmlToM21.py',
+    'music21/analysis/discrete.py',
+    'music21/key.py',
+    'music21/corpus/__init__.py',
+    'music21/scale/__init__.py',
+    'music21/audioSearch/__init__.py',
+    'music21/languageExcerpts/__init__.py',
+    'music21/omr/__init__.py',
+  ]
+  for (const rel of kept) assert.equal(Workspace.isPrunedSitePackagePath(rel), false, rel)
+
+  const pruned = [
+    'music21/corpus/bach/bwv66.6.mxl',
+    'music21/scale/scala/scl/12tet.scl',
+    'music21/audioSearch/recording.wav',
+    'music21/languageExcerpts/naturalLanguageObjects.txt',
+    'music21/omr/sample.xml',
+    'music21/__pycache__/key.cpython-312.pyc',
+    'music21-7.3.3.dist-info/RECORD',
+  ]
+  for (const rel of pruned) assert.equal(Workspace.isPrunedSitePackagePath(rel), true, rel)
+})
+
 test('Workspace.nextDriveRetry queues HTTP 503 isolate capacity backpressure past 12 retries until budget', () => {
   const capacityErr = Object.assign(
     new Error(

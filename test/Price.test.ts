@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { rerunConfig } from '../cli/nanoeval.ts'
 import * as Config from '../src/Config.ts'
+import * as Ledger from '../src/Ledger.ts'
 import * as Price from '../src/Price.ts'
+import type * as Sql from '../src/Sql.ts'
+import * as Runtime from './dst/Runtime.ts'
 
 test('a model price is three amounts in USD for a million tokens', () => {
   assert.deepEqual(Price.parse('@cf/zai-org/glm-5.3-flash=0.15,0.03,0.50'), [
@@ -167,4 +171,173 @@ test('a rerun keeps the list prices of its run unless its command names its own'
     second,
   )
   assert.equal(rerunConfig(own, { named: new Set(['rerun']), parent: own }).prices, undefined)
+})
+
+test('Price.of resolves verified default list rates for OpenAI and Claude models and respects overrides', () => {
+  assert.deepEqual(Price.of('gpt-6.2-astra', undefined), {
+    cachedUsd: 0.4,
+    inputUsd: 8,
+    outputUsd: 40,
+  })
+  assert.deepEqual(Price.of('gpt-6.2-sol', undefined), {
+    cachedUsd: 0.1,
+    inputUsd: 2,
+    outputUsd: 10,
+  })
+  assert.deepEqual(Price.of('gpt-6-sol', undefined), {
+    cachedUsd: 0.1,
+    inputUsd: 2,
+    outputUsd: 10,
+  })
+  assert.deepEqual(Price.of('gpt-6-terra', undefined), {
+    cachedUsd: 0.05,
+    inputUsd: 1,
+    outputUsd: 5,
+  })
+  assert.deepEqual(Price.of('claude-sonnet-5-5', undefined), {
+    cachedUsd: 0.1,
+    inputUsd: 2,
+    outputUsd: 10,
+    writeUsd: { fiveMinutes: 2.5, oneHour: 4 },
+  })
+  assert.deepEqual(Price.of('claude-opus-5', undefined), {
+    cachedUsd: 0.5,
+    inputUsd: 5,
+    outputUsd: 25,
+    writeUsd: { fiveMinutes: 6.25, oneHour: 10 },
+  })
+  assert.deepEqual(Price.of('claude-opus-4-8', undefined), {
+    cachedUsd: 0.5,
+    inputUsd: 5,
+    outputUsd: 25,
+    writeUsd: { fiveMinutes: 6.25, oneHour: 10 },
+  })
+  const override = { cachedUsd: 0.25, inputUsd: 3, outputUsd: 15 }
+  assert.deepEqual(Price.of('gpt-6.2-astra', { 'gpt-6.2-astra': override }), override)
+})
+
+function makeStorage(): Runtime.SimStorage {
+  const db = new DatabaseSync(':memory:')
+  return {
+    deleteAlarm: async () => {},
+    deleteAll: async () => {},
+    getAlarm: async () => null,
+    setAlarm: async () => {},
+    sql: {
+      exec(query: string, ...bindings: unknown[]) {
+        const stmt = db.prepare(query)
+        const params = bindings as (string | number | Uint8Array | null)[]
+        const rows = stmt.columns().length
+          ? (stmt.all(...params) as Record<string, unknown>[])
+          : (stmt.run(...params), [])
+        return {
+          [Symbol.iterator]: () => rows[Symbol.iterator](),
+          one: () => rows[0]!,
+          raw: () => rows.map((row) => Object.values(row))[Symbol.iterator](),
+          rowsRead: rows.length,
+          rowsWritten: 0,
+          toArray: () => rows,
+        }
+      },
+    },
+    transactionSync: <T>(work: () => T) => work(),
+  }
+}
+
+test('Run.price applies Price.of uniformly across session harnesses, installed harnesses, fallbacks and judges', async () => {
+  const { worker } = await Runtime.loadWorker()
+  const ctx = {
+    id: { equals: () => true, name: 'run-prices', toString: () => 'run-prices' },
+    storage: makeStorage(),
+    waitUntil: () => {},
+  } as unknown as Runtime.SimDoState
+  const run = new worker.Run(ctx, {}) as unknown as {
+    price(input: {
+      attempt: string
+      path: string
+      provider: 'claude' | 'codex'
+      reported?: string
+    }): Price.Price | undefined
+    sql: Sql.Sql
+  }
+
+  const override = { cachedUsd: 0.2, inputUsd: 3, outputUsd: 12 }
+  const config = Config.parse({
+    agents: [
+      { id: 'cx', model: 'gpt-6.2-astra', provider: 'codex' },
+      { id: 'cl', model: 'claude-opus-5-5', provider: 'claude' },
+      { id: 'pi', model: 'gpt-6.2-sol', provider: 'nanocode-pi' },
+      { id: 'cli', model: 'gpt-6-sol', provider: 'codex-cli' },
+      { id: 'custom', model: 'gpt-6-terra', provider: 'codex' },
+    ],
+    attempts: 1,
+    budget: { sandboxUsd: 0 },
+    eval: { name: 'suite', version: 'a'.repeat(64) },
+    judge: { model: 'gpt-6-luna', provider: 'codex' },
+    limits: { attachSec: 30, claims: 1, leaseSec: 60, setupSec: 60, stepRetries: 0 },
+    name: 'price-test',
+    prices: { 'gpt-6-terra': override },
+    sandbox: {
+      backend: 'dir',
+      disks: 'keep',
+      max: 1,
+      network: 'host',
+      pollMs: 250,
+      provider: 'local',
+      slots: 1,
+    },
+  })
+  run.sql.run('INSERT INTO meta (key, value) VALUES (?, ?)', 'config', JSON.stringify(config))
+  Ledger.create(run.sql, [
+    { agent: 'cx', n: 1, task: 't1' },
+    { agent: 'cl', n: 1, task: 't1' },
+    { agent: 'pi', n: 1, task: 't1' },
+    { agent: 'cli', n: 1, task: 't1' },
+    { agent: 'custom', n: 1, task: 't1' },
+  ])
+  const rows = Ledger.all(run.sql)
+  const idOf = (agent: string) => rows.find((row) => row.agent === agent)!.id
+
+  assert.deepEqual(
+    run.price({ attempt: idOf('cx'), path: 'responses', provider: 'codex' }),
+    Price.listed['gpt-6.2-astra'],
+  )
+  assert.deepEqual(
+    run.price({ attempt: idOf('cl'), path: 'v1/messages', provider: 'claude' }),
+    Price.listed['claude-opus-5-5'],
+  )
+  assert.deepEqual(
+    run.price({
+      attempt: idOf('cl'),
+      path: 'v1/messages',
+      provider: 'claude',
+      reported: 'claude-opus-5',
+    }),
+    Price.listed['claude-opus-5'],
+  )
+  assert.deepEqual(
+    run.price({
+      attempt: idOf('cl'),
+      path: 'v1/messages',
+      provider: 'claude',
+      reported: 'claude-opus-4-8',
+    }),
+    Price.listed['claude-opus-4-8'],
+  )
+  assert.deepEqual(
+    run.price({ attempt: idOf('pi'), path: 'responses', provider: 'codex' }),
+    Price.listed['gpt-6.2-sol'],
+  )
+  assert.deepEqual(
+    run.price({ attempt: idOf('cli'), path: 'responses', provider: 'codex' }),
+    Price.listed['gpt-6-sol'],
+  )
+  assert.deepEqual(
+    run.price({ attempt: idOf('cx'), path: 'judge/responses', provider: 'codex' }),
+    Price.listed['gpt-6-luna'],
+  )
+  assert.deepEqual(
+    run.price({ attempt: idOf('custom'), path: 'responses', provider: 'codex' }),
+    override,
+  )
 })

@@ -176,7 +176,9 @@ export async function cancel(env: Env, name: string, requestId: string): Promise
   await response.body?.cancel()
 }
 
+const defaultEventPageBytes = 2 * 1024 * 1024
 const memoryLimitPattern = /Worker exceeded memory limit/i
+const minEventPageBytes = 64 * 1024
 
 function isMemoryLimitError(error: unknown): boolean {
   return error instanceof Error && memoryLimitPattern.test(error.message)
@@ -214,6 +216,7 @@ export async function events(
   const all: Atif.SessionEvent[] = []
   let after = 0
   let pageSize = Math.max(1, Number(env.EVENT_PAGE_SIZE) || 128)
+  let pageBytes = defaultEventPageBytes
   for (;;) {
     let page: {
       events: Atif.SessionEvent[]
@@ -222,6 +225,8 @@ export async function events(
     }
     for (;;) {
       const limit = pageSize
+      const maxBytes = pageBytes
+      const canShrink = limit > 1 || maxBytes > minEventPageBytes
       try {
         page = await retryable(
           async () =>
@@ -230,15 +235,20 @@ export async function events(
               has_more: boolean
               next_cursor: number
             }>(
-              await call(env, name, '/events?after=' + after + '&limit=' + limit),
+              await call(
+                env,
+                name,
+                '/events?after=' + after + '&limit=' + limit + '&max_bytes=' + maxBytes,
+              ),
               'reading events',
             ),
-          (error) => !(isMemoryLimitError(error) && limit > 1),
+          (error) => !(isMemoryLimitError(error) && canShrink),
         )
         break
       } catch (error) {
-        if (!isMemoryLimitError(error) || pageSize <= 1) throw error
+        if (!isMemoryLimitError(error) || !canShrink) throw error
         pageSize = Math.max(1, Math.floor(pageSize / 2))
+        pageBytes = Math.max(minEventPageBytes, Math.floor(pageBytes / 2))
       }
     }
     const telemetry = await retryable(async () =>
@@ -364,7 +374,9 @@ export declare namespace watch {
 }
 
 export async function remove(env: Env, name: string): Promise<void> {
-  await app(env).deleteSession(env, { account, name })
+  const hosted = app(env)
+  await hosted.evictSession({ account, name })
+  await hosted.deleteSession(env, { account, name })
 }
 
 export async function exec(

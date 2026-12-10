@@ -245,35 +245,21 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
       }
       let body = await request.arrayBuffer()
       if ((name === 'claude' || name === 'codex') && session && session.judge === undefined) {
-        let value: Record<string, unknown> | undefined
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(body)) as unknown
-          if (typeof parsed === 'object' && parsed !== null)
-            value = parsed as Record<string, unknown>
-        } catch {}
-        if (
-          value &&
-          (name === 'claude' ? Blocklist.searches(value) : Blocklist.codexSearches(value))
-        ) {
+        const filtered = await Blocklist.filterBody(body, name, async () => {
           const held = (await agentOf(env, session)) as Config.Agent & {
             webBlocklist?: Blocklist.List
           }
-          if (held.webBlocklist) {
-            const filtered =
-              name === 'claude'
-                ? Blocklist.anthropic(value, held.webBlocklist)
-                : Blocklist.codex(value, held.webBlocklist)
-            if ('refusal' in filtered)
-              return Response.json(
-                {
-                  type: 'error',
-                  error: { type: 'invalid_request_error', message: filtered.refusal },
-                },
-                { status: 400 },
-              )
-            body = new TextEncoder().encode(JSON.stringify(filtered.body)).buffer as ArrayBuffer
-          }
-        }
+          return held.webBlocklist
+        })
+        if ('refusal' in filtered)
+          return Response.json(
+            {
+              type: 'error',
+              error: { type: 'invalid_request_error', message: filtered.refusal },
+            },
+            { status: 400 },
+          )
+        body = filtered.body
       }
       if ((signed || login) && (name === 'claude' || name === 'codex')) {
         body = Proxy.planBody({
@@ -370,6 +356,7 @@ export function python(env: Env): Python.Options {
       : PythonSci.remote(service)
     : undefined
   return {
+    maxRetainBytes: 0,
     module: unbound,
     ...(sci ? { sci: { ...sci, mode: 'all' as const } } : {}),
   }
@@ -416,8 +403,6 @@ export const workspaces = App.create<Env>({
   },
 })
 
-type Destroy = () => Promise<Response>
-
 type Published = (scope: string, events: Atif.SessionEvent[], bytes: number[]) => void
 
 type Hosted = (typeof nanocode)['AgentSession']
@@ -429,60 +414,23 @@ function inherited<Method>(hosted: Hosted, input: { missing: string; name: strin
   return method as Method
 }
 
-const removed = { code: 1000, reason: 'session deleted' }
-
 const owner = 'owner'
 
 export const telemetryPath = '/internal/nanoeval-telemetry'
 
 function sessionOf(hosted: Hosted) {
-  const destroy = inherited<Destroy>(hosted, {
-    missing: 'delete a session in its object',
-    name: 'destroy',
-  })
   const publish = inherited<Published>(hosted, {
     missing: 'hand the events of a session to its object',
     name: 'published',
   })
   return class extends hosted {
-    private readonly closing = new Map<WebSocket, () => void>()
-    private detached: Promise<void> | undefined
     private open = true
     private readonly sql: Sql.Sql
-    private readonly streams = new Set<() => Promise<void>>()
 
     constructor(ctx: DurableObjectState, env: Env) {
       super(ctx, env)
       this.sql = Storage.sql(ctx)
       Sql.setup(this.sql, Telemetry.tables)
-    }
-
-    async destroy(): Promise<Response> {
-      this.detached ??= this.detach()
-      await this.detached
-      return destroy.call(this)
-    }
-
-    private async detach(): Promise<void> {
-      await Promise.all([...this.streams].map((end) => end()))
-      const closed = this.ctx.getWebSockets().map(
-        (socket) =>
-          new Promise<void>((resolve) => {
-            this.closing.set(socket, resolve)
-            try {
-              socket.close(removed.code, removed.reason)
-            } catch {
-              resolve()
-            }
-          }),
-      )
-      let stop = () => {}
-      const expired = new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, Number(this.env.REMOTE_TIMEOUT_MS))
-        stop = () => clearTimeout(timer)
-      })
-      await Promise.race([Promise.all(closed), expired])
-      stop()
     }
 
     published(scope: string, events: Atif.SessionEvent[], bytes: number[]): void {
@@ -498,7 +446,6 @@ function sessionOf(hosted: Hosted) {
     }
 
     override async fetch(request: Request): Promise<Response> {
-      if (this.detached) return Storage.json({ error: removed.reason }, 410)
       const url = new URL(request.url)
       if (url.pathname === telemetryPath && request.method === 'GET') {
         return Storage.json(
@@ -509,85 +456,65 @@ function sessionOf(hosted: Hosted) {
           }),
         )
       }
-      const response = await super.fetch(request)
-      if (response.body && response.headers.get('content-type') === 'text/event-stream')
-        return this.streamed(response)
-      return response
-    }
-
-    private streamed(response: Response): Response {
-      const { readable, writable } = new IdentityTransformStream()
-      const reader = response.body!.getReader()
-      const writer = writable.getWriter()
-      const end = () => reader.cancel().catch(() => {})
-      const copy = async () => {
-        for (;;) {
-          const chunk = await reader.read()
-          if (chunk.done) return writer.close()
-          await writer.write(chunk.value)
-        }
-      }
-      this.streams.add(end)
-      void copy()
-        .catch((error) => Promise.all([end(), writer.abort(error)]))
-        .catch(() => {})
-        .finally(() => this.streams.delete(end))
-      return new Response(readable, response)
-    }
-
-    override async webSocketClose(
-      socket: WebSocket,
-      code: number,
-      reason: string,
-      wasClean: boolean,
-    ): Promise<void> {
-      await super.webSocketClose?.(socket, code, reason, wasClean)
-      this.closing.get(socket)?.()
-    }
-
-    override async webSocketError(socket: WebSocket, error: unknown): Promise<void> {
-      await super.webSocketError?.(socket, error)
-      this.closing.get(socket)?.()
+      return super.fetch(request)
     }
   }
 }
 
 export const AgentSession = sessionOf(nanocode.AgentSession)
 
+let activeWorkspaceExec: Promise<void> = Promise.resolve()
+
+async function serializedWorkspaceExec<T>(work: () => Promise<T>): Promise<T> {
+  const previous = activeWorkspaceExec
+  let release!: () => void
+  activeWorkspaceExec = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await previous
+  try {
+    return await work()
+  } finally {
+    release()
+  }
+}
+
 export class WorkspaceSession extends sessionOf(workspaces.AgentSession) {
   override async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname !== Workspace.execPath) return super.fetch(request)
-    const exec = (await request.json()) as Workspace.Exec
-    const store = (this as unknown as { store: Contracts.SqlHost }).store
-    try {
-      return Response.json(
-        await Workspace.run({
-          exec,
-          fs: SqlFileSystem.create(store, { scope: owner }),
-          python: python(this.env),
-          readBlob: async (digest) => {
-            const response = await Blobs.serve(
-              new Request('https://blobs.internal/' + digest),
-              this.env,
-              digest,
-            )
-            if (!response.ok || !response.body) {
-              throw new Error(
-                'the blob ' +
-                  digest +
-                  ' answered ' +
-                  response.status +
-                  ': ' +
-                  (await response.text()),
+    return serializedWorkspaceExec(async () => {
+      const exec = (await request.json()) as Workspace.Exec
+      const store = (this as unknown as { store: Contracts.SqlHost }).store
+      try {
+        return Response.json(
+          await Workspace.run({
+            exec,
+            fs: SqlFileSystem.create(store, { scope: owner }),
+            python: python(this.env),
+            readBlob: async (digest) => {
+              const response = await Blobs.serve(
+                new Request('https://blobs.internal/' + digest),
+                this.env,
+                digest,
               )
-            }
-            return response.body
-          },
-        }),
-      )
-    } catch (error) {
-      const status = Workspace.isTransientRuntimeError(error) ? 503 : 500
-      return Storage.json({ error: Storage.message(error) }, status)
-    }
+              if (!response.ok || !response.body) {
+                throw new Error(
+                  'the blob ' +
+                    digest +
+                    ' answered ' +
+                    response.status +
+                    ': ' +
+                    (await response.text()),
+                )
+              }
+              return response.body
+            },
+          }),
+        )
+      } catch (error) {
+        const status = Workspace.isTransientRuntimeError(error) ? 503 : 500
+        return Storage.json({ error: Storage.message(error) }, status)
+      }
+    })
   }
 }

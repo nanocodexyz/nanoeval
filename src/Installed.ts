@@ -64,6 +64,7 @@ export const kinds: readonly Kind[] = [
 ]
 
 export const events = 'agent/events.jsonl'
+export const summary = 'agent/summary.json'
 export const instruction = 'agent/instruction.md'
 export const tokenVariable = 'NANOEVAL_AGENT_TOKEN'
 
@@ -1043,6 +1044,45 @@ const fxStops = [
 
 export function stopped(kind: Kind, said: string): boolean {
   return kind === 'fx' && fxStops.some((stop) => said.includes(stop))
+}
+
+export function compactEvents(kind: Kind, raw: Uint8Array): Uint8Array {
+  if (kind !== 'pi') return raw
+  const kept: string[] = []
+  for (const line of new TextDecoder().decode(raw).split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      const parsed = JSON.parse(trimmed) as { type?: unknown }
+      if (parsed.type === 'message_update' || parsed.type === 'tool_execution_update') continue
+    } catch {
+      // Keep non-JSON lines intact for diagnostics.
+    }
+    kept.push(line)
+  }
+  return new TextEncoder().encode(kept.length > 0 ? kept.join('\n') + '\n' : '')
+}
+
+export function parseSummary(raw: string | undefined): Summary | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (typeof parsed !== 'object' || parsed === null) return undefined
+    const toolCalls = parsed['toolCalls']
+    if (typeof toolCalls !== 'number' || !Number.isInteger(toolCalls) || toolCalls < 0)
+      return undefined
+    const costUsd = parsed['costUsd']
+    if (costUsd !== undefined && (typeof costUsd !== 'number' || !Number.isFinite(costUsd)))
+      return undefined
+    return {
+      costUsd,
+      error: typeof parsed['error'] === 'string' ? parsed['error'] : undefined,
+      message: typeof parsed['message'] === 'string' ? parsed['message'] : '',
+      toolCalls,
+    }
+  } catch {
+    return undefined
+  }
 }
 
 export function summarize(kind: Kind, stream: string): Summary {

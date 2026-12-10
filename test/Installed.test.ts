@@ -2128,3 +2128,78 @@ test('fx stopping its own tool loop is told from a failed turn', () => {
   assert.equal(Installed.stopped('fx', 'fx ask: provider returned 401 Unauthorized\n'), false)
   assert.equal(Installed.stopped('opencode', tail), false)
 })
+
+test('compactEvents strips pi streaming deltas while preserving summarize and trajectory', () => {
+  const lines = [
+    JSON.stringify({ id: 'pi-sess', type: 'session' }),
+    JSON.stringify({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: 'a'.repeat(500) },
+    }),
+    JSON.stringify({
+      type: 'tool_execution_update',
+      toolCallId: 't1',
+      partialResult: { content: 'partial' },
+    }),
+    JSON.stringify({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        model: 'gpt-6.2-sol',
+        content: [
+          { type: 'toolCall', id: 't1', name: 'bash', arguments: { command: 'ls' } },
+          { type: 'text', text: 'Done.' },
+        ],
+        usage: { input: 100, output: 20, cacheRead: 80, cacheWrite: 0 },
+      },
+    }),
+    JSON.stringify({
+      type: 'tool_execution_end',
+      toolCallId: 't1',
+      isError: false,
+      result: { content: 'ok' },
+    }),
+  ]
+  const raw = Buffer.from(lines.join('\n') + '\n', 'utf8')
+  const compacted = Installed.compactEvents('pi', raw)
+  const compactedText = new TextDecoder().decode(compacted)
+  assert.ok(compacted.length < raw.length)
+  assert.equal(compactedText.includes('message_update'), false)
+  assert.equal(compactedText.includes('tool_execution_update'), false)
+  assert.deepEqual(
+    Installed.summarize('pi', compactedText),
+    Installed.summarize('pi', raw.toString('utf8')),
+  )
+  const usage = {
+    cacheWriteTokens: 0,
+    cachedTokens: 80,
+    costUsd: undefined,
+    inputTokens: 180,
+    modelCalls: 1,
+    outputTokens: 20,
+    toolCalls: 1,
+  }
+  const opts = { model: 'gpt-6.2-sol', name: 'pi', session: 'pi-sess', version: '1.8.0' }
+  assert.deepEqual(
+    Installed.trajectory('pi', { stream: compactedText, usage }, opts),
+    Installed.trajectory('pi', { stream: raw.toString('utf8'), usage }, opts),
+  )
+  // Non-pi streams are returned unchanged.
+  assert.equal(Installed.compactEvents('claude-code', raw), raw)
+})
+
+test('parseSummary validates recorded installed summary JSON and rejects malformed input', () => {
+  assert.deepEqual(
+    Installed.parseSummary(JSON.stringify({ costUsd: 1.25, message: 'done', toolCalls: 42 })),
+    { costUsd: 1.25, error: undefined, message: 'done', toolCalls: 42 },
+  )
+  assert.deepEqual(
+    Installed.parseSummary(JSON.stringify({ error: 'boom', message: '', toolCalls: 0 })),
+    { costUsd: undefined, error: 'boom', message: '', toolCalls: 0 },
+  )
+  assert.equal(Installed.parseSummary(undefined), undefined)
+  assert.equal(Installed.parseSummary('not json'), undefined)
+  assert.equal(Installed.parseSummary(JSON.stringify({ toolCalls: -1 })), undefined)
+  assert.equal(Installed.parseSummary(JSON.stringify({ toolCalls: 1.5 })), undefined)
+  assert.equal(Installed.parseSummary(JSON.stringify({ costUsd: 'bad', toolCalls: 1 })), undefined)
+})

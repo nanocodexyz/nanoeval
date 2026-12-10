@@ -317,13 +317,32 @@ let scriptedCalls = 0
 let answered = 0
 let lapseAnswers = 0
 let parked = false
+let parkedToolId: string | undefined
 let hungUp = false
 let freed = false
 let waiting = 0
+let isReleased = false
 let release = () => {}
 const released = new Promise<void>((resolve) => {
-  release = resolve
+  release = () => {
+    isReleased = true
+    resolve()
+  }
 })
+
+function lastToolResultId(messages: unknown): string | undefined {
+  if (!Array.isArray(messages)) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const content = (messages[i] as { content?: unknown } | null)?.content
+    if (!Array.isArray(content)) continue
+    for (let j = content.length - 1; j >= 0; j--) {
+      const block = content[j] as { tool_use_id?: unknown; type?: unknown } | null
+      if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string')
+        return block.tool_use_id
+    }
+  }
+  return undefined
+}
 
 function fake(
   path: string,
@@ -908,7 +927,26 @@ function scripted(
         ? 'wrong'
         : 'nanoeval'
       : undefined
-  const answered = reply !== undefined || text.includes('"tool_result"')
+  const blocks = (Array.isArray(body.messages) ? body.messages : []).flatMap(
+    (message: { content?: unknown; role?: string }): Record<string, any>[] =>
+      typeof message.content === 'string'
+        ? [{ role: message.role, text: message.content, type: 'text' }]
+        : ((message.content ?? []) as Record<string, any>[]).map((block) => ({
+            ...block,
+            role: message.role,
+          })),
+  )
+  const toolOutputs = blocks
+    .filter((block) => block['type'] === 'tool_result')
+    .map((block) =>
+      typeof block['content'] === 'string'
+        ? block['content']
+        : ((block['content'] ?? []) as { text?: string }[]).map((part) => part.text ?? '').join(''),
+    )
+  const answered =
+    reply !== undefined ||
+    toolOutputs.some((output) => !output.includes('outcome unknown')) ||
+    toolOutputs.length >= 3
   const solution = solutions.find(([marker]) => text.includes(marker))
   if (!solution && reply === undefined)
     throw new Error('the scripted model has no solution for this prompt')
@@ -932,29 +970,12 @@ function scripted(
       exec: body.tools?.find((tool) => tool.name === 'exec')?.description,
       received: JSON.stringify(Array.isArray(body.messages) ? body.messages.at(-1) : null),
     })
-  const blocks = (Array.isArray(body.messages) ? body.messages : []).flatMap(
-    (message: { content?: unknown; role?: string }): Record<string, any>[] =>
-      typeof message.content === 'string'
-        ? [{ role: message.role, text: message.content, type: 'text' }]
-        : ((message.content ?? []) as Record<string, any>[]).map((block) => ({
-            ...block,
-            role: message.role,
-          })),
-  )
   const kin = subagent
     ? family({
         calls: blocks
           .filter((block) => block['type'] === 'tool_use')
           .map((block) => JSON.stringify(block['input'])),
-        outputs: blocks
-          .filter((block) => block['type'] === 'tool_result')
-          .map((block) =>
-            typeof block['content'] === 'string'
-              ? block['content']
-              : ((block['content'] ?? []) as { text?: string }[])
-                  .map((part) => part.text ?? '')
-                  .join(''),
-          ),
+        outputs: toolOutputs,
         prompts: blocks
           .filter((block) => block['type'] === 'text' && block['role'] === 'user')
           .map((block) => String(block['text'])),
@@ -1303,17 +1324,30 @@ async function modelEndpoint(): Promise<{ close(): void; url: string | undefined
               : codex && (direct || branching || preflighted)
                 ? responses(body)
                 : scripted(body, turnLost ? MockGateway.modelUsd['/v1/messages'] : undefined)
+        const toolId = body.fake_cli ? undefined : lastToolResultId(body.messages)
+        const repark =
+          shared && !isReleased && parkedToolId !== undefined && toolId === parkedToolId
         if (
-          (shared || stopped || turnLost || underAgent) &&
-          !parked &&
-          !body.model?.includes('sonnet') &&
-          (body.fake_cli || JSON.stringify(body.messages ?? []).includes('"tool_result"'))
+          repark ||
+          ((shared || stopped || turnLost || underAgent) &&
+            !parked &&
+            !body.model?.includes('sonnet') &&
+            (body.fake_cli || toolId !== undefined))
         ) {
-          parked = true
-          const closed = new Promise<true>((resolve) => response.once('close', () => resolve(true)))
-          hungUp = (await Promise.race([closed, released])) === true
+          let isClosed = false
+          const closed = new Promise<true>((resolve) =>
+            response.once('close', () => {
+              isClosed = true
+              resolve(true)
+            }),
+          )
+          if (!repark) {
+            parked = true
+            parkedToolId = toolId
+            hungUp = (await Promise.race([closed, released])) === true
+          }
           await released
-          if (!shared) {
+          if (!shared || isClosed || response.destroyed || response.writableEnded) {
             response.destroy()
             return
           }
@@ -2624,7 +2658,10 @@ async function main(): Promise<void> {
             const entry = JSON.parse(line) as { event: { event?: { type: string }; type?: string } }
             return entry.event.event?.type ?? entry.event.type
           })
-        if (types.at(-1) === 'tool.result' && !types.includes('result')) {
+        if (
+          (types.at(-1) === 'tool.result' || types.at(-1) === 'tool.call') &&
+          !types.includes('result')
+        ) {
           waiting.push(row['id'])
           console.log(
             'shared: ' +
@@ -2639,7 +2676,7 @@ async function main(): Promise<void> {
       assert.equal(
         waiting.length,
         1,
-        'the events of the row whose model request is parked end with the result of its tool',
+        'the events of the row whose model request is parked end with its tool call or result',
       )
       const [id] = waiting
       const detail = await api.attempt(run, id!)

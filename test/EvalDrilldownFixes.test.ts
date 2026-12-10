@@ -281,81 +281,108 @@ test('Harness.events adaptively halves page size on Worker exceeded memory limit
   )
 })
 
-test('reconcileTurnRead reconciles stale running status against persisted Session DO turn_report', async () => {
-  const { worker } = await Runtime.loadWorker()
-  const reconcileTurnRead = (
-    worker as unknown as {
-      reconcileTurnRead: (
-        request: Request,
-        target: { env: unknown; pending: Promise<Response> },
-      ) => Promise<Response>
-    }
-  ).reconcileTurnRead
-  const readOpenCalls: Array<{ request_id?: string; scope: string }> = []
-  let persistedReport: string | undefined = JSON.stringify({
-    ok: { message: 'done' },
-    request_id: 'attempt',
-    status: 'completed',
-  })
-  let shouldThrow = false
-
+test('Harness.events sends max_bytes and halves it alongside limit down to 64 KiB on memory limit retries', async () => {
+  const { harness } = await Runtime.loadWorker()
+  const requests: Array<{ limit: number; maxBytes: number }> = []
+  const sampleEvents = [
+    {
+      created_at: 1,
+      event: { event: { type: 'run.started' }, source: 'agent' },
+      request_id: 'req-1',
+      seq: 1,
+    },
+    {
+      created_at: 2,
+      event: { event: { type: 'turn.ended' }, source: 'agent' },
+      request_id: 'req-1',
+      seq: 2,
+    },
+  ]
   const env = {
+    ACCESS_TOKEN: 'tok',
+    EVENT_PAGE_SIZE: '128',
+    SELF: {
+      async fetch(request: Request) {
+        const url = new URL(request.url)
+        if (url.pathname.includes('/turns/')) {
+          return Response.json({ request_id: 'req-1', status: 'completed' })
+        }
+        if (url.pathname.endsWith('/events')) {
+          const after = Number(url.searchParams.get('after') ?? '0')
+          const limit = Number(url.searchParams.get('limit') ?? '0')
+          const maxBytes = Number(url.searchParams.get('max_bytes') ?? '0')
+          requests.push({ limit, maxBytes })
+          if (maxBytes > 64 * 1024 || limit > 4) throw new Error('Worker exceeded memory limit.')
+          const slice = sampleEvents.filter((event) => event.seq > after).slice(0, limit)
+          const next = slice.length ? slice.at(-1)!.seq : after
+          return Response.json({
+            events: slice,
+            has_more: next < sampleEvents.at(-1)!.seq,
+            next_cursor: next,
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    },
     SESSIONS: {
-      idFromName: (name: string) => name,
       get: () => ({
-        async readOpen(request: { request_id?: string; scope: string }) {
-          readOpenCalls.push(request)
-          if (shouldThrow) throw new Error('transient do error')
-          return persistedReport === undefined ? {} : { turn_report: persistedReport }
+        async fetch() {
+          return Response.json([])
         },
       }),
+      idFromName: (name: string) => name,
     },
-  }
+  } as unknown as Parameters<typeof harness.events>[0]
 
-  const req = new Request('https://nanoeval.internal/sessions/sess-zombie/turns/attempt')
-  const reconciled = (await (
-    await reconcileTurnRead(req, {
-      env,
-      pending: Promise.resolve(Response.json({ request_id: 'attempt', status: 'running' })),
-    })
-  ).json()) as { ok?: { message?: string }; status: string }
-  assert.equal(reconciled.status, 'completed')
-  assert.equal(reconciled.ok?.message, 'done')
-  assert.deepEqual(readOpenCalls, [{ request_id: 'attempt', scope: 'owner' }])
+  const events = await harness.events(env, 'sess-bytes', 'req-1')
+  assert.equal(events.length, 2)
+  assert.deepEqual(requests, [
+    { limit: 128, maxBytes: 2 * 1024 * 1024 },
+    { limit: 64, maxBytes: 1024 * 1024 },
+    { limit: 32, maxBytes: 512 * 1024 },
+    { limit: 16, maxBytes: 256 * 1024 },
+    { limit: 8, maxBytes: 128 * 1024 },
+    { limit: 4, maxBytes: 64 * 1024 },
+  ])
 
-  persistedReport = undefined
-  const stillRunning = (await (
-    await reconcileTurnRead(req, {
-      env,
-      pending: Promise.resolve(Response.json({ request_id: 'attempt', status: 'running' })),
-    })
-  ).json()) as { status: string }
-  assert.equal(stillRunning.status, 'running')
+  const singleLimitRequests: Array<{ limit: number; maxBytes: number }> = []
+  const singleLimitEnv = {
+    ...env,
+    EVENT_PAGE_SIZE: '1',
+    SELF: {
+      async fetch(request: Request) {
+        const url = new URL(request.url)
+        if (url.pathname.includes('/turns/')) {
+          return Response.json({ request_id: 'req-1', status: 'completed' })
+        }
+        if (url.pathname.endsWith('/events')) {
+          const after = Number(url.searchParams.get('after') ?? '0')
+          const limit = Number(url.searchParams.get('limit') ?? '0')
+          const maxBytes = Number(url.searchParams.get('max_bytes') ?? '0')
+          singleLimitRequests.push({ limit, maxBytes })
+          if (maxBytes > 256 * 1024) throw new Error('Worker exceeded memory limit.')
+          const slice = sampleEvents.filter((event) => event.seq > after).slice(0, limit)
+          const next = slice.length ? slice.at(-1)!.seq : after
+          return Response.json({
+            events: slice,
+            has_more: next < sampleEvents.at(-1)!.seq,
+            next_cursor: next,
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    },
+  } as unknown as Parameters<typeof harness.events>[0]
 
-  shouldThrow = true
-  const fallbackRunning = (await (
-    await reconcileTurnRead(req, {
-      env,
-      pending: Promise.resolve(Response.json({ request_id: 'attempt', status: 'running' })),
-    })
-  ).json()) as { status: string }
-  assert.equal(fallbackRunning.status, 'running')
-
-  const callsBeforeSkipped = readOpenCalls.length
-  const directCompleted = (await (
-    await reconcileTurnRead(req, {
-      env,
-      pending: Promise.resolve(Response.json({ request_id: 'attempt', status: 'completed' })),
-    })
-  ).json()) as { status: string }
-  assert.equal(directCompleted.status, 'completed')
-
-  const unauthorized = await reconcileTurnRead(req, {
-    env,
-    pending: Promise.resolve(Response.json({ error: 'unauthorized' }, { status: 401 })),
-  })
-  assert.equal(unauthorized.status, 401)
-  assert.equal(readOpenCalls.length, callsBeforeSkipped)
+  const singleEvents = await harness.events(singleLimitEnv, 'sess-bytes-single', 'req-1')
+  assert.equal(singleEvents.length, 2)
+  assert.deepEqual(singleLimitRequests, [
+    { limit: 1, maxBytes: 2 * 1024 * 1024 },
+    { limit: 1, maxBytes: 1024 * 1024 },
+    { limit: 1, maxBytes: 512 * 1024 },
+    { limit: 1, maxBytes: 256 * 1024 },
+    { limit: 1, maxBytes: 256 * 1024 },
+  ])
 })
 
 test('Config.verifyBudgetSec and Config.rowSec include separate.collect hook timeouts', () => {

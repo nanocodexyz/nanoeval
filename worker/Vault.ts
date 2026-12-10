@@ -1,62 +1,79 @@
-import { DurableObject } from 'cloudflare:workers'
-import { Egress } from 'nanocode-ts/plans/cloudflare'
+import { Egress, PlanVault as BasePlanVault } from 'nanocode-ts/plans/cloudflare'
 import * as Plans from '../src/Plans.ts'
-import * as Sql from '../src/Sql.ts'
 import { account, type Env } from './Env.ts'
 import * as Storage from './Storage.ts'
 
 type Provider = Parameters<Plans.Account['inject']>[0]
 
-export class PlanVault extends DurableObject<Env> {
-  private opened: Promise<Plans.Account> | undefined
+type VaultEnv = Env & { PLAN_SECRET: string }
+
+export class PlanVault extends BasePlanVault<VaultEnv> {
+  private custom: Promise<Plans.Account> | undefined
 
   constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, env)
-    Sql.setup(Storage.sql(ctx), Plans.tables)
+    super(ctx, { ...env, PLAN_SECRET: env.PLAN_SECRET ?? '' })
   }
 
-  private plans(): Promise<Plans.Account> {
-    return (this.opened ??= Plans.account({
+  private overridden(): Promise<Plans.Account> | undefined {
+    if (!this.env.CLAUDE_PLAN_URL) return undefined
+    return (this.custom ??= Plans.account({
       secret: this.env.PLAN_SECRET ?? '',
       sql: Storage.sql(this.ctx),
-      ...(this.env.CLAUDE_PLAN_URL ? { url: this.env.CLAUDE_PLAN_URL } : {}),
+      url: this.env.CLAUDE_PLAN_URL,
     }).catch((error: unknown) => {
-      this.opened = undefined
+      this.custom = undefined
       throw error
     }))
   }
 
-  async complete(options: Parameters<Plans.Account['complete']>[0]) {
-    return (await this.plans()).complete(options)
+  override async complete(options: Parameters<Plans.Account['complete']>[0]) {
+    const custom = this.overridden()
+    return custom ? (await custom).complete(options) : super.complete(options)
   }
 
-  async inject(provider: Provider) {
-    return (await this.plans()).inject(provider)
+  override async inject(provider: Provider) {
+    const custom = this.overridden()
+    return custom ? (await custom).inject(provider) : super.inject(provider)
   }
 
-  async rejected(provider: Provider, options: Parameters<Plans.Account['rejected']>[1]) {
-    return (await this.plans()).rejected(provider, options)
+  override async rejected(provider: Provider, options: Parameters<Plans.Account['rejected']>[1]) {
+    const custom = this.overridden()
+    return custom ? (await custom).rejected(provider, options) : super.rejected(provider, options)
   }
 
-  async signIn(options: Parameters<Plans.Account['signIn']>[0]) {
-    return (await this.plans()).signIn(options)
+  override async signIn(options: Parameters<Plans.Account['signIn']>[0]) {
+    const custom = this.overridden()
+    return custom ? (await custom).signIn(options) : super.signIn(options)
   }
 
-  async signOut(options: Parameters<Plans.Account['signOut']>[0]) {
-    return (await this.plans()).signOut(options)
+  override async signOut(options: Parameters<Plans.Account['signOut']>[0]) {
+    const custom = this.overridden()
+    if (custom) return (await custom).signOut(options)
+    try {
+      await super.signOut(options)
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('does not open with this key'))
+        throw error
+      Storage.sql(this.ctx).run(
+        'DELETE FROM plan_records WHERE key = ?',
+        'plans:owner:' + options.provider,
+      )
+    }
   }
 
-  async signedIn(provider: Provider) {
-    return (await this.plans()).signedIn(provider)
+  override async signedIn(provider: Provider) {
+    const custom = this.overridden()
+    return custom ? (await custom).signedIn(provider) : super.signedIn(provider)
   }
 
-  async status() {
-    return (await this.plans()).status()
+  override async status() {
+    const custom = this.overridden()
+    return custom ? (await custom).status() : super.status()
   }
 
   async unusable(): Promise<string | undefined> {
     try {
-      await (await this.plans()).inject('claude')
+      await this.inject('claude')
       return undefined
     } catch (error) {
       return error instanceof Error ? error.message : String(error)

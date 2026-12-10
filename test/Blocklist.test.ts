@@ -205,3 +205,65 @@ test('codex web search tools are stripped under a web blocklist and forced searc
   assert.ok('refusal' in refused)
   assert.ok(refused.refusal.startsWith(Blocklist.message))
 })
+
+test('filterBody inspects and splices tools without JSON-parsing large messages', async () => {
+  const bigBase64 = 'B'.repeat(2_000_000)
+  const makeBuf = (value: unknown) =>
+    new TextEncoder().encode(JSON.stringify(value)).buffer as ArrayBuffer
+  const origParse = JSON.parse
+  let maxParsedLen = 0
+  JSON.parse = ((
+    text: string,
+    reviver?: (this: unknown, key: string, value: unknown) => unknown,
+  ) => {
+    maxParsedLen = Math.max(maxParsedLen, text.length)
+    return origParse(text, reviver)
+  }) as typeof JSON.parse
+  try {
+    let loaded = 0
+    const plainBuf = makeBuf({
+      model: 'claude-opus-5-5',
+      messages: [
+        { role: 'user', content: [{ type: 'image', source: { type: 'base64', data: bigBase64 } }] },
+      ],
+      tools: [{ name: 'exec', description: 'run code' }],
+    })
+    const plainRes = await Blocklist.filterBody(plainBuf, 'claude', async () => {
+      loaded++
+      return list
+    })
+    assert.ok('body' in plainRes)
+    assert.strictEqual(plainRes.body, plainBuf)
+    assert.equal(loaded, 0)
+    assert.ok(maxParsedLen < 10_000, 'expected tools-only parse, parsed ' + maxParsedLen)
+
+    maxParsedLen = 0
+    const searchBuf = makeBuf({
+      model: 'claude-opus-5-5',
+      messages: [
+        { role: 'user', content: [{ type: 'image', source: { type: 'base64', data: bigBase64 } }] },
+      ],
+      tools: [
+        { name: 'exec', description: 'run code' },
+        { name: 'web_search', type: 'web_search_20250305' },
+      ],
+    })
+    const filtered = await Blocklist.filterBody(searchBuf, 'claude', async () => {
+      loaded++
+      return list
+    })
+    assert.ok('body' in filtered)
+    assert.equal(loaded, 1)
+    assert.ok(maxParsedLen < 10_000, 'expected tools-only parse on splice, parsed ' + maxParsedLen)
+    const decoded = origParse(new TextDecoder().decode(filtered.body)) as Record<string, unknown>
+    const toolsArr = decoded['tools'] as Array<Record<string, unknown>>
+    assert.deepEqual(toolsArr[1]!['blocked_domains'], list)
+    assert.equal(
+      (decoded['messages'] as Array<{ content: Array<{ source: { data: string } }> }>)[0]!
+        .content[0]!.source.data.length,
+      bigBase64.length,
+    )
+  } finally {
+    JSON.parse = origParse
+  }
+})

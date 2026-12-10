@@ -165,7 +165,7 @@ export function cost(attempt: Result.Attempt, prices: Price.List = {}): Cost | u
       : { basis: 'none', usd: 0 }
   if (usage.costUsd !== undefined) return { basis: 'recorded', usd: usage.costUsd }
   if (!(usage.modelCalls > 0)) return { basis: 'none', usd: 0 }
-  const price = prices[attempt.agent.model]
+  const price = Price.of(attempt.agent.model, prices)
   return price ? { basis: 'list', usd: Price.usd(price, usage) } : undefined
 }
 
@@ -459,7 +459,7 @@ export function costs(card: Card): string {
         ' not recorded).',
     ),
     ...listed.map((model) => {
-      const price = card.prices![model]!
+      const price = Price.of(model, card.prices ?? undefined)!
       return (
         'List price of ' +
         model +
