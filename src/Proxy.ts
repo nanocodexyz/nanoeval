@@ -486,17 +486,28 @@ export function delivers(value: Record<string, any>): boolean {
   })
 }
 
+export function progressed(value: Record<string, any>): boolean {
+  const type = value['type']
+  if (typeof type === 'string') return type !== 'ping'
+  return Array.isArray(value['choices']) && value['choices'].length > 0
+}
+
 export function meter(
   provider: Provider,
   options: { cost?: false } = {},
 ): {
+  complete(): boolean
   delivered(): boolean
+  progress(): number
   push(chunk: string): void
   usage(): Usage | undefined
 } {
   const costed = options.cost !== false
   let delivered = false
+  let ended = false
   let pending = ''
+  let progress = 0
+  let started = false
   let whole = ''
   let stream = false
   let found: Usage | undefined
@@ -590,16 +601,37 @@ export function meter(
   const line = (text: string) => {
     if (!text.startsWith('data:')) return
     stream = true
+    const payload = text.slice('data:'.length).trim()
+    if (payload === '[DONE]') {
+      ended = true
+      progress++
+      return
+    }
     try {
-      const value = JSON.parse(text.slice('data:'.length)) as unknown
+      const value = JSON.parse(payload) as unknown
       if (typeof value === 'object' && value !== null) {
-        if (!delivered) delivered = delivers(value as Record<string, any>)
-        read(value as Record<string, any>)
+        const record = value as Record<string, any>
+        const type = record['type']
+        if (type === 'message_start' || type === 'response.created') started = true
+        if (
+          type === 'message_delta' ||
+          type === 'message_stop' ||
+          type === 'response.completed' ||
+          type === 'response.incomplete' ||
+          type === 'response.failed' ||
+          type === 'error'
+        )
+          ended = true
+        if (progressed(record)) progress++
+        if (!delivered) delivered = delivers(record)
+        read(record)
       }
     } catch {}
   }
   return {
+    complete: () => !started || ended,
     delivered: () => delivered,
+    progress: () => progress,
     push(chunk) {
       if (!stream) whole += chunk
       pending += chunk

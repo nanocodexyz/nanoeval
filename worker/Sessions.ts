@@ -23,6 +23,12 @@ import * as Storage from './Storage.ts'
 import * as WorkersAi from './WorkersAi.ts'
 import * as Vault from './Vault.ts'
 
+function positiveInt(value?: string): number | undefined {
+  if (value === undefined) return undefined
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined
+}
+
 export async function authorized(request: Request, env: Env): Promise<boolean> {
   const header = request.headers.get('authorization') ?? ''
   if (!env.ACCESS_TOKEN || !header.startsWith('Bearer ')) return false
@@ -268,6 +274,9 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
           provider: name,
         })
       }
+      const streamIdleMs = positiveInt(
+        env.MODEL_STREAM_IDLE_MS ?? (bound as Env).MODEL_STREAM_IDLE_MS,
+      )
       const relay = (to: { headers: Headers; retry?: boolean; url: string }) =>
         Meter.relay({
           body,
@@ -283,6 +292,7 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
           method: request.method,
           provider: name,
           signal: request.signal,
+          ...(streamIdleMs === undefined ? {} : { streamIdleMs }),
           url: to.url,
         })
       if (!signed && !login) return relay({ headers, url: target })
@@ -305,10 +315,17 @@ export const egress: NonNullable<App.create.Options<Env>['egress']> = (env) =>
     },
   })
 
+const isolateMemoryBudgetBytes = positiveInt((bound as Env).ISOLATE_MEMORY_BUDGET_BYTES)
+const maxConcurrentActiveRuntimes = positiveInt((bound as Env).MAX_CONCURRENT_ACTIVE_RUNTIMES)
+const modelStreamIdleMs = positiveInt((bound as Env).MODEL_STREAM_IDLE_MS)
+
 const options: App.create.Options<Env> = {
   authenticate: async (request, env) => ((await authorized(request, env)) ? account : null),
   durableSubagents: true,
   egress,
+  ...(isolateMemoryBudgetBytes === undefined ? {} : { isolateMemoryBudgetBytes }),
+  ...(maxConcurrentActiveRuntimes === undefined ? {} : { maxConcurrentActiveRuntimes }),
+  ...(modelStreamIdleMs === undefined ? {} : { modelStreamIdleMs }),
   limits: async (opened, env): Promise<Opened> => {
     const session = Proxy.session(opened.authority.session_name ?? '')
     const agent = session && session.judge === undefined ? await agentOf(env, session) : undefined

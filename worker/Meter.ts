@@ -192,15 +192,25 @@ async function forwarded(
     const decoder = new TextDecoder()
     let settled = false
     const streamed = upstream.headers.get('content-type')?.includes('text/event-stream') ?? false
+    const streamIdleMs =
+      streamed &&
+      input.streamIdleMs !== undefined &&
+      Number.isFinite(input.streamIdleMs) &&
+      input.streamIdleMs > 0
+        ? Math.floor(input.streamIdleMs)
+        : undefined
     let firstByteMs: number | undefined
     let firstDeltaMs: number | undefined
     const captureError = upstream.status >= 400
     let errorText = ''
+    let streamError: string | undefined
+    let lastProgress = 0
+    let lastProgressAt = Date.now()
     const settle = async () => {
       if (settled) return
       settled = true
       const usage = meter.usage()
-      const error = captureError ? errorExcerpt(errorText) : undefined
+      const error = captureError ? errorExcerpt(errorText) : streamError
       await hooks.settle({
         at,
         ...(error ? { error } : {}),
@@ -214,6 +224,39 @@ async function forwarded(
       })
     }
     const reader = upstream.body.getReader()
+    const readNext = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+      if (streamIdleMs === undefined) return reader.read()
+      const remaining = streamIdleMs - (Date.now() - lastProgressAt)
+      if (remaining <= 0)
+        throw new Error(
+          Retry.streamStalledPrefix +
+            ': no stream progress for ' +
+            Math.round((Date.now() - lastProgressAt) / 1000) +
+            ' s',
+        )
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          reader.read(),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    Retry.streamStalledPrefix +
+                      ': no stream progress for ' +
+                      Math.round((Date.now() - lastProgressAt) / 1000) +
+                      ' s',
+                  ),
+                ),
+              remaining,
+            )
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
     const body = new ReadableStream<Uint8Array>({
       async cancel(reason) {
         try {
@@ -224,11 +267,13 @@ async function forwarded(
       },
       async pull(controller) {
         try {
-          const next = await reader.read()
+          const next = await readNext()
           if (next.done) {
             const tail = decoder.decode()
             if (captureError && errorText.length < errorExcerptLimit) errorText += tail
             meter.push(tail)
+            if (streamed && upstream.status === 200 && !meter.complete())
+              streamError ??= Retry.streamIncompletePrefix
             await settle()
             controller.close()
             return
@@ -237,9 +282,27 @@ async function forwarded(
           const chunk = decoder.decode(next.value, { stream: true })
           if (captureError && errorText.length < errorExcerptLimit) errorText += chunk
           meter.push(chunk)
+          if (meter.progress() > lastProgress) {
+            lastProgress = meter.progress()
+            lastProgressAt = Date.now()
+          } else if (streamIdleMs !== undefined && Date.now() - lastProgressAt >= streamIdleMs) {
+            const stalled = new Error(
+              Retry.streamStalledPrefix +
+                ': no stream progress for ' +
+                Math.round((Date.now() - lastProgressAt) / 1000) +
+                ' s',
+            )
+            streamError = stalled.message
+            await reader.cancel(stalled).catch(() => {})
+            await settle()
+            controller.error(stalled)
+            return
+          }
           if (firstDeltaMs === undefined && meter.delivered()) firstDeltaMs = Date.now() - at
           controller.enqueue(next.value)
         } catch (error) {
+          streamError ??= error instanceof Error ? error.message : String(error)
+          await reader.cancel(error).catch(() => {})
           try {
             await settle()
           } finally {
@@ -270,6 +333,7 @@ export declare namespace relay {
     method: string
     provider: Proxy.Provider
     signal?: AbortSignal
+    streamIdleMs?: number
     url: string
   }
 }
