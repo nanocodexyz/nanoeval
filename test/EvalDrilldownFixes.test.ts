@@ -456,3 +456,23 @@ test('slot.sh preserves symlinks in carry(), avoids chmod 777 on artifact parent
     await fs.rm(tmp, { force: true, recursive: true })
   }
 })
+
+test('Harness.turn does not inner-retry Worker exceeded memory limit errors', async () => {
+  const { harness } = await Runtime.loadWorker()
+  let calls = 0
+  const env = {
+    ACCESS_TOKEN: 'tok',
+    SELF: {
+      fetch: async () => {
+        calls++
+        throw new Error('Worker exceeded memory limit.')
+      },
+    },
+  } as unknown as Parameters<typeof harness.turn>[0]
+
+  await assert.rejects(
+    () => harness.turn(env, 'sess-oom', 'attempt'),
+    /Worker exceeded memory limit/i,
+  )
+  assert.equal(calls, 1)
+})

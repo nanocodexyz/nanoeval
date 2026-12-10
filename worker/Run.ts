@@ -296,6 +296,10 @@ export class Run extends DurableObject<Env> {
   private readonly driving = new Map<string, Promise<void>>()
   private readonly pollNextAt = new Map<string, number>()
   private readonly driveRetries = new Map<string, Workspace.DriveRetryState>()
+  private readonly agentMemoryErrors = new Map<
+    string,
+    { claim: number; count: number; since: number }
+  >()
   private readonly seeded = new Set<string>()
   private readonly evidenced = new Map<string, Branch.Evidence | null>()
   private readonly renewalRetries = new Map<number, Opening.RenewalRetry>()
@@ -1104,6 +1108,7 @@ export class Run extends DurableObject<Env> {
       outcome.firstDeltaMs ?? null,
       outcome.error ?? null,
     )
+    if (Retry.isStreamStallError(outcome.error)) this.wake(input.attempt)
     const { refused, ...rest } = this.meta()!
     if (refused && outcome.status < 400) {
       this.setMeta(rest)
@@ -1265,6 +1270,24 @@ export class Run extends DurableObject<Env> {
     if (perMin !== undefined && pauseMs !== undefined)
       this.paced({ attempt: row.id, claim: row.claims, held: pauseMs, requests: 0 })
     return pauseMs
+  }
+
+  private streamStalledOut(row: Ledger.Attempt, now: number): Result.Failure | undefined {
+    return Retry.streamStalled({
+      maxConsecutive: Math.max(this.config().limits.stepRetries, 1),
+      now,
+      requests: this.sql
+        .all(
+          "SELECT at, error, status FROM model_requests WHERE attempt = ? AND claim = ? AND status IS NOT NULL AND path NOT LIKE 'judge/%' ORDER BY id",
+          row.id,
+          row.claims,
+        )
+        .map((request) => ({
+          at: request['at'] as number,
+          ...(request['error'] === null ? {} : { error: request['error'] as string }),
+          status: request['status'] as number,
+        })),
+    })
   }
 
   private refusedOut(row: Ledger.Attempt, now: number): Result.Failure | undefined {
@@ -2224,6 +2247,7 @@ export class Run extends DurableObject<Env> {
       this.sql.run('DELETE FROM ask_deadlines')
       this.cursors.clear()
       this.driveRetries.clear()
+      this.agentMemoryErrors.clear()
       this.pollNextAt.clear()
       this.seeded.clear()
       this.evidenced.clear()
@@ -5139,20 +5163,34 @@ export class Run extends DurableObject<Env> {
       return { state: 'attached', timeoutSec: task.agent.timeoutSec, ...this.blocklisted() }
     if (this.branches(row) > 1) return this.branched(row, { body, waitMs })
 
+    let memoryLimited = false
     const read = async (): Promise<Protocol.Agent> => {
+      memoryLimited = false
       const current = Ledger.held(this.sql, { claim: row.claim!, id: row.id })
       if (!current) throw new Refusal(410, Claim.gone)
       const earlier = current.failure ? (JSON.parse(current.failure) as Result.Failure) : undefined
+      if (
+        earlier?.message.startsWith(Retry.refusedPrefix) ||
+        earlier?.message.startsWith(Retry.memoryLimitPrefix) ||
+        earlier?.message.startsWith(Retry.streamStalledPrefix)
+      )
+        return { error: earlier.message, state: 'failed' }
       if (earlier?.kind === 'agent_timeout' || earlier?.kind === 'environment')
         return { state: 'timeout' }
-      if (earlier?.message.startsWith(Retry.refusedPrefix))
-        return { error: earlier.message, state: 'failed' }
       const nowBeforeTurn = Date.now()
+      const stalledBeforeTurn = this.streamStalledOut(current, nowBeforeTurn)
+      if (stalledBeforeTurn) {
+        this.agentMemoryErrors.delete(row.id)
+        this.amend(row, { failure: JSON.stringify(stalledBeforeTurn) })
+        await this.halt(session, this.sessions(current))
+        return { error: stalledBeforeTurn.message, state: 'failed' }
+      }
       let report: Awaited<ReturnType<typeof Harness.turn>>
       try {
         report = await this.kept(current, Harness.turn(this.sessions(current), session, requestId))
       } catch (error) {
         if (error instanceof Harness.RequestError && nowBeforeTurn > current.deadline_at!) {
+          this.agentMemoryErrors.delete(row.id)
           await this.halt(session, this.sessions(current))
           this.amend(row, {
             failure: JSON.stringify({
@@ -5163,8 +5201,40 @@ export class Run extends DurableObject<Env> {
           })
           return { state: 'timeout' }
         }
+        if (
+          error instanceof Harness.RequestError &&
+          !Workspace.isCapacityBackpressureError(error) &&
+          Workspace.isMemoryLimitError(error)
+        ) {
+          const prev = this.agentMemoryErrors.get(row.id)
+          const sameClaim = prev !== undefined && prev.claim === current.claims
+          const next = {
+            claim: current.claims,
+            count: sameClaim ? prev.count + 1 : 1,
+            since: sameClaim ? prev.since : nowBeforeTurn,
+          }
+          const limits = this.config().limits
+          const exhausted = Retry.sessionMemoryLimit({
+            count: next.count,
+            error: error.message,
+            leaseSec: limits.leaseSec,
+            now: nowBeforeTurn,
+            since: next.since,
+            stepRetries: limits.stepRetries,
+          })
+          if (exhausted) {
+            this.agentMemoryErrors.delete(row.id)
+            this.amend(row, { failure: JSON.stringify(exhausted) })
+            await this.halt(session, this.sessions(current))
+            return { error: exhausted.message, state: 'failed' }
+          }
+          this.agentMemoryErrors.set(row.id, next)
+          memoryLimited = true
+          return { detached: false, state: 'running' }
+        }
         throw error
       }
+      this.agentMemoryErrors.delete(row.id)
       this.mine(current)
       if (report.status === 'completed')
         return { message: report.ok?.message ?? '', state: 'completed' }
@@ -5177,6 +5247,12 @@ export class Run extends DurableObject<Env> {
         Timeline.add(this.sql, { at: now, attempt: row.id, name: 'attempt.refused' })
         await this.halt(session, this.sessions(current))
         return { error: refused.message, state: 'failed' }
+      }
+      const stalled = this.streamStalledOut(current, now)
+      if (stalled) {
+        this.amend(row, { failure: JSON.stringify(stalled) })
+        await this.halt(session, this.sessions(current))
+        return { error: stalled.message, state: 'failed' }
       }
       const unstarted = Retry.unstarted({
         now,
@@ -5214,7 +5290,7 @@ export class Run extends DurableObject<Env> {
       return { detached: report.kind === 'detached', state: 'running' }
     }
     let state = await read()
-    if (state.state !== 'running' || state.detached || !waitMs) return state
+    if (state.state !== 'running' || state.detached || memoryLimited || !waitMs) return state
     const key = 'row:' + row.id + ':agent'
     const budgetMs = Math.max(1, Math.min(waitMs, row.deadline_at! - Date.now() + 1))
     const until = Date.now() + budgetMs
@@ -5230,7 +5306,8 @@ export class Run extends DurableObject<Env> {
           if (!(error instanceof Harness.RequestError)) throw error
           return state
         }
-        if (state.state !== 'running' || state.detached || outcome !== 'timeout') return state
+        if (state.state !== 'running' || state.detached || memoryLimited || outcome !== 'timeout')
+          return state
       }
     } finally {
       this.holds.release((held) => held === key)
@@ -5975,12 +6052,18 @@ export class Run extends DurableObject<Env> {
         timing: Ledger.mark(row.timing, 'verifier', { at: now, edge: 'finish' }),
       })
     } else if (body.failure) {
+      const earlier = row.failure ? (JSON.parse(row.failure) as Result.Failure) : undefined
       const unpaid = refusals.has('plan') ? this.meta()!.refused : undefined
       const failure: Result.Failure = {
         ...Verdict.bounded(
           { at: now, kind: body.failure.kind, message: body.failure.message },
           ownSec,
         ),
+        ...(body.failure.kind === 'agent' &&
+        earlier?.kind === 'environment' &&
+        earlier.message === body.failure.message
+          ? { kind: 'environment' as const }
+          : {}),
         ...(body.failure.kind === 'agent' && refusals.has('spent')
           ? { kind: 'budget' as const }
           : {}),

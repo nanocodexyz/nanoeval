@@ -578,3 +578,82 @@ test('Meter.relay records the upstream error body excerpt on HTTP 400 responses'
   assert.equal(settled[0]!.status, 400)
   assert.equal(settled[0]!.error, upstreamBody)
 })
+
+test('Meter.relay aborts ping-only stalled SSE streams after streamIdleMs and records the stall error', async () => {
+  const settled: Meter.Outcome[] = []
+  let timer: ReturnType<typeof setInterval> | undefined
+  const pingOnly = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const enc = new TextEncoder()
+      controller.enqueue(
+        enc.encode(
+          'data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":5}}}\n\n',
+        ),
+      )
+      timer = setInterval(() => {
+        try {
+          controller.enqueue(enc.encode('event: ping\ndata: {"type":"ping"}\n\n'))
+        } catch {}
+      }, 25)
+    },
+    cancel() {
+      if (timer !== undefined) clearInterval(timer)
+    },
+  })
+  try {
+    const response = await Meter.relay({
+      body: new TextEncoder().encode('{}').buffer as ArrayBuffer,
+      fetch: async () =>
+        new Response(pingOnly, {
+          headers: { 'content-type': 'text/event-stream' },
+          status: 200,
+        }),
+      headers: new Headers({ 'content-type': 'application/json' }),
+      hooks: {
+        settle: (outcome) => void settled.push(outcome),
+      },
+      method: 'POST',
+      provider: 'claude',
+      streamIdleMs: 90,
+      url: 'https://api.anthropic.com/v1/messages',
+    })
+    await assert.rejects(() => response.text(), /model stream stalled/)
+    assert.equal(settled.length, 1)
+    assert.equal(settled[0]!.status, 200)
+    assert.ok(settled[0]!.error?.startsWith(Retry.streamStalledPrefix))
+  } finally {
+    if (timer !== undefined) clearInterval(timer)
+  }
+})
+
+test('Meter.relay marks a Claude SSE stream that drops before message_delta or message_stop as incomplete', async () => {
+  const settled: Meter.Outcome[] = []
+  const truncated =
+    'data: {"type":"message_start","message":{"usage":{"input_tokens":33799,"output_tokens":8}}}\n\n' +
+    'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"..."}}\n\n'
+  const complete =
+    truncated +
+    'data: {"type":"message_delta","usage":{"output_tokens":42}}\n\n' +
+    'data: {"type":"message_stop"}\n\n'
+  for (const body of [truncated, complete]) {
+    const response = await Meter.relay({
+      body: new TextEncoder().encode('{}').buffer as ArrayBuffer,
+      fetch: async () =>
+        new Response(body, {
+          headers: { 'content-type': 'text/event-stream' },
+          status: 200,
+        }),
+      headers: new Headers({ 'content-type': 'application/json' }),
+      hooks: {
+        settle: (outcome) => void settled.push(outcome),
+      },
+      method: 'POST',
+      provider: 'claude',
+      url: 'https://api.anthropic.com/v1/messages',
+    })
+    assert.equal(await response.text(), body)
+  }
+  assert.equal(settled.length, 2)
+  assert.equal(settled[0]!.error, Retry.streamIncompletePrefix)
+  assert.equal(settled[1]!.error, undefined)
+})

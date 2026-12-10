@@ -148,14 +148,14 @@ export async function submit(env: Env, name: string, turn: Turn.Turn): Promise<R
         }),
         'submitting the turn',
       ),
-    (error) => error.status === 503,
+    (error) => error.status === 503 && !isMemoryLimitError(error),
   )
 }
 
 export async function turn(env: Env, name: string, requestId: string): Promise<Report> {
   const response = await retryable(
     () => call(env, name, '/turns/' + encodeURIComponent(requestId)),
-    (error) => error.status === 503,
+    (error) => error.status === 503 && !isMemoryLimitError(error),
   )
   if (response.status === 404)
     throw new LostError(

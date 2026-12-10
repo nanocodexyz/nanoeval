@@ -10,6 +10,12 @@ export const limitedPrefix = 'the model provider limited the agent'
 
 export const disconnectedHandPrefix = 'the hand of the slot disconnected'
 
+export const memoryLimitPrefix = 'the session exceeded the Worker memory limit'
+
+export const streamIncompletePrefix = 'the model stream ended before completion'
+
+export const streamStalledPrefix = 'the model stream stalled'
+
 export const queued = 'the turn never started'
 
 export const refusedPrefix = 'the run ended the turn'
@@ -348,6 +354,59 @@ export function unanswered(input: {
   }
 }
 
+export function isStreamStallError(error: string | null | undefined): boolean {
+  if (!error) return false
+  return error.startsWith(streamStalledPrefix) || error.startsWith(streamIncompletePrefix)
+}
+
+export function streamStalled(input: {
+  maxConsecutive: number
+  now: number
+  requests: readonly { at: number; error?: string; status: number }[]
+}): Result.Failure | undefined {
+  const limit = Math.max(input.maxConsecutive, 1)
+  let streak = 0
+  for (let i = input.requests.length - 1; i >= 0; i--) {
+    const request = input.requests[i]!
+    if (request.status === 200 && isStreamStallError(request.error)) streak++
+    else break
+  }
+  if (streak < limit) return undefined
+  return {
+    at: input.now,
+    kind: 'environment',
+    message:
+      streamStalledPrefix +
+      ': its last ' +
+      streak +
+      ' model streams stalled or ended before completion',
+  }
+}
+
+export function sessionMemoryLimit(input: {
+  count: number
+  error: string
+  leaseSec: number
+  now: number
+  since: number
+  stepRetries: number
+}): Result.Failure | undefined {
+  const minPolls = Math.max(input.stepRetries, 1)
+  if (input.count < minPolls || input.now - input.since < input.leaseSec * 1000) return undefined
+  return {
+    at: input.now,
+    kind: 'environment',
+    message:
+      memoryLimitPrefix +
+      ': ' +
+      input.count +
+      ' consecutive polls failed over ' +
+      Math.round((input.now - input.since) / 1000) +
+      ' s: ' +
+      input.error,
+  }
+}
+
 export function unstarted(input: {
   now: number
   report: { error?: string; kind?: string; status: string }
@@ -404,6 +463,10 @@ export function infrastructure(input: {
     return 'the model provider limited its requests'
   if (failure.kind === 'environment' && failure.message.startsWith(rejectedPrefix))
     return 'the model provider rejected the plan login'
+  if (failure.kind === 'environment' && failure.message.startsWith(memoryLimitPrefix))
+    return 'the session exceeded the Worker memory limit'
+  if (failure.kind === 'environment' && failure.message.startsWith(streamStalledPrefix))
+    return 'the model stream stalled repeatedly'
   if (
     (failure.kind === 'environment' && failure.message.startsWith(disconnectedHandPrefix)) ||
     (failure.kind === 'agent' && isDisconnectedHandMessage(failure.message))

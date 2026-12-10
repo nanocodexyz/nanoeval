@@ -27,7 +27,10 @@ export type Env = App.Env & {
   EVENT_PAGE_SIZE: string
   HAND_LIST_MS: string
   HOLD_MS: string
+  ISOLATE_MEMORY_BUDGET_BYTES?: string
   LOCAL_SANDBOX_TOKEN?: string
+  MAX_CONCURRENT_ACTIVE_RUNTIMES?: string
+  MODEL_STREAM_IDLE_MS?: string
   LOCAL_SANDBOX_URL?: string
   LOGIN_SECRET?: string
   NANOCODE_TS_REVISION?: string

@@ -681,3 +681,80 @@ test('Retry.disconnectedHand classifies exact prod not-dispatched shape, empty s
     assert.equal(Result.outcome(null, classifiedTurn), 'errored')
   }
 })
+
+test('Retry.streamStalled triggers on consecutive stalled or incomplete streams and resets on a clean stream', () => {
+  const stalled = {
+    at: 1_000,
+    error: Retry.streamStalledPrefix + ': no stream progress for 300 s',
+    status: 200,
+  }
+  const incomplete = { at: 2_000, error: Retry.streamIncompletePrefix, status: 200 }
+  const ok = { at: 3_000, status: 200 }
+
+  assert.equal(
+    Retry.streamStalled({ maxConsecutive: 3, now: 5_000, requests: [stalled, incomplete] }),
+    undefined,
+  )
+  assert.equal(
+    Retry.streamStalled({
+      maxConsecutive: 3,
+      now: 5_000,
+      requests: [stalled, incomplete, ok, stalled, incomplete],
+    }),
+    undefined,
+  )
+  const hit = Retry.streamStalled({
+    maxConsecutive: 3,
+    now: 5_000,
+    requests: [ok, stalled, incomplete, stalled],
+  })
+  assert.ok(hit)
+  assert.equal(hit.kind, 'environment')
+  assert.ok(hit.message.startsWith(Retry.streamStalledPrefix))
+  assert.equal(Result.outcome(null, hit), 'errored')
+  assert.equal(
+    Retry.infrastructure({ failure: hit, statuses: [200, 200, 200] }),
+    'the model stream stalled repeatedly',
+  )
+})
+
+test('Retry.sessionMemoryLimit exhausts only after both stepRetries polls and leaseSec elapsed', () => {
+  assert.equal(
+    Retry.sessionMemoryLimit({
+      count: 5,
+      error: 'Worker exceeded memory limit.',
+      leaseSec: 60,
+      now: 59_000,
+      since: 0,
+      stepRetries: 5,
+    }),
+    undefined,
+  )
+  assert.equal(
+    Retry.sessionMemoryLimit({
+      count: 4,
+      error: 'Worker exceeded memory limit.',
+      leaseSec: 60,
+      now: 120_000,
+      since: 0,
+      stepRetries: 5,
+    }),
+    undefined,
+  )
+  const hit = Retry.sessionMemoryLimit({
+    count: 5,
+    error: 'Worker exceeded memory limit.',
+    leaseSec: 60,
+    now: 65_000,
+    since: 0,
+    stepRetries: 5,
+  })
+  assert.ok(hit)
+  assert.equal(hit.kind, 'environment')
+  assert.ok(hit.message.startsWith(Retry.memoryLimitPrefix))
+  assert.equal(Result.outcome(null, hit), 'errored')
+  assert.equal(
+    Retry.infrastructure({ failure: hit, statuses: [200] }),
+    'the session exceeded the Worker memory limit',
+  )
+})
