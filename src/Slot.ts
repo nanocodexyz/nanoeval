@@ -38,8 +38,8 @@ export type Runtime = {
 }
 
 export const runtime: Runtime = {
-  release: 'https://github.com/nanocodexyz/nanocode/releases/download/nanocode-cli-37fc0e8',
-  sha256: '46492bc7403663cdaed7bdd69d8c8a33222d1fca9afdfa7a66eb8bc81a44115c',
+  release: 'https://github.com/nanocodexyz/nanocode/releases/download/nanocode-cli-7fa4301',
+  sha256: 'c39e0f1634530084e981aec09e4d9f578fab852598e22a049b9178a64fae646b',
 }
 
 export function create(options: create.Options) {

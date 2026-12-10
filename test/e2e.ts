@@ -306,6 +306,8 @@ const codexCells: (string[] | undefined)[] = []
 const codexExecs: (string | undefined)[] = []
 const codexInputs: string[] = []
 const jobMentions: string[] = []
+const declaresJobs = (body: unknown) =>
+  /"name":"job_start"|\bjob_start\(/.test(JSON.stringify(body))
 const budgetLog: { cost: number; search: boolean }[] = []
 let budgetFlying = 0
 let budgetPeak = 0
@@ -1313,8 +1315,7 @@ async function modelEndpoint(): Promise<{ close(): void; url: string | undefined
           budgetPeak = Math.max(budgetPeak, ++budgetFlying)
           await new Promise((resolve) => setTimeout(resolve, 1000)).finally(() => budgetFlying--)
         }
-        if (!body.fake_cli && JSON.stringify(body).includes('job_start'))
-          jobMentions.push(codex ? 'codex' : 'claude')
+        if (!body.fake_cli && declaresJobs(body)) jobMentions.push(codex ? 'codex' : 'claude')
         const reply = body.fake_cli
           ? fake(codex && !chat ? '/v1/responses' : request.url!, body)
           : budgeted || searching || priced
@@ -1541,7 +1542,7 @@ async function main(): Promise<void> {
             return undefined
           }
           if (lapse && ++lapseAnswers === 4) return undefined
-          if (!body['fake_cli'] && JSON.stringify(body).includes('job_start'))
+          if (!body['fake_cli'] && declaresJobs(body))
             jobMentions.push(path === '/v1/responses' ? 'codex' : 'claude')
           return body['fake_cli']
             ? fake(path, body, cost)
