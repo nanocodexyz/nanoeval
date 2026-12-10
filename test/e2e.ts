@@ -317,12 +317,17 @@ let scriptedCalls = 0
 let answered = 0
 let lapseAnswers = 0
 let parked = false
+let parkedToolUseId: string | undefined
+let releasedDone = false
 let hungUp = false
 let freed = false
 let waiting = 0
 let release = () => {}
 const released = new Promise<void>((resolve) => {
-  release = resolve
+  release = () => {
+    releasedDone = true
+    resolve()
+  }
 })
 
 function fake(
@@ -1305,15 +1310,27 @@ async function modelEndpoint(): Promise<{ close(): void; url: string | undefined
               : codex && (direct || branching || preflighted)
                 ? responses(body)
                 : scripted(body, turnLost ? MockGateway.modelUsd['/v1/messages'] : undefined)
+        const serializedMessages = JSON.stringify(body.messages ?? [])
+        const shouldParkSharedRetry =
+          shared &&
+          !releasedDone &&
+          parkedToolUseId !== undefined &&
+          serializedMessages.includes('"tool_use_id":"' + parkedToolUseId + '"')
         if (
-          (shared || stopped || turnLost || underAgent) &&
-          !parked &&
-          !body.model?.includes('sonnet') &&
-          (body.fake_cli || JSON.stringify(body.messages ?? []).includes('"tool_result"'))
+          shouldParkSharedRetry ||
+          ((shared || stopped || turnLost || underAgent) &&
+            !parked &&
+            !body.model?.includes('sonnet') &&
+            (body.fake_cli || serializedMessages.includes('"tool_result"')))
         ) {
-          parked = true
+          if (!parked) {
+            parked = true
+            const match = serializedMessages.match(/"tool_use_id":"([^"]+)"/)
+            if (shared && match) parkedToolUseId = match[1]
+          }
           const closed = new Promise<true>((resolve) => response.once('close', () => resolve(true)))
           hungUp = (await Promise.race([closed, released])) === true
+          if (shared && hungUp) return
           await released
           if (!shared) {
             response.destroy()
@@ -2626,7 +2643,10 @@ async function main(): Promise<void> {
             const entry = JSON.parse(line) as { event: { event?: { type: string }; type?: string } }
             return entry.event.event?.type ?? entry.event.type
           })
-        if (types.at(-1) === 'tool.result' && !types.includes('result')) {
+        if (
+          (types.at(-1) === 'tool.result' || types.at(-1) === 'tool.call') &&
+          !types.includes('result')
+        ) {
           waiting.push(row['id'])
           console.log(
             'shared: ' +
@@ -2641,7 +2661,7 @@ async function main(): Promise<void> {
       assert.equal(
         waiting.length,
         1,
-        'the events of the row whose model request is parked end with the result of its tool',
+        'the events of the row whose model request is parked end with its tool call or result',
       )
       const [id] = waiting
       const detail = await api.attempt(run, id!)
