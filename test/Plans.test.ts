@@ -519,3 +519,8 @@ test('preferredClaudePlan beats static CLAUDE_CODE_OAUTH_TOKEN even when TEMPO_K
     false,
   )
 })
+
+test('Plans.account initializes plan_records on a fresh database without prior setup', async () => {
+  const plans = await Plans.account({ secret, sql: Rows.database() })
+  assert.equal((await plans.status()).claude.state, 'signed_out')
+})

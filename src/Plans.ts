@@ -1,7 +1,7 @@
 import { Egress, Plans, type Store, Vault } from 'nanocode-ts/plans'
 import { planSignIn } from './Config.ts'
 import * as Proxy from './Proxy.ts'
-import type * as Sql from './Sql.ts'
+import * as Sql from './Sql.ts'
 
 export class UnusableError extends Error {
   override name = 'Plans.UnusableError'
@@ -117,6 +117,7 @@ export function target(endpoint: string, base: string | undefined): string {
 }
 
 export async function account(options: account.Options): Promise<Account> {
+  Sql.setup(options.sql, tables)
   const send = options.fetch ?? ((input: string, init: RequestInit) => fetch(input, init))
   const plans = Plans.account(
     Vault.sealed(store(options.sql), await Vault.create(options.secret)),
