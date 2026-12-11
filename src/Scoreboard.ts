@@ -327,7 +327,7 @@ export function isComparableModel(model: string): boolean {
   const normalized = model.trim().toLowerCase()
   const isGpt = normalized.startsWith('gpt-') || normalized.startsWith('gpt ')
   if (!isGpt) return true
-  return normalized.includes('6.2')
+  return normalized.includes('6.2') || normalized.includes('6.3')
 }
 
 export function normalizeTaskName(raw: string): string {

@@ -24,7 +24,7 @@ export class UnsupportedError extends Error {
 export type Backend = Slot.Backend | 'auto' | 'hybrid' | 'workspace'
 
 export function codexNativeThinking(model: string): string | undefined {
-  return model.startsWith('gpt-6.2') ? 'xhigh' : undefined
+  return model.startsWith('gpt-6.2') || model.startsWith('gpt-6.3') ? 'xhigh' : undefined
 }
 
 export type Agent = {

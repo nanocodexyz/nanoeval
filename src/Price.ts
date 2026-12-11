@@ -49,6 +49,7 @@ export const listed: List = {
   'gpt-6-terra': { cachedUsd: 0.05, inputUsd: 1, outputUsd: 5 },
   'gpt-6.2-astra': { cachedUsd: 0.4, inputUsd: 8, outputUsd: 40 },
   'gpt-6.2-sol': { cachedUsd: 0.1, inputUsd: 2, outputUsd: 10 },
+  'gpt-6.3-astra': { cachedUsd: 0.4, inputUsd: 8, outputUsd: 40 },
 }
 
 export const perTokens = 1_000_000

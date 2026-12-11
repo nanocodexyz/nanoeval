@@ -179,6 +179,11 @@ test('Price.of resolves verified default list rates for OpenAI and Claude models
     inputUsd: 8,
     outputUsd: 40,
   })
+  assert.deepEqual(Price.of('gpt-6.3-astra', undefined), {
+    cachedUsd: 0.4,
+    inputUsd: 8,
+    outputUsd: 40,
+  })
   assert.deepEqual(Price.of('gpt-6.2-sol', undefined), {
     cachedUsd: 0.1,
     inputUsd: 2,

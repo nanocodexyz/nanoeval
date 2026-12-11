@@ -6,6 +6,8 @@ describe('Scoreboard', () => {
   it('flags GPT-6.2 models as comparable and older GPT versions as non-comparable', () => {
     Assert.equal(Scoreboard.isComparableModel('GPT-6.2 Sol'), true)
     Assert.equal(Scoreboard.isComparableModel('gpt-6.2-astra'), true)
+    Assert.equal(Scoreboard.isComparableModel('gpt-6.3-astra'), true)
+    Assert.equal(Scoreboard.isComparableModel('GPT-6.3 Astra'), true)
     Assert.equal(Scoreboard.isComparableModel('Claude Opus 5.5'), true)
     Assert.equal(Scoreboard.isComparableModel('Gemini 4 Carbon'), true)
     Assert.equal(Scoreboard.isComparableModel('GPT-6.1 Sol'), false)
