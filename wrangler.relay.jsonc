@@ -3,6 +3,7 @@
 {
   "name": "nanoeval",
   "main": "worker/Deployed.ts",
+  "alias": { "nanocode-ts/nanocode_wasm_front.wasm": "./worker/Core.ts" },
   "compatibility_date": "2026-10-16",
   "limits": { "cpu_ms": 300000 },
   "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
