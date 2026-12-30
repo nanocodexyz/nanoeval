@@ -35,7 +35,6 @@ const workspaced = new WeakSet<Env>()
 export function workspace(env: Env): Env {
   if (!env.WORKSPACES) throw new RequestError('this deployment binds no WORKSPACES namespace')
   const target: Env = { ...env, SESSIONS: env.WORKSPACES }
-  delete target.SESSION_POOL
   workspaced.add(target)
   return target
 }

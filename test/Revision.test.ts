@@ -205,6 +205,7 @@ test('the Worker takes a built package by an alias for each of its entries, and 
         '.': { default: './dist/index.js', types: './dist/index.d.ts' },
         './cloudflare': { default: './dist/cloudflare/index.js' },
         './nanocode_wasm.wasm': './dist/nanocode_wasm.wasm',
+        './nanocode_wasm_front.wasm': './dist/nanocode_wasm_front.wasm',
       },
       name: 'nanocode-ts',
     }),
@@ -219,6 +220,7 @@ test('the Worker takes a built package by an alias for each of its entries, and 
   assert.deepEqual(pinned.vars, {})
   assert.match(pinned.core, /^[0-9a-f]{64}$/)
   const shim = Path.join(generated, 'nanocode-ts', 'nanocode_wasm.wasm.js')
+  const front = Path.join(generated, 'nanocode-ts', 'nanocode_wasm_front.wasm.js')
   assert.deepEqual(await Revision.wrangler({ NANOEVAL_NANOCODE_TS: built }, generated), {
     arguments: [
       '--alias',
@@ -227,6 +229,8 @@ test('the Worker takes a built package by an alias for each of its entries, and 
       'nanocode-ts/cloudflare:' + Path.join(built, 'dist/cloudflare/index.js'),
       '--alias',
       'nanocode-ts/nanocode_wasm.wasm:' + shim,
+      '--alias',
+      'nanocode-ts/nanocode_wasm_front.wasm:' + front,
     ],
     core: '0d45f5fd462b8c70bffb10021ac1bcff3f58f29b1faf7568595095427d42812c',
     vars: { NANOCODE_TS_REVISION: 'nanocode-ts wasm 0123abcd' },
@@ -237,6 +241,7 @@ test('the Worker takes a built package by an alias for each of its entries, and 
       JSON.stringify(Path.join(built, 'dist', 'nanocode_wasm.wasm')) +
       '\nexport default module\n',
   )
+  assert.equal(Fs.readFileSync(front, 'utf8'), Fs.readFileSync(shim, 'utf8'))
   assert.deepEqual(
     (
       await Revision.wrangler(

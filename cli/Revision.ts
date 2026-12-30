@@ -31,6 +31,7 @@ export class SourceError extends Error {
 }
 
 export const coreFile = 'nanocode_wasm.wasm'
+export const frontFile = 'nanocode_wasm_front.wasm'
 
 export const pinned = 'pinned'
 
@@ -251,7 +252,12 @@ export function aliases(
       const module = Path.join(input.generated, specifier + '.js')
       modules[module] =
         'import module from ' +
-        JSON.stringify(Path.join(directory, file)) +
+        JSON.stringify(
+          Path.join(
+            directory,
+            subpath === './' + frontFile ? Path.join(Path.dirname(file), coreFile) : file,
+          ),
+        ) +
         '\nexport default module\n'
       return ['--alias', specifier + ':' + module]
     },

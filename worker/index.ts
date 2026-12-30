@@ -30,7 +30,6 @@ export default {
       const target = new URL(request.url)
       target.pathname = url.pathname.slice('/workspaces'.length)
       const workspaceEnv: Env = { ...env, SESSIONS: env.WORKSPACES }
-      delete workspaceEnv.SESSION_POOL
       return workspaces.fetch(new Request(target, request), workspaceEnv, ctx)
     }
 

@@ -351,6 +351,7 @@ export function installEnvironmentHooks(): void {
             '    this.env = env',
             '  }',
             '}',
+            'export class RpcTarget {}',
             'export class WorkerEntrypoint {',
             '  constructor(ctx, env) {',
             '    this.ctx = ctx',
@@ -401,6 +402,8 @@ export function installEnvironmentHooks(): void {
       if (specifier === '@cloudflare/containers') {
         return { shortCircuit: true, url: 'dst://cloudflare-containers' }
       }
+      if (specifier === 'nanocode-ts/nanocode_wasm_front.wasm')
+        return nextResolve('nanocode-ts/nanocode_wasm.wasm', context)
       if (specifier === 'cloudflare:workers') {
         return { shortCircuit: true, url: 'dst://cloudflare-workers' }
       }
