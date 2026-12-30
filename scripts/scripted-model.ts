@@ -24,7 +24,8 @@ export const usage = `scripted-model --task DIR... [--plan TASK=LETTERS]... [--p
 Serve a model that needs no credential, to try nanoeval or a change to it: an Anthropic
 Messages endpoint that answers the instruction of each task directory with one tool call
 that runs the task's own solution until its process has exited, waits on that call while
-it runs, and ends the turn after it. --plan names what the
+it runs, and ends the turn after it. A session that offers bash and no exec, such as
+nanocode-pi or nanocode-freehand, gets the solution as one bash call. --plan names what the
 sessions of a task get, in the order they arrive: p for the solution and f for a command
 that does nothing, so extract-todos=pfp fails the second attempt. Sessions past the plan
 get the solution. As a judge, it passes the rubric of every authored task. Point a Worker at it with ANTHROPIC_API_KEY=scripted and
@@ -81,6 +82,11 @@ export function code(command: string): string {
   )
 }
 
+export function direct(tools: unknown): boolean {
+  const names = Array.isArray(tools) ? tools.map((tool: { name?: unknown }) => tool?.name) : []
+  return names.includes('bash') && !names.includes('exec')
+}
+
 export function create(options: { plan?: Plan; tasks: readonly Task[] }) {
   const sessions = new Map<string, number>()
   return {
@@ -125,13 +131,23 @@ function sse(events: readonly [name: string, data: unknown][]): string {
     .join('')
 }
 
-export function stream(answer: Answer, input: { id: number; model: string | undefined }): string {
+export function stream(
+  answer: Answer,
+  input: { direct: boolean; id: number; model: string | undefined },
+): string {
   const block =
     answer.kind === 'call'
       ? [
-          { id: 'toolu_' + input.id, input: {}, name: 'exec', type: 'tool_use' },
           {
-            partial_json: JSON.stringify({ code: code(answer.command) }),
+            id: 'toolu_' + input.id,
+            input: {},
+            name: input.direct ? 'bash' : 'exec',
+            type: 'tool_use',
+          },
+          {
+            partial_json: JSON.stringify(
+              input.direct ? { command: answer.command } : { code: code(answer.command) },
+            ),
             type: 'input_json_delta',
           },
         ]
@@ -205,6 +221,7 @@ export async function serve(options: {
         const body = JSON.parse(Buffer.concat(chunks).toString()) as {
           messages?: unknown
           model?: string
+          tools?: unknown
         }
         const answer = model.answer(body)
         if (answer.kind === 'call')
@@ -217,7 +234,7 @@ export async function serve(options: {
           )
         response
           .writeHead(200, { 'content-type': 'text/event-stream' })
-          .end(stream(answer, { id: ++requests, model: body.model }))
+          .end(stream(answer, { direct: direct(body.tools), id: ++requests, model: body.model }))
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         options.log?.('refused: ' + message)

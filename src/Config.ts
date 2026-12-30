@@ -64,7 +64,7 @@ export type Agent = {
   picker?: Picker.Kind
   preflight?: true
   promptVariant?: PromptVariant
-  provider: 'claude' | 'codex' | 'nanocode-pi' | 'oracle' | Installed.Kind
+  provider: 'claude' | 'codex' | 'nanocode-freehand' | 'nanocode-pi' | 'oracle' | Installed.Kind
   refusalFallback?: RefusalFallback
   resultEffort?: Effort
   skipFinishCheck?: true
@@ -455,8 +455,13 @@ export function network(sandbox: Pick<Config['sandbox'], 'backend'>): Slot.Netwo
 
 export function isSession(
   provider: Agent['provider'],
-): provider is 'claude' | 'codex' | 'nanocode-pi' {
-  return provider === 'claude' || provider === 'codex' || provider === 'nanocode-pi'
+): provider is 'claude' | 'codex' | 'nanocode-freehand' | 'nanocode-pi' {
+  return (
+    provider === 'claude' ||
+    provider === 'codex' ||
+    provider === 'nanocode-freehand' ||
+    provider === 'nanocode-pi'
+  )
 }
 
 const claudeModel = /^(anthropic\/)?(claude|opus|sonnet|haiku|fable|mythos)/i
@@ -474,8 +479,9 @@ export function wireProvider(
 }
 
 export function turnProvider(
-  provider: 'claude' | 'codex' | 'nanocode-pi',
-): 'claude' | 'codex' | 'pi' {
+  provider: 'claude' | 'codex' | 'nanocode-freehand' | 'nanocode-pi',
+): 'claude' | 'codex' | 'freehand' | 'pi' {
+  if (provider === 'nanocode-freehand') return 'freehand'
   return provider === 'nanocode-pi' ? 'pi' : provider
 }
 
@@ -608,6 +614,7 @@ export function parseAgents(value: unknown): Agent[] {
     const provider = choice(agent.provider, 'provider', [
       'claude',
       'codex',
+      'nanocode-freehand',
       'nanocode-pi',
       'oracle',
       ...Installed.kinds,

@@ -31,7 +31,7 @@ export type Attempt = {
     model: string
     orchestration?: 'direct' | 'jobs'
     preflight?: true
-    provider: 'claude' | 'codex' | 'nanocode-pi' | 'oracle' | Installed.Kind
+    provider: 'claude' | 'codex' | 'nanocode-freehand' | 'nanocode-pi' | 'oracle' | Installed.Kind
     thinking?: string
   }
   agentMaxSec?: number

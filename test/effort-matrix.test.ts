@@ -17,12 +17,17 @@ const models = [
 const backends = [
   { cli: 'claude', provider: 'claude' as const, turnProvider: 'claude' as const },
   { cli: 'codex', provider: 'codex' as const, turnProvider: 'codex' as const },
+  {
+    cli: 'nanocode-freehand',
+    provider: 'nanocode-freehand' as const,
+    turnProvider: 'freehand' as const,
+  },
   { cli: 'nanocode-pi', provider: 'nanocode-pi' as const, turnProvider: 'pi' as const },
 ]
 
 const efforts = ['medium', 'high', 'xhigh'] as const
 
-test('all 15 model x backend pairs preserve medium, high, and xhigh through parseAgent, Config, Turn, and Route', () => {
+test('all 20 model x backend pairs preserve medium, high, and xhigh through parseAgent, Config, Turn, and Route', () => {
   for (const backend of backends) {
     for (const model of models) {
       for (const effort of efforts) {
@@ -33,7 +38,9 @@ test('all 15 model x backend pairs preserve medium, high, and xhigh through pars
         assert.equal(parsed.thinking, effort)
         assert.equal(Config.wireProvider(parsed), model.wire)
         assert.equal(
-          Config.turnProvider(parsed.provider as 'claude' | 'codex' | 'nanocode-pi'),
+          Config.turnProvider(
+            parsed.provider as 'claude' | 'codex' | 'nanocode-freehand' | 'nanocode-pi',
+          ),
           backend.turnProvider,
         )
         assert.equal(agentText(parsed), spec)

@@ -8710,3 +8710,14 @@ Hosted Linux x86_64 without KVM: the pinned musl and glibc builds against a scri
 
 **Checked.** Applied the same chart removal, note and explainer to the published scoreboard page and inspected it in a browser: one Pareto chart with the note beneath it, and the explainer card rendering above the sandboxless comparison. Verified with `npm run check:types`, `npm run lint` and `npm test`.
 
+## 2026-12-30: a nanocode-freehand agent, and the full WASM module under the newer nanocode-ts
+
+**Problem.** nanocode has a freehand backend: one `bash` tool, a transcript that the model edits, and a status line with the cost. nanoeval could not name it. nanocode-ts serves it from the build after `build-798e24f` that this repository pinned, 61 commits later. Since then `nanocode-ts/cloudflare` loads `nanocode_wasm_front.wasm`, which holds neither the pi nor the freehand backend, so a Worker on the newer package would have refused every `nanocode-pi` row.
+
+**Behavior.**
+- `--agent ID=nanocode-freehand:MODEL[:THINKING]` is a session agent. It is named everywhere `nanocode-pi` is: the agent syntax, the configuration, the turn (`freehand`), the egress route by model, the plan wire, the blocklist's enforced agents, and `compare`, as `nanocode (freehand)`.
+- `wrangler.jsonc` aliases `nanocode-ts/nanocode_wasm_front.wasm` to `worker/Core.ts`, which is the full `nanocode_wasm.wasm`. `Revision.aliases` does the same for a package built from a checkout. The bundle holds one core: 22,658 KiB, 8,075 KiB with gzip.
+- `SESSION_POOL` is gone from the Worker, because nanocode-ts no longer has it and `wrangler.jsonc` never bound it.
+- The scripted model answers a session that offers `bash` and no `exec` with one `bash` call. Before, it called `exec` in every session, which pi and freehand sessions do not have.
+
+**Checked.** On a Linux machine with 5 hardware threads, `node cli/nanoeval.ts revision --task tasks/write-greeting --agent fh=nanocode-freehand:claude-haiku-4-5 --agent pi=nanocode-pi:claude-haiku-4-5 --attempts 1 --backend dir` against the scripted model: both agents passed 1/1. The freehand session made one `bash` call, `[exit 0, 0.0s]`, and its events hold `[harness] turn 1 | context 8 tokens | total in 8 (cached 0) out 4 | $0.00 | 0.0 min elapsed`. Both also passed 1/1 as `claude-sonnet-5-5:high`, with the effort `high` on the route. `npm run dst` passed twice, and `npm test` passed but for the test of `slot.sh up` on a machine whose `mkdir` words its error in another way, which fails there without this change too. **Not run**: a real model, a GPT model, microVM slots, a deployed Worker.

@@ -77,16 +77,19 @@ async function agentOf(env: Env, session: Proxy.Session): Promise<Config.Agent> 
 }
 
 export function subscriptionWireProvider(
-  provider: 'claude' | 'codex' | 'pi',
+  provider: 'claude' | 'codex' | 'freehand' | 'pi',
   model?: string,
 ): Proxy.Provider | undefined {
   if (model) {
     return Config.wireProvider({
       model,
-      provider: provider === 'pi' ? 'nanocode-pi' : provider,
+      provider: (() => {
+        if (provider === 'freehand') return 'nanocode-freehand'
+        return provider === 'pi' ? 'nanocode-pi' : provider
+      })(),
     })
   }
-  return provider === 'pi' ? undefined : provider
+  return provider === 'freehand' || provider === 'pi' ? undefined : provider
 }
 
 export const revision =

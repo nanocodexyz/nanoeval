@@ -21,7 +21,7 @@ type Bare = {
 
 export type Stage = {
   model: string
-  provider: 'claude' | 'codex' | 'nanocode-pi'
+  provider: 'claude' | 'codex' | 'nanocode-freehand' | 'nanocode-pi'
   thinking?: string
 }
 

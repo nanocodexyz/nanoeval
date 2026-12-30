@@ -117,6 +117,7 @@ export function harness(agent: Result.Attempt['agent'], nanocode?: Pins.Pins): s
   if (Installed.is(agent.provider))
     return Installed.name(agent) + ' ' + Installed.releases[agent.provider].version
   const base = nanocode ? Pins.text(nanocode) : 'nanocode'
+  if (agent.provider === 'nanocode-freehand') return base + ' (freehand)'
   if (agent.provider === 'nanocode-pi') return base + ' (pi)'
   if (Config.wireProvider(agent) !== agent.provider) return base + ' (' + agent.provider + ')'
   return base

@@ -175,7 +175,7 @@ function canonicalPath(provider: Provider, path: string): string {
 }
 
 export function egressProvider(
-  requested: 'claude' | 'codex' | 'pi',
+  requested: 'claude' | 'codex' | 'freehand' | 'pi',
   source: Pick<URL, 'hostname' | 'pathname'>,
 ): Provider {
   if (source.hostname === 'api.anthropic.com' || source.pathname.includes('/v1/messages'))

@@ -356,6 +356,8 @@ const usage = `nanoeval <command>
             A claude session
             calls the hand's tools from Code Mode cells; claude-direct gives its model the
             hand's Claude Code tools (Bash, Edit, Read, TaskStop, Write) directly instead.
+            nanocode-pi and nanocode-freehand are sessions on nanocode's pi and freehand
+            backends, on a Claude or a GPT model. freehand has bash as its only tool.
             A claude or claude-direct agent that ends in :refusal_fallback=session
             (nano-s=claude:claude-opus-5-5:high:refusal_fallback=session) has its sessions keep
             the fallback model once a request was refused. One that ends in
@@ -1280,6 +1282,7 @@ export function parseAgent(text: string): Config.Agent {
         'codex-jobs',
         'codex-native',
         'codex',
+        'nanocode-freehand',
         'nanocode-pi',
         ...Installed.harnesses,
       ].join('|') +
@@ -1331,7 +1334,7 @@ export function parseAgent(text: string): Config.Agent {
       ? 'codex'
       : claudeDirect || claudeCodeMode
         ? 'claude'
-        : (installed?.kind ?? (match[2] as 'claude' | 'nanocode-pi')),
+        : (installed?.kind ?? (match[2] as 'claude' | 'nanocode-freehand' | 'nanocode-pi')),
     ...nativeDefaults,
     ...(thinking ? { thinking } : {}),
     ...parsedOptions,
@@ -1536,6 +1539,7 @@ async function baselines(
 }
 
 function harnessText(agent: Config.Agent): string {
+  if (agent.provider === 'nanocode-freehand') return 'nanocode-freehand'
   if (agent.provider === 'nanocode-pi') return 'nanocode-pi'
   if (agent.provider === 'claude' && agent.orchestration === 'direct') return 'claude-direct'
   if (agent.provider !== 'codex') return Installed.name(agent)

@@ -183,3 +183,20 @@ test('the endpoint answers a Messages request with a tool call, waits on it, the
     await served.close()
   }
 })
+
+test('a session that offers bash and no exec gets the solution as one bash call', async () => {
+  const [todos] = await samples()
+  const answer = Scripted.create({ tasks: [todos!] }).answer(asks(todos!))
+  const block = (tools: unknown) => {
+    const direct = Scripted.direct(tools)
+    const lines = Scripted.stream(answer, { direct, id: 1, model: 'scripted' }).split('\n')
+    const events = lines
+      .filter((line) => line.startsWith('data: '))
+      .map((line) => JSON.parse(line.slice(6)) as Record<string, any>)
+    return [events[1]!['content_block'].name, JSON.parse(events[2]!['delta'].partial_json)]
+  }
+  const cell = ['exec', { code: Scripted.code(todos!.solution) }]
+  assert.deepEqual(block([{ name: 'bash' }]), ['bash', { command: todos!.solution }])
+  assert.deepEqual(block([{ name: 'bash' }, { name: 'exec' }]), cell)
+  assert.deepEqual(block(undefined), cell)
+})
