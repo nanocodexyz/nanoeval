@@ -154,3 +154,21 @@ export type Finish = {
 }
 
 export type Finished = { evict: boolean }
+
+// A runner can report a failure whose message is not a string (an error object
+// from the session of the agent); every reader of a failure takes it as text.
+export function failureText(message: unknown): string {
+  if (typeof message === 'string') return message
+  if (message instanceof Error) return message.message
+  if (
+    message !== null &&
+    typeof message === 'object' &&
+    typeof (message as { message?: unknown }).message === 'string'
+  )
+    return (message as { message: string }).message
+  try {
+    return JSON.stringify(message) ?? String(message)
+  } catch {
+    return String(message)
+  }
+}

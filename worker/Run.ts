@@ -5999,6 +5999,11 @@ export class Run extends DurableObject<Env> {
   }
 
   private async finish(row: Ledger.Attempt, body: Protocol.Finish): Promise<Protocol.Finished> {
+    if (body.failure && typeof body.failure.message !== 'string')
+      body = {
+        ...body,
+        failure: { ...body.failure, message: Protocol.failureText(body.failure.message) },
+      }
     const config = this.config()
     const task = this.task(row.task)
     const own = this.imported(row.task)
